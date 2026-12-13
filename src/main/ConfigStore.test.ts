@@ -11,7 +11,7 @@ const userData = await vi.hoisted(async () => {
 })
 vi.mock('electron', () => ({ app: { getPath: () => userData } }))
 
-const { ConfigStore } = await import('@main/ConfigStore')
+const { ConfigStore, sanitizeAccountAge } = await import('@main/ConfigStore')
 const CONFIG = join(userData, 'config.json')
 
 beforeEach(() => {
@@ -33,6 +33,7 @@ const DEFAULTS = {
   monitors: [],
   moderation: { rules: [], sound: true, notify: false },
   preban: { enabled: false, dryRun: true, rules: [] },
+  accountAge: { enabled: false, dryRun: true, rules: [] },
   monitoredUsers: [],
   theme: 'ice',
   fontSize: 13,
@@ -348,5 +349,71 @@ describe('ConfigStore spelling and raw-log settings', () => {
     const settings = new ConfigStore().settings()
     expect(settings.spelling).toBe('en-US')
     expect(settings.rawLog).toEqual({ enabled: false })
+  })
+})
+
+describe('sanitizeAccountAge', () => {
+  it('defaults to off and dry-run unless explicitly set', () => {
+    expect(sanitizeAccountAge({})).toEqual({ enabled: false, dryRun: true, rules: [] })
+    expect(sanitizeAccountAge({ enabled: 'yes', dryRun: 0 })).toEqual({
+      enabled: false,
+      dryRun: true,
+      rules: []
+    })
+    expect(sanitizeAccountAge({ enabled: true, dryRun: false, rules: [] })).toEqual({
+      enabled: true,
+      dryRun: false,
+      rules: []
+    })
+    expect(sanitizeAccountAge(null)).toBeUndefined()
+    expect(sanitizeAccountAge('x')).toBeUndefined()
+  })
+
+  it('keeps valid rules and drops each invalid one on its own', () => {
+    const settings = sanitizeAccountAge({
+      enabled: true,
+      rules: [
+        { underDays: 1, action: { kind: 'ban' } },
+        { underDays: 3, action: { kind: 'timeout', seconds: 600 } },
+        { underDays: 7, action: { kind: 'highlight' } },
+        { underDays: 2, action: { kind: 'timeout', seconds: 300 } },
+        { underDays: 0, action: { kind: 'ban' } },
+        { underDays: 366, action: { kind: 'ban' } },
+        { underDays: 1.5, action: { kind: 'ban' } },
+        { underDays: '4', action: { kind: 'ban' } },
+        { underDays: 5, action: { kind: 'kick' } },
+        { underDays: 6 },
+        null
+      ]
+    })
+    expect(settings?.rules).toEqual([
+      { underDays: 1, action: { kind: 'ban' } },
+      { underDays: 3, action: { kind: 'timeout', seconds: 600 } },
+      { underDays: 7, action: { kind: 'highlight' } }
+    ])
+  })
+
+  it('keeps the first rule for a repeated threshold and at most 20 rules', () => {
+    const repeated = sanitizeAccountAge({
+      rules: [
+        { underDays: 1, action: { kind: 'highlight' } },
+        { underDays: 1, action: { kind: 'ban' } }
+      ]
+    })
+    expect(repeated?.rules).toEqual([{ underDays: 1, action: { kind: 'highlight' } }])
+    const many = sanitizeAccountAge({
+      rules: Array.from({ length: 30 }, (_, i) => ({ underDays: i + 1, action: { kind: 'ban' } }))
+    })
+    expect(many?.rules).toHaveLength(20)
+  })
+
+  it('is persisted and restored with the settings', () => {
+    const accountAge = {
+      enabled: true,
+      dryRun: false,
+      rules: [{ underDays: 7, action: { kind: 'highlight' as const } }]
+    }
+    new ConfigStore().setSettings({ accountAge })
+    expect(new ConfigStore().settings().accountAge).toEqual(accountAge)
   })
 })

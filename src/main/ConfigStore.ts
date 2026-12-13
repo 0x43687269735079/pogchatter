@@ -2,12 +2,16 @@ import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } fro
 import { join } from 'node:path'
 import { app } from 'electron'
 import {
+  AGE_TIMEOUT_SECONDS,
+  type AccountAgeRule,
+  type AccountAgeSettings,
   type AppSettings,
   type BanRule,
   type ChatLogSettings,
   DEFAULT_SETTINGS,
   type HighlightRule,
   MAX_BUFFER_SIZE,
+  MAX_AGE_RULES,
   MAX_FONT_SIZE,
   MIN_BUFFER_SIZE,
   MIN_FONT_SIZE,
@@ -211,6 +215,53 @@ function sanitizePreban(value: unknown): PrebanSettings | undefined {
   return { enabled: input['enabled'] === true, dryRun: input['dryRun'] !== false, rules }
 }
 
+/** One account-age rule from untrusted JSON, or undefined if it isn't a valid one. */
+export function sanitizeAccountAgeRule(value: unknown): AccountAgeRule | undefined {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
+  }
+  const input = value as Record<string, unknown>
+  const underDays = input['underDays']
+  if (typeof underDays !== 'number' || !Number.isInteger(underDays)) {
+    return undefined
+  }
+  if (underDays < 1 || underDays > 365) {
+    return undefined
+  }
+  const action = input['action'] as Record<string, unknown> | null | undefined
+  const kind = typeof action === 'object' && action !== null ? action['kind'] : undefined
+  if (kind === 'ban' || kind === 'highlight') {
+    return { underDays, action: { kind } }
+  }
+  const seconds = typeof action === 'object' && action !== null ? action['seconds'] : undefined
+  if (kind === 'timeout' && typeof seconds === 'number' && AGE_TIMEOUT_SECONDS.includes(seconds)) {
+    return { underDays, action: { kind, seconds } }
+  }
+  return undefined
+}
+
+/**
+ * Account-age settings from untrusted JSON, or undefined if not a valid object. An invalid rule is
+ * dropped on its own (dropping a rule only ever removes an action); a repeated `underDays` keeps
+ * the first; at most {@link MAX_AGE_RULES}. Off and dry-run unless explicitly set otherwise.
+ */
+export function sanitizeAccountAge(value: unknown): AccountAgeSettings | undefined {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
+  }
+  const input = value as Record<string, unknown>
+  const rules: AccountAgeRule[] = []
+  const seen = new Set<number>()
+  for (const entry of Array.isArray(input['rules']) ? input['rules'] : []) {
+    const rule = sanitizeAccountAgeRule(entry)
+    if (rule !== undefined && !seen.has(rule.underDays) && rules.length < MAX_AGE_RULES) {
+      seen.add(rule.underDays)
+      rules.push(rule)
+    }
+  }
+  return { enabled: input['enabled'] === true, dryRun: input['dryRun'] !== false, rules }
+}
+
 /** Moderation settings from untrusted JSON, or undefined if not a valid object. */
 function sanitizeModeration(value: unknown): ModerationSettings | undefined {
   if (typeof value !== 'object' || value === null) {
@@ -279,6 +330,10 @@ function sanitizeSettings(value: unknown): Partial<AppSettings> {
   const moderation = sanitizeModeration(input['moderation'])
   if (moderation !== undefined) {
     settings.moderation = moderation
+  }
+  const accountAge = sanitizeAccountAge(input['accountAge'])
+  if (accountAge !== undefined) {
+    settings.accountAge = accountAge
   }
   const preban = sanitizePreban(input['preban'])
   if (preban !== undefined) {

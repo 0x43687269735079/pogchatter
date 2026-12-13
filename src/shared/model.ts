@@ -504,6 +504,40 @@ export interface PrebanSettings {
   rules: BanRule[]
 }
 
+/**
+ * Timeout lengths an account-age rule may use: the ones both platforms offer (YouTube: 10 s, 1 min,
+ * 5 min, 10 min, 30 min, 24 h; Twitch's presets: 10 s, 1 min, 10 min, 30 min, 1 h, 24 h), so the
+ * rule's exact length is always on the menu.
+ */
+export const AGE_TIMEOUT_SECONDS: readonly number[] = [10, 60, 600, 1800, 86400]
+
+/** The most account-age rules kept. */
+export const MAX_AGE_RULES = 20
+
+/** What an account-age rule does to a matching author. */
+export type AccountAgeAction =
+  | { kind: 'ban' }
+  | { kind: 'timeout'; seconds: number }
+  /** Flag their messages for review (the moderation panel); no platform action. */
+  | { kind: 'highlight' }
+
+/** Act on accounts younger than `underDays` days (whole 24-hour periods, 1–365). */
+export interface AccountAgeRule {
+  underDays: number
+  action: AccountAgeAction
+}
+
+/**
+ * Account-age auto-moderation: on an author's first live message, look up when their account was
+ * created and apply the strictest rule it is certainly younger than. Off by default; dry-run (log
+ * only, highlights still apply) by default. Name-based pre-ban rules are checked first and win.
+ */
+export interface AccountAgeSettings {
+  enabled: boolean
+  dryRun: boolean
+  rules: AccountAgeRule[]
+}
+
 /** Moderation alerts: flag messages matching any watchlist term so a moderator can review them. */
 export interface ModerationSettings {
   rules: ModerationRule[]
@@ -595,6 +629,8 @@ export interface AppSettings {
   moderation: ModerationSettings
   /** Pre-ban auto-moderation (ban known-bad users on their first message). */
   preban: PrebanSettings
+  /** Automatic actions on accounts by age (both platforms). */
+  accountAge: AccountAgeSettings
   /** Users whose messages are highlighted across all columns (user-card Monitor toggle). */
   monitoredUsers: MonitoredUser[]
   /** UI theme palette. */
@@ -713,6 +749,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   monitors: [],
   moderation: { rules: [], sound: true, notify: false },
   preban: { enabled: false, dryRun: true, rules: [] },
+  accountAge: { enabled: false, dryRun: true, rules: [] },
   monitoredUsers: [],
   theme: 'ice',
   fontSize: DEFAULT_FONT_SIZE,

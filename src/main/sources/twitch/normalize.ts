@@ -271,6 +271,15 @@ function toBadges(user: ChatUser, resolve?: BadgeResolver): Badge[] {
   return badges
 }
 
+/** Twitch's `user-type` tag values and badge sets for Twitch's own staff (IRC tags reference). */
+const STAFF_TYPES = new Set(['staff', 'admin', 'global_mod'])
+
+function isStaff(user: ChatUser): boolean {
+  return (
+    STAFF_TYPES.has(user.userType ?? '') || [...STAFF_TYPES].some((type) => user.badges.has(type))
+  )
+}
+
 function toAuthor(user: ChatUser, options: NormalizeOptions): Author {
   const author: Author = {
     id: user.userId,
@@ -283,6 +292,9 @@ function toAuthor(user: ChatUser, options: NormalizeOptions): Author {
       vip: user.isVip,
       subscriber: user.isSubscriber || user.isFounder
     }
+  }
+  if (isStaff(user)) {
+    author.roles.staff = true
   }
   // Only carry a platform-provided colour; the renderer falls back to a theme palette.
   if (user.color) {

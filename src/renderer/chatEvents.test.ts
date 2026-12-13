@@ -333,3 +333,35 @@ describe('seenIdCapacity', () => {
     expect(seen.filter([messageEvent({ id: 'm0' })], capacity)).toHaveLength(0)
   })
 })
+
+describe('processEvents — account-age flags', () => {
+  const flag: ChatEvent = {
+    kind: 'authorFlag',
+    channelId: 'c',
+    authorId: 'u1',
+    reason: 'account under 7 days old'
+  }
+
+  it('alerts like a watchlist hit, following the moderation sound and notify settings', () => {
+    const result = processEvents(
+      [flag],
+      settings({ moderation: { rules: [], sound: true, notify: true } })
+    )
+    expect(result.flashed).toEqual(new Set(['c']))
+    expect(result.sound).toBe(true)
+    expect(result.notify).toEqual({
+      title: '⚑ New account flagged',
+      body: 'account under 7 days old'
+    })
+    expect(result.added).toBe(0)
+  })
+
+  it('stays quiet when the moderation alerts are off', () => {
+    const result = processEvents(
+      [flag],
+      settings({ moderation: { rules: [], sound: false, notify: false } })
+    )
+    expect(result.sound).toBe(false)
+    expect(result.notify).toBeUndefined()
+  })
+})

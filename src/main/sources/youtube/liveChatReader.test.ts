@@ -891,6 +891,58 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
     }
   })
 
+  it('marks the snapshot’s messages as such, and the live ones after the switch not', async () => {
+    vi.useFakeTimers()
+    try {
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce(withViewSelector([textAction]))
+        .mockResolvedValue(liveResponse([textAction], 'next', 5000))
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'top',
+        false,
+        handlers({ onMessages })
+      )
+      reader.start()
+      await vi.advanceTimersByTimeAsync(0) // the Top-chat snapshot, then the switch
+      await vi.advanceTimersByTimeAsync(0) // the first Live-chat poll
+      const batches = onMessages.mock.calls.map((call) => call[0] as Array<{ snapshot?: boolean }>)
+      expect(batches[0]?.[0]?.snapshot).toBe(true)
+      expect(batches[1]?.[0]).not.toHaveProperty('snapshot')
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('marks the messages of a page snapshot given to start()', async () => {
+    vi.useFakeTimers()
+    try {
+      const bootstrap = (liveResponse([textAction], 'next', 5000) as { data: unknown }).data
+      const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'after', 5000))
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers({ onMessages })
+      )
+      reader.start(bootstrap)
+      await vi.advanceTimersByTimeAsync(6000)
+      const batches = onMessages.mock.calls.map((call) => call[0] as Array<{ snapshot?: boolean }>)
+      expect(batches[0]?.[0]?.snapshot).toBe(true)
+      expect(batches.length).toBeGreaterThan(1)
+      expect(batches.at(-1)?.[0]).not.toHaveProperty('snapshot')
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('dispatches a bootstrap snapshot (held queue) on start, then polls its continuation', async () => {
     vi.useFakeTimers()
     try {

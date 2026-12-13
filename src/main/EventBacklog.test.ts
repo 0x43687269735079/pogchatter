@@ -215,3 +215,39 @@ it('back-fills retained messages when an author update arrives', () => {
     }
   }
 })
+
+describe('EventBacklog — account-age flags', () => {
+  it('keeps a flag in the replay, so a reloaded renderer still shows it', () => {
+    const backlog = new EventBacklog()
+    const msg = (id: string, authorId: string): ChatEvent => ({
+      kind: 'message',
+      channelId: 'twitch:c',
+      message: {
+        id,
+        platform: 'twitch',
+        channelId: 'twitch:c',
+        timestamp: 1,
+        author: {
+          id: authorId,
+          name: authorId,
+          displayName: authorId,
+          badges: [],
+          roles: { broadcaster: false, moderator: false }
+        },
+        fragments: [{ type: 'text', text: 'hi' }]
+      }
+    })
+    backlog.record(msg('a', '111'))
+    backlog.record(msg('b', '222'))
+    backlog.record({
+      kind: 'authorFlag',
+      channelId: 'twitch:c',
+      authorId: '111',
+      reason: 'account under 7 days old'
+    })
+    const replay = backlog.snapshot()
+    expect(
+      replay.map((event) => (event.kind === 'message' ? event.message.flagReason : 'x'))
+    ).toEqual(['account under 7 days old', undefined])
+  })
+})

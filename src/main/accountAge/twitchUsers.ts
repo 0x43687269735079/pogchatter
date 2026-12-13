@@ -1,0 +1,43 @@
+import type { HelixFetch } from '@main/sources/twitch/TwitchAuthManager'
+
+const HELIX_USERS = 'https://api.twitch.tv/helix/users'
+
+/**
+ * Creation times of Twitch accounts by id, from Helix `GET /users` (up to 100 `id` parameters;
+ * each user object carries `id` and `created_at`, an RFC 3339 time — dev.twitch.tv/docs/api/
+ * reference/#get-users). Accounts Helix doesn't return (deleted, suspended) are simply absent.
+ * Throws when the request can't be made or fails, so the caller can tell that from "not found".
+ *
+ * Args:
+ *   helix: Fetch with the signed-in user's token (see `TwitchAuthManager.helixFetch`).
+ *   ids: At most 100 numeric user ids.
+ */
+export async function twitchCreatedAt(
+  helix: HelixFetch,
+  ids: readonly string[]
+): Promise<Array<{ id: string; createdAt: number }>> {
+  if (ids.length === 0) {
+    return []
+  }
+  if (ids.length > 100 || ids.some((id) => !/^\d{1,20}$/u.test(id))) {
+    throw new Error('Helix users takes up to 100 numeric ids')
+  }
+  const query = ids.map((id) => `id=${id}`).join('&')
+  const response = await helix(`${HELIX_USERS}?${query}`)
+  if (response === undefined) {
+    throw new Error('Not signed in to Twitch')
+  }
+  if (!response.ok) {
+    throw new Error(`Helix users answered HTTP ${response.status}`)
+  }
+  const body = (await response.json()) as { data?: unknown }
+  const users: Array<{ id: string; createdAt: number }> = []
+  for (const user of Array.isArray(body.data) ? body.data : []) {
+    const { id, created_at: createdAt } = (user ?? {}) as Record<string, unknown>
+    const time = typeof createdAt === 'string' ? Date.parse(createdAt) : Number.NaN
+    if (typeof id === 'string' && ids.includes(id) && Number.isFinite(time)) {
+      users.push({ id, createdAt: time })
+    }
+  }
+  return users
+}

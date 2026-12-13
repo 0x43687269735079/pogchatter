@@ -20,6 +20,7 @@ import { emojiSendMap, toResolvedEmotes } from '@main/sources/youtube/youtubeEmo
 import { YouTubeSignaler } from '@main/sources/youtube/YouTubeSignaler'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 import { parseUpdatedMetadata } from '@main/sources/youtube/updatedMetadata'
+import { extractChannelCreateTime } from '@main/accountAge/ageEvidence'
 import { buildLiveStatus } from '@main/sources/liveStatus'
 
 // The reverse-engineered push "signaler" drives a live chat's updates in real time, with
@@ -337,6 +338,23 @@ export class YouTubeSource extends BaseChatSource {
       }
     }
     return activity
+  }
+
+  /**
+   * When an author joined YouTube, as the moderator channel-activity panel words it ("Joined 15
+   * years ago"), for account-age rules. The same signed-in request as the user card's moderation
+   * history, so it is only answered where the account moderates; undefined when the panel isn't
+   * available (no live video yet, signed out, not a moderator) or carries no join text.
+   */
+  async channelJoinedText(userId: string): Promise<string | undefined> {
+    const videoId = this.#videoId
+    const broadcaster = this.#channelId
+    if (videoId === undefined || broadcaster === undefined) {
+      return undefined
+    }
+    return extractChannelCreateTime(
+      await this.#auth.getChannelActivity(broadcaster, videoId, userId)
+    )
   }
 
   /** Begin a new lifecycle generation; returns its token. */

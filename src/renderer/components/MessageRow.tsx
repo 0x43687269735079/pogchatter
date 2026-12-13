@@ -524,7 +524,14 @@ export const MessageRow = memo(function MessageRow({
             </span>
           ) : null}
           {message.flagged === true ? (
-            <span className="pc-flag-tag" title="Matched a moderation term — review">
+            <span
+              className="pc-flag-tag"
+              title={
+                message.flagReason === undefined
+                  ? 'Matched a moderation term — review'
+                  : `Flagged for review: ${message.flagReason}`
+              }
+            >
               ⚑
             </span>
           ) : null}

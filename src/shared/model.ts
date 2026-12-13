@@ -25,6 +25,8 @@ export interface Badge {
 export interface AuthorRoles {
   broadcaster: boolean
   moderator: boolean
+  /** Twitch staff, admin or global moderator (never auto-moderated). */
+  staff?: boolean
   vip?: boolean
   /** Twitch subscriber. */
   subscriber?: boolean
@@ -168,8 +170,13 @@ export interface ChatMessage {
   menuToken?: string
   /** Set when the message matched a highlight rule; carries the resolved accent colour. */
   ping?: { color: string }
-  /** Set when the message matched a moderation watchlist term — flagged for a moderator to review. */
+  /**
+   * Set when the message is flagged for a moderator to review: it matched a moderation watchlist
+   * term, or its author tripped an account-age highlight rule (see {@link flagReason}).
+   */
   flagged?: boolean
+  /** Why the message was flagged when it wasn't a watchlist term (e.g. "account under 7 days old"). */
+  flagReason?: string
   /**
    * Set on a YouTube message YouTube's automod held for review (only delivered to moderators/the
    * broadcaster): the explanatory header plus YouTube's own inline approve/remove actions. The
@@ -189,6 +196,11 @@ export interface ChatMessage {
    * received live: slotted into chronological position on arrival, and never alerted or auto-moderated.
    */
   backlog?: boolean
+  /**
+   * A YouTube message from the chat's opening snapshot (sent before this client connected), not
+   * received live: never auto-moderated.
+   */
+  snapshot?: boolean
 }
 
 /** A YouTube automod "held for review" message's header and inline moderation actions. */
@@ -825,6 +837,11 @@ export type ChatEvent =
   | { kind: 'donationsRead'; ids: string[]; read: boolean }
   /** A collected donation's message was removed from chat by a moderator. */
   | { kind: 'donationsRemoved'; ids: string[] }
+  /**
+   * An account-age highlight rule flagged an author in a chat: their buffered messages there are
+   * flagged with `reason` (later ones arrive already flagged).
+   */
+  | { kind: 'authorFlag'; channelId: string; authorId: string; reason: string }
   /** A moderator note was saved (`note`) or deleted (undefined) for one account. */
   | { kind: 'userNote'; platform: Platform; userId: string; note: UserNote | undefined }
   /**

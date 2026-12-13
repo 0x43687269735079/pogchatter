@@ -154,6 +154,14 @@ export function processEvents(events: ChatEvent[], settings: AppSettings): Proce
           }
         }
       }
+    } else if (event.kind === 'authorFlag') {
+      // An account-age rule flagged an author (once per author and chat): alert like a watchlist
+      // hit. Their later messages arrive already flagged and don't alert again.
+      flashed.add(event.channelId)
+      sound ||= settings.moderation.sound
+      if (settings.moderation.notify) {
+        notify = { title: '⚑ New account flagged', body: event.reason }
+      }
     } else if (event.kind === 'auth') {
       auth = event.auth
     }

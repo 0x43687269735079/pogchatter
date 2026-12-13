@@ -383,6 +383,11 @@ export class SourceManager {
     return await this.#sources.get(channelId)?.getUserModerationHistory?.(userId)
   }
 
+  /** An author's join text from a column's moderator panel (YouTube); undefined when unavailable. */
+  async channelJoinedText(channelId: string, userId: string): Promise<string | undefined> {
+    return await this.#sources.get(channelId)?.channelJoinedText?.(userId)
+  }
+
   /** Re-fetch every source's native emotes (Twitch channel emotes, YouTube emoji catalogs). */
   async refreshEmotes(): Promise<void> {
     await Promise.all(

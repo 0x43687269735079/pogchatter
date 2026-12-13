@@ -398,8 +398,11 @@ export function App(): ReactElement {
     if (heldSeen || hasModerationRules) {
       return
     }
+    // Held-for-review messages, and authors an account-age rule flagged, both need the panel.
     if (
-      Object.values(messages).some((list) => list.some((message) => message.held !== undefined))
+      Object.values(messages).some((list) =>
+        list.some((message) => message.held !== undefined || message.flagReason !== undefined)
+      )
     ) {
       setHeldSeen(true)
     }

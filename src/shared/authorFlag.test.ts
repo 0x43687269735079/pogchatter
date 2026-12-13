@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest'
+import type { ChatMessage } from '@shared/model'
+import { flagAuthorMessages } from '@shared/authorFlag'
+
+function message(id: string, authorId: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    id,
+    platform: 'twitch',
+    channelId: 'twitch:c',
+    timestamp: 1,
+    author: {
+      id: authorId,
+      name: authorId,
+      displayName: authorId,
+      badges: [],
+      roles: { broadcaster: false, moderator: false }
+    },
+    fragments: [{ type: 'text', text: 'hi' }],
+    ...extra
+  }
+}
+
+describe('flagAuthorMessages', () => {
+  it('flags only that author’s chat lines, with the reason', () => {
+    const list = [message('a', '1'), message('b', '2'), message('c', '1')]
+    const next = flagAuthorMessages(list, '1', 'account under 7 days old')
+    expect(next.map((m) => [m.id, m.flagged, m.flagReason])).toEqual([
+      ['a', true, 'account under 7 days old'],
+      ['b', undefined, undefined],
+      ['c', true, 'account under 7 days old']
+    ])
+    expect(next[1]).toBe(list[1])
+  })
+
+  it('leaves system lines and watchlist hits as they are', () => {
+    const list = [message('s', '1', { system: true }), message('w', '1', { flagged: true })]
+    expect(flagAuthorMessages(list, '1', 'x')).toBe(list)
+  })
+
+  it('returns the same list when the author has nothing buffered', () => {
+    const list = [message('a', '2')]
+    expect(flagAuthorMessages(list, '1', 'x')).toBe(list)
+  })
+})

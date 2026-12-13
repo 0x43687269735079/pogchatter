@@ -1,5 +1,6 @@
 import { DEFAULT_BUFFER_SIZE } from '@shared/model'
 import type { ChannelInfo, ChatEvent, ChatMessage } from '@shared/model'
+import { flagAuthorMessages } from '@shared/authorFlag'
 
 /** Per-channel buffer of messages, oldest first. */
 export type MessageMap = Record<string, ChatMessage[]>
@@ -119,6 +120,15 @@ export function applyEventsToMessages(
       })
       if (backfilled) {
         next[event.channelId] = updated
+        changed = true
+      }
+    } else if (event.kind === 'authorFlag') {
+      // An account-age highlight: flag the author's rows already shown in that chat.
+      const list = next[event.channelId]
+      const flagged =
+        list === undefined ? undefined : flagAuthorMessages(list, event.authorId, event.reason)
+      if (list !== undefined && flagged !== list && flagged !== undefined) {
+        next[event.channelId] = [...flagged]
         changed = true
       }
     } else if (event.kind === 'channels') {

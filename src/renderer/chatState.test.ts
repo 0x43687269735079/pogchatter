@@ -393,3 +393,26 @@ describe('applyEventsToMessages authorUpdate', () => {
     expect(applyEventsToMessages(prev, [update])).toBe(prev)
   })
 })
+
+describe('applyEventsToMessages — account-age flags', () => {
+  it('flags the author’s buffered rows in that chat only', () => {
+    const before = applyEventsToMessages({}, [
+      messageEvent('a', 'youtube:c', 'u1'),
+      messageEvent('b', 'youtube:c', 'u2'),
+      messageEvent('c', 'youtube:other', 'u1')
+    ])
+    const after = applyEventsToMessages(before, [
+      {
+        kind: 'authorFlag',
+        channelId: 'youtube:c',
+        authorId: 'u1',
+        reason: 'account under 1 day old'
+      }
+    ])
+    expect(after['youtube:c']?.map((m) => [m.id, m.flagReason])).toEqual([
+      ['a', 'account under 1 day old'],
+      ['b', undefined]
+    ])
+    expect(after['youtube:other']).toBe(before['youtube:other'])
+  })
+})

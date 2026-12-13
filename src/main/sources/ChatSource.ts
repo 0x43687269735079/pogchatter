@@ -83,6 +83,11 @@ export interface ChatSource {
   refreshEmotes?(): Promise<void>
   /** A moderator's channel-activity for an author — moderation counts + message history (YouTube). */
   getUserModerationHistory?(userId: string): Promise<UserModerationActivity | undefined>
+  /**
+   * When an author joined the platform, as the moderator channel-activity panel words it
+   * ("Joined 15 years ago"); undefined when the panel isn't available here (YouTube).
+   */
+  channelJoinedText?(userId: string): Promise<string | undefined>
   /** Normalised username identifying the streamer across platforms, once known. */
   streamerKey?(): string
   /** The YouTube creator channel (id + name) this source's chat belongs to, once resolved. */

@@ -28,6 +28,8 @@ import { EventBatcher } from '@main/Batcher'
 import { StreamLogger } from '@main/chatLog/StreamLogger'
 import { UserHistorySearch } from '@main/chatLog/UserHistorySearch'
 import { UserNoteStore } from '@main/UserNoteStore'
+import { AccountAgeResolver } from '@main/accountAge/AccountAgeResolver'
+import { twitchCreatedAt } from '@main/accountAge/twitchUsers'
 import { historyOwners } from '@main/chatLog/historyScope'
 // `?modulePath` resolves to the built worker bundle's path string (declared in assets.d.ts), not
 // to the module's own exports, which the import rule inspects.
@@ -261,6 +263,7 @@ let chatLogger: StreamLogger | undefined
 let donationStore: DonationStore | undefined
 let chatterStats: ChatterStats | undefined
 let userNotes: UserNoteStore | undefined
+let accountAges: AccountAgeResolver | undefined
 let rateService: RateService | undefined
 /** App-start time: the donations panel's totals cover this session only (spec FR-20). */
 const sessionStartedAt = Date.now()
@@ -619,6 +622,10 @@ function debugLogChatEvent(event: ChatEvent): void {
     // A moderator's private note: never written to the debug log, not even its length.
     return
   }
+  if (event.kind === 'authorFlag') {
+    debugLog('authorFlag', event.channelId, { reason: event.reason })
+    return
+  }
   // Login state, not credentials: booleans, ids, and the storage mode only.
   debugLog('auth', 'state', {
     twitchLoggedIn: event.auth.twitch.loggedIn,
@@ -794,8 +801,17 @@ void app
     }
     const sourceManager = new SourceManager(
       (event) => {
+        // An author an account-age highlight flagged in this chat arrives already flagged, so the
+        // renderer, the replay ring and every later view agree without a second event.
+        if (event.kind === 'message' && event.message.system !== true) {
+          const reason = autoMod?.flagReasonFor(event.channelId, event.message.author.id)
+          if (reason !== undefined) {
+            event.message.flagged = true
+            event.message.flagReason = reason
+          }
+        }
         emitEvent(event)
-        // Pre-ban auto-moderation watches the same normalized stream the renderer gets.
+        // Auto-moderation (pre-ban, account age) watches the same normalized stream the renderer gets.
         if (event.kind === 'message') {
           void autoMod?.onMessage(event.channelId, event.message)
         }
@@ -839,12 +855,23 @@ void app
       log: (message, data) => debugLog('power', message, data)
     })
     keepAlive.start()
+    accountAges = new AccountAgeResolver({
+      twitchUsers: (ids) => twitchCreatedAt((url) => twitchAuth.helixFetch(url), ids),
+      twitchLoggedIn: () => twitchAuth.isLoggedIn,
+      youtubeJoinedText: (channelId, userId) => sourceManager.channelJoinedText(channelId, userId),
+      onUnrecognized: (shape) => {
+        debugLog('accountAge', 'unrecognized join text', { shape })
+      }
+    })
     autoMod = new AutoMod({
       settings: () => configStore?.settings().preban ?? DEFAULT_SETTINGS.preban,
+      accountAge: () => configStore?.settings().accountAge ?? DEFAULT_SETTINGS.accountAge,
+      ages: accountAges,
+      hasChannel: (channelId) => sourceManager.has(channelId),
       getMessageActions: (channelId, menuToken) =>
         sourceManager.getMessageActions(channelId, menuToken),
-      runMessageAction: (channelId, menuToken, actionId) =>
-        sourceManager.runMessageAction(channelId, menuToken, actionId),
+      runMessageAction: (channelId, menuToken, actionId, timeoutSeconds) =>
+        sourceManager.runMessageAction(channelId, menuToken, actionId, timeoutSeconds),
       emit: emitEvent
     })
     registerIpc({
@@ -1059,6 +1086,7 @@ void app
       void sourceManager.reconnectByPlatform('twitch')
       // A re-login may restore the moderation permissions whose loss paused auto-mod.
       autoMod?.resetPermanentFailures('twitch')
+      accountAges?.resetPlatform('twitch')
       broadcastAuth()
       void loadTwitchEmotes()
       void loadUserEmotes()
@@ -1085,6 +1113,7 @@ void app
         // Same as the Twitch path: fresh cookies (or a channel switch) may restore moderation
         // permissions, so auto-mod's per-channel pauses must not outlive the login.
         autoMod?.resetPermanentFailures('youtube')
+        accountAges?.resetPlatform('youtube')
         broadcastAuth()
       },
       !app.isPackaged
@@ -1329,6 +1358,7 @@ app.on('before-quit', (event) => {
   keepAlive?.stop()
   batcher?.dispose()
   userHistory.dispose()
+  accountAges?.dispose()
   // The 7TV socket and the engine's timers would otherwise run until the forced exit below.
   emoteEngine?.dispose()
   // Writes are debounced, so a donation (or a read tick) from the last second would otherwise be

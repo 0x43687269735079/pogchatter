@@ -497,3 +497,31 @@ describe('normalizeTwitchMessage gifs tag', () => {
     expect(message.fragments).toEqual([{ type: 'text', text: 'plain text' }])
   })
 })
+
+describe('normalizeTwitchMessage staff role', () => {
+  /** A message whose author has the given `user-type` tag value and badge sets. */
+  function fromUser(userType: string | undefined, badges: string[] = []): TwitchChatMessage {
+    const message = ircMessage()
+    const userInfo = (message as unknown as { userInfo: Record<string, unknown> }).userInfo
+    userInfo['userType'] = userType
+    userInfo['badges'] = new Map(badges.map((badge) => [badge, '1']))
+    return message
+  }
+
+  it('marks Twitch staff, admins and global moderators by user type or badge', () => {
+    for (const type of ['staff', 'admin', 'global_mod']) {
+      expect(normalizeTwitchMessage('twitch:c', 'hi', fromUser(type)).author.roles.staff).toBe(true)
+      expect(
+        normalizeTwitchMessage('twitch:c', 'hi', fromUser(undefined, [type])).author.roles.staff
+      ).toBe(true)
+    }
+  })
+
+  it('leaves the role out for everyone else, a channel moderator included', () => {
+    for (const message of [fromUser(undefined), fromUser('mod', ['moderator', 'vip'])]) {
+      expect(normalizeTwitchMessage('twitch:c', 'hi', message).author.roles).not.toHaveProperty(
+        'staff'
+      )
+    }
+  })
+})

@@ -220,6 +220,8 @@ export class LiveChatReader {
   readonly #handlers: LiveChatHandlers
   #continuation: string | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
+  /** Set while the pre-fetched page snapshot given to start() is being handled. */
+  #initial = false
   #running = false
   #failures = 0
   /** Consecutive 200 responses with no readable continuation (see {@link END_CONFIRM_POLLS}). */
@@ -295,7 +297,9 @@ export class LiveChatReader {
       // poll to its continuation (below) so the held-for-review queue keeps arriving, not just the
       // one-time snapshot.
       this.#moderationContinuation = findModerationActivityContinuation(initialResponse)
+      this.#initial = true
       const delay = this.#handleResponse(initialResponse as RawLiveChatResponse, false)
+      this.#initial = false
       // A confirmed end (undefined) stops the reader; otherwise schedule polling from the
       // continuation the snapshot advanced us to (0 when it triggered the Top→Live switch).
       if (delay !== undefined) {
@@ -444,14 +448,14 @@ export class LiveChatReader {
     const switchTo = this.#initialSwitchContinuation(live)
     if (switchTo !== undefined) {
       const snapshot = live.actions ?? []
-      this.#dispatch(snapshot)
+      this.#dispatch(snapshot, true)
       this.#unreadable = 0
       this.#switchedToLive = true
       this.#continuation = switchTo.continuation
       this.#logSwitch(snapshot.length, switchTo.kind)
       return 0
     }
-    const hadMessages = this.#dispatch(live.actions ?? []) > 0
+    const hadMessages = this.#dispatch(live.actions ?? [], this.#initial) > 0
     const cont = live.continuations?.[0]
     this.#logMode(cont)
     const next =
@@ -627,7 +631,12 @@ export class LiveChatReader {
   }
 
   /** Normalize and emit the batch; returns the number of chat messages produced. */
-  #dispatch(actions: RawAction[]): number {
+  /**
+   * Normalize and hand on one response's actions; returns how many messages it held. `snapshot`
+   * marks messages from the chat's opening snapshot (the page's initial data, or the snapshot taken
+   * before switching views): they were sent before this reader connected.
+   */
+  #dispatch(actions: RawAction[], snapshot = false): number {
     const messages: ChatMessage[] = []
     const replacements: ChatMessage[] = []
     const clears: ClearTarget[] = []
@@ -648,6 +657,11 @@ export class LiveChatReader {
     }
     this.#warnUnknownTypes(newUnknownTypes)
     this.#trackDegradation(batchKnown, batchUnknown)
+    if (snapshot) {
+      for (const message of messages) {
+        message.snapshot = true
+      }
+    }
     if (messages.length > 0) {
       this.#handlers.onMessages(messages)
     }

@@ -62,8 +62,19 @@ describe('identityVerified', () => {
     expect(identityVerified('twitch', author, [line(true)], { handle: 'SomeViewer' })).toBe(true)
   })
 
-  it('trusts YouTube ids and cards opened without messages (first-party sources)', () => {
+  it('trusts YouTube ids (first-party)', () => {
     expect(identityVerified('youtube', author, [line(true)], undefined)).toBe(true)
-    expect(identityVerified('twitch', author, [], undefined)).toBe(true)
+  })
+
+  // A card opened without messages (from the chat stats) has nothing live to vouch for the id: it
+  // needs the profile check like a history-only card (this used to be trusted).
+  it('needs the profile check for a Twitch card opened without messages', () => {
+    expect(identityVerified('twitch', author, [], undefined)).toBe(false)
+    expect(identityVerified('twitch', author, [], { handle: 'someviewer' })).toBe(true)
+  })
+
+  it('does not let a live message under another login vouch for this one', () => {
+    const renamed = { ...line(false), author: { ...line(false).author, name: 'othername' } }
+    expect(identityVerified('twitch', author, [line(true), renamed], undefined)).toBe(false)
   })
 })

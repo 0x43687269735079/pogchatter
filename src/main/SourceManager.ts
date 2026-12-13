@@ -10,6 +10,7 @@ import type {
   UserModerationActivity,
   UserProfile
 } from '@shared/model'
+import { isAccountId } from '@shared/accountId'
 import { legacyStreamerKey } from '@shared/streamerKey'
 import type { ChatSource, CurrentStream } from '@main/sources/ChatSource'
 import { channelId } from '@main/sources/channelId'
@@ -371,17 +372,31 @@ export class SourceManager {
     return (await this.#sources.get(channelId)?.getReplyThread?.(threadToken)) ?? []
   }
 
-  /** Platform profile details for an author (user card); undefined if the source can't fetch one. */
+  /**
+   * Platform profile details for an author (user card); undefined if the source can't fetch one, or
+   * `userId` isn't an account id on that platform (a placeholder or a name is never looked up).
+   */
   async getUserProfile(channelId: string, userId: string): Promise<UserProfile | undefined> {
-    return await this.#sources.get(channelId)?.getUserProfile?.(userId)
+    const source = this.#sources.get(channelId)
+    if (source === undefined || !isAccountId(source.platform, userId)) {
+      return undefined
+    }
+    return await source.getUserProfile?.(userId)
   }
 
-  /** A moderator's channel-activity for an author (counts + history); undefined if the source can't fetch it. */
+  /**
+   * A moderator's channel-activity for an author (counts + history); undefined if the source can't
+   * fetch it, or `userId` isn't an account id on that platform.
+   */
   async getUserModerationHistory(
     channelId: string,
     userId: string
   ): Promise<UserModerationActivity | undefined> {
-    return await this.#sources.get(channelId)?.getUserModerationHistory?.(userId)
+    const source = this.#sources.get(channelId)
+    if (source === undefined || !isAccountId(source.platform, userId)) {
+      return undefined
+    }
+    return await source.getUserModerationHistory?.(userId)
   }
 
   /** An author's join text from a column's moderator panel (YouTube); see {@link JoinedTextResult}. */

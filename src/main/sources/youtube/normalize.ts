@@ -304,7 +304,9 @@ function toAuthor(renderer: RawRenderer, idOverride?: string): Author {
   }
   const name = textToString(renderer.authorName) || 'Unknown'
   const author: Author = {
-    id: idOverride ?? renderer.authorExternalChannelId ?? name,
+    // Without YouTube's channel id the author is grouped by name, under a key that can never pass
+    // for an account id (a display name may look like one).
+    id: idOverride ?? renderer.authorExternalChannelId ?? `name:${name}`,
     name,
     displayName: name,
     badges,

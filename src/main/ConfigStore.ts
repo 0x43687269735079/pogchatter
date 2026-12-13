@@ -21,6 +21,7 @@ import {
   type PrebanSettings,
   type RawLogSettings
 } from '@shared/model'
+import { isAccountId } from '@shared/accountId'
 import { MAX_PATTERN_LENGTH } from '@shared/patternMatch'
 import { normaliseStreamerKey } from '@shared/streamerKey'
 import { channelId, isPlatform } from '@main/sources/channelId'
@@ -478,9 +479,20 @@ export class ConfigStore {
     return { ...DEFAULT_SETTINGS, ...this.#config.settings }
   }
 
-  /** Merge a settings patch (known keys only), persist, and return the new settings. */
+  /**
+   * Merge a settings patch (known keys only), persist, and return the new settings. A newly
+   * monitored user must have an account id; one already monitored stays as it was saved.
+   */
   setSettings(patch: Partial<AppSettings>): AppSettings {
-    this.#config.settings = { ...this.#config.settings, ...sanitizeSettings(patch) }
+    const clean = sanitizeSettings(patch)
+    if (clean.monitoredUsers !== undefined) {
+      const key = (user: MonitoredUser): string => `${user.platform}:${user.userId}`
+      const known = new Set(this.settings().monitoredUsers.map(key))
+      clean.monitoredUsers = clean.monitoredUsers.filter(
+        (user) => known.has(key(user)) || isAccountId(user.platform, user.userId)
+      )
+    }
+    this.#config.settings = { ...this.#config.settings, ...clean }
     this.#save()
     return this.settings()
   }

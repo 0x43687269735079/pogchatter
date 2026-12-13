@@ -599,3 +599,29 @@ describe('SourceManager reports an identity change', () => {
     expect(keys).toEqual(['display name', 'handle'])
   })
 })
+
+describe('SourceManager — account lookups', () => {
+  class ProfileSource extends FakeSource {
+    readonly asked: string[] = []
+    async getUserProfile(userId: string): Promise<undefined> {
+      this.asked.push(userId)
+      return undefined
+    }
+    async getUserModerationHistory(userId: string): Promise<undefined> {
+      this.asked.push(userId)
+      return undefined
+    }
+  }
+
+  it('never asks a platform about a placeholder or a name in place of an account id', async () => {
+    const manager = new SourceManager(() => {})
+    const source = new ProfileSource('twitch:foo')
+    await manager.add(source, '#foo')
+    for (const id of ['Unknown', 'name:Someone', 'someviewer']) {
+      await expect(manager.getUserProfile(source.id, id)).resolves.toBeUndefined()
+      await expect(manager.getUserModerationHistory(source.id, id)).resolves.toBeUndefined()
+    }
+    await manager.getUserProfile(source.id, '123456789')
+    expect(source.asked).toEqual(['123456789'])
+  })
+})

@@ -386,3 +386,26 @@ describe('sanitizeAccountAge', () => {
     expect(new ConfigStore().settings().accountAge).toEqual({ enabled: true, underDays: 3 })
   })
 })
+
+describe('ConfigStore — monitored users', () => {
+  // An entry saved before ids were checked stays (dropping it on load would lose it silently); only
+  // a newly added one must be an account id.
+  it('adds only accounts with a real id; one already monitored is kept as it is', () => {
+    const kept = { platform: 'youtube' as const, userId: 'name:Some Viewer', addedAt: 1 }
+    writeFileSync(CONFIG, JSON.stringify({ channels: [], settings: { monitoredUsers: [kept] } }))
+    const reloaded = new ConfigStore()
+    expect(reloaded.settings().monitoredUsers).toEqual([kept])
+    const next = reloaded.setSettings({
+      monitoredUsers: [
+        kept,
+        { platform: 'twitch', userId: '123456789', addedAt: 2 },
+        { platform: 'twitch', userId: 'Unknown', addedAt: 3 },
+        { platform: 'youtube', userId: 'name:Another', addedAt: 4 }
+      ]
+    })
+    expect(next.monitoredUsers.map((user) => user.userId)).toEqual([
+      'name:Some Viewer',
+      '123456789'
+    ])
+  })
+})

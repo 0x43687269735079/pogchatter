@@ -42,9 +42,10 @@ interface UserActivityModalProps {
 }
 
 /**
- * Whether the card's account id can be trusted for something kept about it (a note). Twitch ids
- * seen only in third-party history (recent-messages) are unvouched for, until a live message from
- * the account arrives or the platform profile, looked up by that id, carries the same login.
+ * Whether the card's account id can be trusted for something kept about it (a note). A Twitch id
+ * is vouched for by a live message from it under the same login, or by the platform profile, looked
+ * up by that id, carrying the same login; one seen only in third-party history (recent-messages) or
+ * on a card opened without messages is not.
  */
 export function identityVerified(
   platform: Platform,
@@ -52,13 +53,18 @@ export function identityVerified(
   messages: readonly ChatMessage[],
   profile: Pick<UserProfile, 'handle'> | undefined
 ): boolean {
-  if (platform !== 'twitch' || messages.length === 0) {
+  if (platform !== 'twitch') {
     return true
   }
-  if (messages.some((message) => message.backlog !== true)) {
+  const login = author.name.toLowerCase()
+  if (
+    messages.some(
+      (message) => message.backlog !== true && message.author.name.toLowerCase() === login
+    )
+  ) {
     return true
   }
-  return profile?.handle?.toLowerCase() === author.name.toLowerCase()
+  return profile?.handle?.toLowerCase() === login
 }
 
 interface ContextMenuState {
@@ -212,8 +218,11 @@ export function UserActivityModal({
           title={
             monitored
               ? 'Stop highlighting this user’s messages'
-              : 'Highlight all of this user’s messages across columns'
+              : isAccountId(platform, author.id)
+                ? 'Highlight all of this user’s messages across columns'
+                : 'This author arrived without an account id, so they can’t be monitored'
           }
+          disabled={!monitored && !isAccountId(platform, author.id)}
           onClick={onToggleMonitor}
         >
           {monitored ? '👁 stop monitoring' : '👁 monitor'}

@@ -1070,3 +1070,38 @@ describe('parseChannelActivity', () => {
     expect(parseChannelActivity('src', 'UCtarget', panel([]))).toBeUndefined()
   })
 })
+
+describe('YouTube author ids', () => {
+  function authoredBy(name: string, channelId?: string): RawAction {
+    return {
+      addChatItemAction: {
+        item: {
+          liveChatTextMessageRenderer: {
+            id: 'm1',
+            authorName: { simpleText: name },
+            ...(channelId !== undefined ? { authorExternalChannelId: channelId } : {}),
+            timestampUsec: '1700000000000000',
+            message: { runs: [{ text: 'hi' }] }
+          }
+        }
+      }
+    } as RawAction
+  }
+
+  it('uses the channel id when YouTube sends one', () => {
+    const { messages } = normalizeAction(
+      'src',
+      authoredBy('Some Viewer', 'UCaaaaaaaaaaaaaaaaaaaaaa')
+    )
+    expect(messages[0]?.author.id).toBe('UCaaaaaaaaaaaaaaaaaaaaaa')
+  })
+
+  // A display name can itself look like a channel id; without YouTube's channel id the author's id
+  // must never pass for one (it would key notes and account lookups to whoever owns that id).
+  it('never gives an author without a channel id an id shaped like one', () => {
+    const lookalike = 'UCbbbbbbbbbbbbbbbbbbbbbb'
+    const { messages } = normalizeAction('src', authoredBy(lookalike))
+    expect(messages[0]?.author.id).not.toMatch(/^UC[\w-]{22}$/)
+    expect(messages[0]?.author.name).toBe(lookalike)
+  })
+})

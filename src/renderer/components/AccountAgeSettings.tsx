@@ -1,4 +1,4 @@
-import { type ReactElement, useEffect, useState } from 'react'
+import { type ReactElement, useEffect, useRef, useState } from 'react'
 import { type AccountAgeSettings as Settings, DEFAULT_AGE_DAYS } from '@shared/model'
 
 interface AccountAgeSettingsProps {
@@ -15,11 +15,17 @@ export function parseAgeDays(draft: string): number | undefined {
   return days >= 1 && days <= 365 ? days : undefined
 }
 
+/** The threshold to apply from a draft: valid and different from `saved`, else undefined. */
+export function pendingAgeDays(draft: string, saved: number): number | undefined {
+  const days = parseAgeDays(draft)
+  return days !== undefined && days !== saved ? days : undefined
+}
+
 /**
  * Account-age flagging: flag the messages of chatters whose account is younger than a number of
  * days, for review in the moderation panel. Nothing is sent to the platform. The day count is
- * edited as a draft and applied on Enter or leaving the field, so a half-typed number never
- * becomes the threshold; an invalid draft reverts.
+ * edited as a draft and applied on Enter, leaving the field or closing the settings, so a
+ * half-typed number never becomes the threshold; an invalid draft reverts.
  */
 export function AccountAgeSettings({ settings, onChange }: AccountAgeSettingsProps): ReactElement {
   const [draft, setDraft] = useState(String(settings.underDays))
@@ -27,12 +33,29 @@ export function AccountAgeSettings({ settings, onChange }: AccountAgeSettingsPro
     setDraft(String(settings.underDays))
   }, [settings.underDays])
 
+  // Closing the settings (Escape, the backdrop) unmounts the field without a blur: apply the
+  // draft then too. The ref holds what the cleanup needs from the last render.
+  const latest = useRef({ draft, saved: settings.underDays, onChange })
+  useEffect(() => {
+    latest.current = { draft, saved: settings.underDays, onChange }
+  })
+  useEffect(
+    () => () => {
+      const { draft: last, saved, onChange: apply } = latest.current
+      const days = pendingAgeDays(last, saved)
+      if (days !== undefined) {
+        apply({ underDays: days })
+      }
+    },
+    []
+  )
+
   const commit = (): void => {
-    const days = parseAgeDays(draft)
-    if (days === undefined) {
-      setDraft(String(settings.underDays))
-    } else if (days !== settings.underDays) {
+    const days = pendingAgeDays(draft, settings.underDays)
+    if (days !== undefined) {
       onChange({ underDays: days })
+    } else if (parseAgeDays(draft) === undefined) {
+      setDraft(String(settings.underDays))
     }
   }
 
@@ -66,7 +89,8 @@ export function AccountAgeSettings({ settings, onChange }: AccountAgeSettingsPro
         <span className="pc-setting-meta">
           <span className="pc-setting-name">younger than (days)</span>
           <span className="pc-setting-desc">
-            1–365; default {DEFAULT_AGE_DAYS}. Applied when you press Enter or leave the field.
+            1–365; default {DEFAULT_AGE_DAYS}. Applied when you press Enter, leave the field or
+            close the settings.
           </span>
         </span>
         <input

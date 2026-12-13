@@ -228,7 +228,12 @@ export function sanitizeAccountAge(value: unknown): AccountAgeSettings | undefin
     typeof days === 'number' && Number.isInteger(days) && days >= 1 && days <= 365
       ? days
       : DEFAULT_AGE_DAYS
-  return { enabled: input['enabled'] === true, underDays }
+  // The earlier shape listed rules and did nothing with an empty list: only one with rules was in
+  // use, so only that one stays switched on.
+  const rules = input['rules']
+  const earlierShape = !('underDays' in input) && 'rules' in input
+  const inUse = !earlierShape || (Array.isArray(rules) && rules.length > 0)
+  return { enabled: input['enabled'] === true && inUse, underDays }
 }
 
 /** Moderation settings from untrusted JSON, or undefined if not a valid object. */

@@ -353,6 +353,18 @@ describe('ConfigStore spelling and raw-log settings', () => {
 })
 
 describe('sanitizeAccountAge', () => {
+  // The earlier rule-list shape did nothing when its list was empty; switched on with an empty
+  // list it must not wake up as 7-day flagging.
+  it('keeps an earlier rule-list setting off unless it had rules', () => {
+    expect(sanitizeAccountAge({ enabled: true, dryRun: true, rules: [] })).toEqual({
+      enabled: false,
+      underDays: 7
+    })
+    expect(
+      sanitizeAccountAge({ enabled: true, rules: [{ underDays: 1, action: 'ban' }] })?.enabled
+    ).toBe(true)
+  })
+
   it('is off unless explicitly on, with the default threshold', () => {
     expect(sanitizeAccountAge({})).toEqual({ enabled: false, underDays: 7 })
     expect(sanitizeAccountAge({ enabled: 'yes' })).toEqual({ enabled: false, underDays: 7 })

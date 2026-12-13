@@ -48,9 +48,13 @@ export async function twitchCreatedAt(
 /** Helix's `created_at`: RFC 3339 in UTC ("2019-03-04T05:06:07Z", fractions allowed). */
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u
 
+/** How far a creation time may lie ahead of the local clock and still be read as "just now". */
+const CLOCK_SKEW_MS = 5 * 60_000
+
 /**
  * A creation time read strictly: Helix's documented format only (`Date.parse` alone accepts many
- * looser forms), and never in the future, which would make the account look brand new.
+ * looser forms), and not in the future. A time slightly ahead is a local clock running behind
+ * Twitch's on a brand-new account, read as created now; one further ahead is refused.
  */
 function createdTime(value: unknown, now: number): number | undefined {
   if (typeof value !== 'string' || !RFC3339_UTC.test(value)) {
@@ -61,5 +65,8 @@ function createdTime(value: unknown, now: number): number | undefined {
   if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 19) !== value.slice(0, 19)) {
     return undefined
   }
-  return time <= now ? time : undefined
+  if (time <= now) {
+    return time
+  }
+  return time - now <= CLOCK_SKEW_MS ? now : undefined
 }

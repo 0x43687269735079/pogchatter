@@ -15,7 +15,11 @@ describe('twitchCreatedAt', () => {
         { id: '222', login: 'newviewer', created_at: '2026-12-13T19:00:00Z', type: '' }
       ]
     })
-    const users = await twitchCreatedAt(helix, ['900000017', '222', '333'])
+    const users = await twitchCreatedAt(
+      helix,
+      ['900000017', '222', '333'],
+      Date.parse('2026-12-13T20:00:00Z')
+    )
     expect(helix).toHaveBeenCalledWith(
       'https://api.twitch.tv/helix/users?id=900000017&id=222&id=333'
     )
@@ -82,5 +86,18 @@ describe('twitchCreatedAt — strict creation times', () => {
     expect(await twitchCreatedAt(helix, ['1', '2', '3', '4', '5'], now)).toEqual([
       { id: '5', createdAt: Date.parse('2020-01-01T00:00:00.123Z') }
     ])
+  })
+
+  // A local clock a little behind Twitch's makes a brand-new account look created "in the future";
+  // dropping it would hide exactly the account the flag is for.
+  it('keeps an account created moments "ahead" of a slow local clock, as created now', async () => {
+    const now = Date.parse('2026-12-13T20:00:00Z')
+    const helix = helixReturning(200, {
+      data: [
+        { id: '1', created_at: '2026-12-13T20:01:30Z' },
+        { id: '2', created_at: '2026-12-13T20:10:00Z' }
+      ]
+    })
+    expect(await twitchCreatedAt(helix, ['1', '2'], now)).toEqual([{ id: '1', createdAt: now }])
   })
 })

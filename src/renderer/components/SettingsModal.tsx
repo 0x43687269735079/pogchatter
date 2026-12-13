@@ -3,6 +3,7 @@ import { emoteRetryBus } from '@renderer/emoteRetry'
 import { ModalShell } from '@renderer/components/ModalShell'
 import {
   type AppSettings,
+  type AccountAgeRule,
   type BanRule,
   BUFFER_SIZE_OPTIONS,
   type ChatLogSettings,
@@ -105,6 +106,7 @@ function EmoteReloadButton(): ReactElement {
 import { HighlightSettings } from '@renderer/components/HighlightSettings'
 import { ModerationSettings } from '@renderer/components/ModerationSettings'
 import { PrebanSettings } from '@renderer/components/PrebanSettings'
+import { AccountAgeSettings } from '@renderer/components/AccountAgeSettings'
 
 interface SettingsModalProps {
   settings: AppSettings
@@ -121,6 +123,8 @@ interface SettingsModalProps {
   /** Apply a pre-ban rules edit against the latest rules. */
   onPrebanChange: (apply: (rules: BanRule[]) => BanRule[]) => void
   onPrebanToggle: (patch: { enabled?: boolean; dryRun?: boolean }) => void
+  onAccountAgeChange: (apply: (rules: AccountAgeRule[]) => AccountAgeRule[]) => void
+  onAccountAgeToggle: (patch: { enabled?: boolean; dryRun?: boolean }) => void
   onClose: () => void
 }
 
@@ -138,6 +142,8 @@ export function SettingsModal({
   onModerationAlert,
   onPrebanChange,
   onPrebanToggle,
+  onAccountAgeChange,
+  onAccountAgeToggle,
   onClose
 }: SettingsModalProps): ReactElement {
   const log = settings.chatLog
@@ -536,6 +542,15 @@ export function SettingsModal({
             settings={settings.preban}
             onRulesChange={onPrebanChange}
             onToggle={onPrebanToggle}
+          />
+        </div>
+
+        <div className="pc-setting-group">
+          <div className="pc-setting-group-title">New accounts</div>
+          <AccountAgeSettings
+            settings={settings.accountAge}
+            onRulesChange={onAccountAgeChange}
+            onToggle={onAccountAgeToggle}
           />
         </div>
 

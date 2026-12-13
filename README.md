@@ -8,7 +8,13 @@ multi-column window. Built with Electron, React, and TypeScript.
 - Right-click moderation (report/block; remove/timeout/ban when you are a mod or the broadcaster)
 - Reveal deleted messages and highlight/ping on specific users or keywords
 - A moderation panel of flagged and held messages (optionally open from launch), and a user card
-  that can load a chatter's messages from your local chat logs across every logged stream
+  with private moderator notes that can load a chatter's messages from your local chat logs, for
+  the chat you're in or across every logged stream (also opened from a row of the YouTube chat
+  stats)
+- Account-age rules: ban, time out or flag for review chatters whose account is newer than a set
+  number of days (off and dry-run by default; YouTube ages come from the moderator channel panel)
+- Live stream details on each column: viewers, uptime, title, category and likes
+- Chatter name colours lightened where needed so dark names (navy, black) stay readable
 - 7TV / BTTV / FFZ and Twitch emotes, plus the live YouTube emoji catalog
 - A donations tab collecting Super Chats, members, cheers, subs and StreamElements tips for the
   streamers you choose (right-click a tab), grouped per streamer across both platforms, with

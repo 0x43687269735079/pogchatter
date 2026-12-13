@@ -2845,3 +2845,8 @@ body,
 .pc-don-state:hover {
   color: var(--accent);
 }
+/* Account-age rule row: the day count is a short number field, not a full-width pattern box. */
+.pc-hl-pattern.pc-age-days {
+  flex: 0 0 64px;
+  min-width: 0;
+}

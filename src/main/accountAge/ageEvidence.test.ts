@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extractChannelCreateTime, ageVerdict, parseJoinedText } from '@main/accountAge/ageEvidence'
+import { ageVerdict, parseJoinedText, readJoinedText } from '@main/accountAge/ageEvidence'
 
 const NOW = Date.parse('2026-12-13T20:00:00Z')
 const HOUR = 3_600_000
@@ -50,54 +50,54 @@ describe('parseJoinedText', () => {
   })
 })
 
-describe('extractChannelCreateTime', () => {
-  const panel = {
-    content: {
-      engagementPanelSectionListRenderer: {
-        content: {
-          sectionListRenderer: {
-            contents: [
-              {
-                liveChatProfileIdentityViewModel: {
-                  channelName: { content: '@somechatter' },
-                  channelCreateTime: { content: 'Joined 9 years ago' },
-                  channelSubscriberCount: { content: '4 subscribers' }
-                }
-              },
-              { listItemViewModel: { title: { content: 'Moderated activities in the last year' } } }
-            ]
-          }
+describe('readJoinedText', () => {
+  /** A moderator channel-activity panel in the captured shape, with these list items. */
+  function panel(items: unknown[]): unknown {
+    return {
+      content: {
+        engagementPanelSectionListRenderer: {
+          content: { sectionListRenderer: { contents: items } }
         }
       }
     }
   }
-
-  it('finds the join text in the captured panel shape', () => {
-    expect(extractChannelCreateTime(panel)).toBe('Joined 9 years ago')
-  })
-
-  it('answers undefined for a panel without it, and for any other input', () => {
-    for (const value of [
-      undefined,
-      null,
-      'x',
-      1,
-      [],
-      {},
-      { liveChatProfileIdentityViewModel: {} }
-    ]) {
-      expect(extractChannelCreateTime(value)).toBeUndefined()
+  const identity = (text: string): unknown => ({
+    liveChatProfileIdentityViewModel: {
+      channelName: { content: '@somechatter' },
+      channelCreateTime: { content: text },
+      channelSubscriberCount: { content: '4 subscribers' }
     }
   })
+  const heading = {
+    listItemViewModel: { title: { content: 'Moderated activities in the last year' } }
+  }
 
-  it('stays bounded on a deeply nested response', () => {
-    let deep: unknown = {
-      liveChatProfileIdentityViewModel: { channelCreateTime: { content: 'x' } }
+  it('reads the join text from the captured panel shape', () => {
+    expect(readJoinedText(panel([identity('Joined 9 years ago'), heading]))).toEqual({
+      kind: 'text',
+      text: 'Joined 9 years ago'
+    })
+  })
+
+  it('has no text for a panel without one, or with two that disagree', () => {
+    expect(readJoinedText(panel([heading]))).toEqual({ kind: 'no-text' })
+    expect(
+      readJoinedText(panel([identity('Joined 9 years ago'), identity('Joined 2 days ago')]))
+    ).toEqual({ kind: 'no-text' })
+  })
+
+  it('ignores a join text anywhere but the panel list', () => {
+    const elsewhere = {
+      ...(panel([heading]) as object),
+      other: { a: identity('Joined 2 days ago') }
     }
-    for (let i = 0; i < 100; i++) {
-      deep = { a: deep }
+    expect(readJoinedText(elsewhere)).toEqual({ kind: 'no-text' })
+  })
+
+  it('is not a panel for any other shape', () => {
+    for (const value of [undefined, null, 'x', 1, [], {}, { content: {} }]) {
+      expect(readJoinedText(value)).toEqual({ kind: 'no-panel' })
     }
-    expect(extractChannelCreateTime(deep)).toBeUndefined()
   })
 })
 

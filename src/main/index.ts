@@ -1130,6 +1130,8 @@ void app
       // login would. (No-op when nothing's open yet, or when not logged in.)
       if (ytAuth.isLoggedIn) {
         void sourceManager.reconnectByPlatform('youtube')
+        // Lookups made before the restore ran signed out; answer them afresh, as a login would.
+        accountAges?.resetPlatform('youtube')
       }
     })
 

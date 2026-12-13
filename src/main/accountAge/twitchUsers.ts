@@ -7,14 +7,17 @@ const HELIX_USERS = 'https://api.twitch.tv/helix/users'
  * each user object carries `id` and `created_at`, an RFC 3339 time — dev.twitch.tv/docs/api/
  * reference/#get-users). Accounts Helix doesn't return (deleted, suspended) are simply absent.
  * Throws when the request can't be made or fails, so the caller can tell that from "not found".
+ * A creation time that isn't in Helix's format, or is in the future, leaves its account out.
  *
  * Args:
  *   helix: Fetch with the signed-in user's token (see `TwitchAuthManager.helixFetch`).
  *   ids: At most 100 numeric user ids.
+ *   now: The current time, which no creation time may be after.
  */
 export async function twitchCreatedAt(
   helix: HelixFetch,
-  ids: readonly string[]
+  ids: readonly string[],
+  now: number = Date.now()
 ): Promise<Array<{ id: string; createdAt: number }>> {
   if (ids.length === 0) {
     return []
@@ -34,10 +37,29 @@ export async function twitchCreatedAt(
   const users: Array<{ id: string; createdAt: number }> = []
   for (const user of Array.isArray(body.data) ? body.data : []) {
     const { id, created_at: createdAt } = (user ?? {}) as Record<string, unknown>
-    const time = typeof createdAt === 'string' ? Date.parse(createdAt) : Number.NaN
-    if (typeof id === 'string' && ids.includes(id) && Number.isFinite(time)) {
+    const time = createdTime(createdAt, now)
+    if (typeof id === 'string' && ids.includes(id) && time !== undefined) {
       users.push({ id, createdAt: time })
     }
   }
   return users
+}
+
+/** Helix's `created_at`: RFC 3339 in UTC ("2016-12-14T20:32:28Z", fractions allowed). */
+const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u
+
+/**
+ * A creation time read strictly: Helix's documented format only (`Date.parse` alone accepts many
+ * looser forms), and never in the future, which would make the account look brand new.
+ */
+function createdTime(value: unknown, now: number): number | undefined {
+  if (typeof value !== 'string' || !RFC3339_UTC.test(value)) {
+    return undefined
+  }
+  const time = Date.parse(value)
+  // Date.parse rolls an impossible date over (30 February → 1 March); it must print back unchanged.
+  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 19) !== value.slice(0, 19)) {
+    return undefined
+  }
+  return time <= now ? time : undefined
 }

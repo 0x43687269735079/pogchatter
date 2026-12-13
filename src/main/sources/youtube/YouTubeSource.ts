@@ -20,7 +20,7 @@ import { emojiSendMap, toResolvedEmotes } from '@main/sources/youtube/youtubeEmo
 import { YouTubeSignaler } from '@main/sources/youtube/YouTubeSignaler'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 import { parseUpdatedMetadata } from '@main/sources/youtube/updatedMetadata'
-import { extractChannelCreateTime } from '@main/accountAge/ageEvidence'
+import { type JoinedTextResult, readJoinedText } from '@main/accountAge/ageEvidence'
 import { buildLiveStatus } from '@main/sources/liveStatus'
 
 // The reverse-engineered push "signaler" drives a live chat's updates in real time, with
@@ -342,19 +342,26 @@ export class YouTubeSource extends BaseChatSource {
 
   /**
    * When an author joined YouTube, as the moderator channel-activity panel words it ("Joined 15
-   * years ago"), for account-age rules. The same signed-in request as the user card's moderation
-   * history, so it is only answered where the account moderates; undefined when the panel isn't
-   * available (no live video yet, signed out, not a moderator) or carries no join text.
+   * years ago"), for account-age flagging. The same signed-in request as the user card's moderation
+   * history, so it is only answered where the account moderates. `transient` while the column has
+   * no live video yet or the request failed; `unavailable` when signed out or the response isn't the
+   * moderator panel; `no-text` when the panel has no join text for this author.
    */
-  async channelJoinedText(userId: string): Promise<string | undefined> {
+  async channelJoinedText(userId: string): Promise<JoinedTextResult> {
     const videoId = this.#videoId
     const broadcaster = this.#channelId
     if (videoId === undefined || broadcaster === undefined) {
-      return undefined
+      return { kind: 'transient' }
     }
-    return extractChannelCreateTime(
-      await this.#auth.getChannelActivity(broadcaster, videoId, userId)
-    )
+    const read = await this.#auth.readChannelActivity(broadcaster, videoId, userId)
+    if (read.kind === 'logged-out') {
+      return { kind: 'unavailable' }
+    }
+    if (read.kind === 'failed') {
+      return { kind: 'transient' }
+    }
+    const joined = readJoinedText(read.data)
+    return joined.kind === 'no-panel' ? { kind: 'unavailable' } : joined
   }
 
   /** Begin a new lifecycle generation; returns its token. */

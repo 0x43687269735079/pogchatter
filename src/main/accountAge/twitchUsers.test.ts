@@ -60,3 +60,27 @@ describe('twitchCreatedAt', () => {
     expect(await twitchCreatedAt(helix, [])).toEqual([])
   })
 })
+
+describe('twitchCreatedAt — strict creation times', () => {
+  it('leaves out an account whose created_at is not in Helix’s format or is in the future', async () => {
+    const now = Date.parse('2026-12-13T20:00:00Z')
+    const helix = vi.fn<HelixFetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: '1', created_at: '2099-01-01T00:00:00Z' },
+              { id: '2', created_at: '2020-01-01' },
+              { id: '3', created_at: 'Wed, 01 Jan 2020 00:00:00 GMT' },
+              { id: '4', created_at: '2020-02-30T00:00:00Z' },
+              { id: '5', created_at: '2020-01-01T00:00:00.123Z' }
+            ]
+          }),
+          { status: 200 }
+        )
+    )
+    expect(await twitchCreatedAt(helix, ['1', '2', '3', '4', '5'], now)).toEqual([
+      { id: '5', createdAt: Date.parse('2020-01-01T00:00:00.123Z') }
+    ])
+  })
+})

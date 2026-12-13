@@ -3,6 +3,7 @@ import {
   AccountAgeResolver,
   type AccountAgeResolverDeps
 } from '@main/accountAge/AccountAgeResolver'
+import type { JoinedTextResult } from '@main/accountAge/ageEvidence'
 
 const NOW = Date.parse('2026-12-13T20:00:00Z')
 const YT_A = 'UCaaaaaaaaaaaaaaaaaaaaaa'
@@ -17,7 +18,12 @@ function setup(over: Partial<AccountAgeResolverDeps> = {}): {
   const twitchUsers = vi.fn(async (ids: string[]) =>
     ids.filter((id) => id !== '404').map((id) => ({ id, createdAt: NOW - Number(id) * 1000 }))
   )
-  const youtubeJoinedText = vi.fn(async () => 'Joined 3 days ago')
+  const youtubeJoinedText = vi.fn(
+    async (_channelId: string, _userId: string): Promise<JoinedTextResult> => ({
+      kind: 'text',
+      text: 'Joined 3 days ago'
+    })
+  )
   const onUnrecognized = vi.fn()
   const resolver = new AccountAgeResolver({
     twitchUsers,
@@ -141,6 +147,8 @@ describe('AccountAgeResolver — Twitch', () => {
 })
 
 describe('AccountAgeResolver — YouTube', () => {
+  const text = (t: string): JoinedTextResult => ({ kind: 'text', text: t })
+
   it('reads the panel’s join text into a creation window', async () => {
     const { resolver, youtubeJoinedText } = setup()
     const lookup = resolver.lookup('youtube', 'youtube:@somecreator', YT_A)
@@ -154,46 +162,96 @@ describe('AccountAgeResolver — YouTube', () => {
     }
   })
 
-  it('asks one at a time, at least 1.5 s apart', async () => {
+  it('asks one at a time, at least 4 s apart, and queues at most 30', async () => {
     const { resolver, youtubeJoinedText } = setup()
-    void resolver.lookup('youtube', 'youtube:c', YT_A)
-    void resolver.lookup('youtube', 'youtube:c', YT_B)
+    const ids = Array.from({ length: 32 }, (_, i) => `UC${String(i).padStart(22, 'x')}`)
+    const lookups = ids.map((id) => resolver.lookup('youtube', 'youtube:c', id))
     await vi.advanceTimersByTimeAsync(0)
     expect(youtubeJoinedText).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(1499)
+    await vi.advanceTimersByTimeAsync(3999)
     expect(youtubeJoinedText).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(1)
     expect(youtubeJoinedText).toHaveBeenCalledTimes(2)
+    // 1 started at once + 30 queued; the 32nd was refused.
+    await expect(lookups[31]).resolves.toEqual({ ok: false, reason: 'overloaded' })
   })
 
-  it('stops asking a column whose panel gives nothing for 5 minutes', async () => {
+  it('backs a column off when its panel is unavailable, without spending spacing on its queued jobs', async () => {
     const { resolver, youtubeJoinedText } = setup()
-    youtubeJoinedText.mockResolvedValueOnce(undefined)
-    const first = resolver.lookup('youtube', 'youtube:notmod', YT_A)
+    youtubeJoinedText.mockImplementation(async (channelId) =>
+      channelId === 'youtube:notmod' ? { kind: 'unavailable' } : text('Joined 3 days ago')
+    )
+    const notMod = Array.from({ length: 10 }, (_, i) =>
+      resolver.lookup('youtube', 'youtube:notmod', `UC${String(i).padStart(22, 'n')}`)
+    )
+    const healthy = resolver.lookup('youtube', 'youtube:mod', YT_B)
     await vi.advanceTimersByTimeAsync(0)
-    await expect(first).resolves.toEqual({ ok: false, reason: 'unavailable' })
-    await expect(resolver.lookup('youtube', 'youtube:notmod', YT_B)).resolves.toEqual({
+    await expect(notMod[0]).resolves.toEqual({ ok: false, reason: 'unavailable' })
+    await vi.advanceTimersByTimeAsync(4000)
+    // The nine backed-off jobs were settled without requests; the healthy one went next.
+    await expect(healthy).resolves.toMatchObject({ ok: true })
+    expect(youtubeJoinedText).toHaveBeenCalledTimes(2)
+    await expect(Promise.all(notMod)).resolves.toHaveLength(10)
+  })
+
+  it('keeps a failed request from backing off the column', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    youtubeJoinedText.mockResolvedValueOnce({ kind: 'transient' })
+    const first = resolver.lookup('youtube', 'youtube:c', YT_A)
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(first).resolves.toEqual({ ok: false, reason: 'transient' })
+    const other = resolver.lookup('youtube', 'youtube:c', YT_B)
+    await vi.advanceTimersByTimeAsync(4000)
+    await expect(other).resolves.toMatchObject({ ok: true })
+  })
+
+  it('treats a request that never answers as failed after 15 s, and goes on', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    youtubeJoinedText.mockImplementationOnce(() => new Promise(() => {}))
+    const stuck = resolver.lookup('youtube', 'youtube:c', YT_A)
+    const next = resolver.lookup('youtube', 'youtube:c', YT_B)
+    await vi.advanceTimersByTimeAsync(15_000)
+    await expect(stuck).resolves.toEqual({ ok: false, reason: 'transient' })
+    await vi.advanceTimersByTimeAsync(4000)
+    await expect(next).resolves.toMatchObject({ ok: true })
+  })
+
+  it('remembers an author with no join text as not found', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    youtubeJoinedText.mockResolvedValueOnce({ kind: 'no-text' })
+    const first = resolver.lookup('youtube', 'youtube:c', YT_A)
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(first).resolves.toEqual({ ok: false, reason: 'not-found' })
+    await expect(resolver.lookup('youtube', 'youtube:c', YT_A)).resolves.toEqual({
       ok: false,
-      reason: 'unavailable'
+      reason: 'not-found'
     })
     expect(youtubeJoinedText).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(5 * 60_000)
-    const later = resolver.lookup('youtube', 'youtube:notmod', YT_B)
-    await vi.advanceTimersByTimeAsync(0)
-    await expect(later).resolves.toMatchObject({ ok: true })
   })
 
-  it('never acts on wording it doesn’t understand, and reports its shape once', async () => {
+  it('asks each column separately: one column’s missing panel never answers for another', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    youtubeJoinedText.mockImplementation(async (channelId) =>
+      channelId === 'youtube:notmod' ? { kind: 'unavailable' } : text('Joined 3 days ago')
+    )
+    const viaNotMod = resolver.lookup('youtube', 'youtube:notmod', YT_A)
+    const viaMod = resolver.lookup('youtube', 'youtube:mod', YT_A)
+    await vi.advanceTimersByTimeAsync(4000)
+    await expect(viaNotMod).resolves.toEqual({ ok: false, reason: 'unavailable' })
+    await expect(viaMod).resolves.toMatchObject({ ok: true })
+  })
+
+  it('never acts on wording it doesn’t understand, and reports its masked shape once', async () => {
     const { resolver, youtubeJoinedText, onUnrecognized } = setup()
-    youtubeJoinedText.mockResolvedValue('Joined today')
+    youtubeJoinedText.mockResolvedValue(text('Joined today, said SomeName'))
     const first = resolver.lookup('youtube', 'youtube:c', YT_A)
     await vi.advanceTimersByTimeAsync(0)
     await expect(first).resolves.toEqual({ ok: false, reason: 'unrecognized' })
     const second = resolver.lookup('youtube', 'youtube:c', YT_B)
-    await vi.advanceTimersByTimeAsync(2000)
+    await vi.advanceTimersByTimeAsync(4000)
     await expect(second).resolves.toEqual({ ok: false, reason: 'unrecognized' })
     expect(onUnrecognized).toHaveBeenCalledTimes(1)
-    expect(onUnrecognized).toHaveBeenCalledWith('Joined today')
+    expect(onUnrecognized).toHaveBeenCalledWith('w w. w w')
   })
 
   it('refuses a display name in place of a channel id without asking', async () => {
@@ -209,16 +267,24 @@ describe('AccountAgeResolver — YouTube', () => {
     expect(youtubeJoinedText).not.toHaveBeenCalled()
   })
 
-  it('forgets unavailable columns when the YouTube login changes', async () => {
+  it('after a login change, ignores answers to earlier requests and asks afresh', async () => {
     const { resolver, youtubeJoinedText } = setup()
-    youtubeJoinedText.mockResolvedValueOnce(undefined)
-    const first = resolver.lookup('youtube', 'youtube:c', YT_A)
+    let answer: ((result: JoinedTextResult) => void) | undefined
+    youtubeJoinedText.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const before = resolver.lookup('youtube', 'youtube:c', YT_A)
     await vi.advanceTimersByTimeAsync(0)
-    await first
     resolver.resetPlatform('youtube')
-    const again = resolver.lookup('youtube', 'youtube:c', YT_A)
-    await vi.advanceTimersByTimeAsync(2000)
-    await expect(again).resolves.toMatchObject({ ok: true })
+    answer?.({ kind: 'unavailable' })
+    await expect(before).resolves.toEqual({ ok: false, reason: 'transient' })
+    // The old answer neither backed the column off nor was cached.
+    const after = resolver.lookup('youtube', 'youtube:c', YT_A)
+    await vi.advanceTimersByTimeAsync(4000)
+    await expect(after).resolves.toMatchObject({ ok: true })
   })
 })
 

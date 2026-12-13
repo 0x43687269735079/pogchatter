@@ -56,31 +56,55 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * The `channelCreateTime` text in a moderator channel-activity panel response
- * (`liveChatProfileIdentityViewModel.channelCreateTime.content`), wherever it sits in the panel;
- * undefined when the panel has none. The walk is bounded, so a hostile response can't recurse
- * without end.
+ * The outcome of asking a column for an author's join text: the text; no text for that author
+ * (`no-text`); the panel isn't available in that column (`unavailable`: signed out, or not a
+ * moderator there); or the request failed or the column isn't ready (`transient`).
  */
-export function extractChannelCreateTime(panel: unknown): string | undefined {
-  const stack: Array<{ node: unknown; depth: number }> = [{ node: panel, depth: 0 }]
-  let visited = 0
-  while (stack.length > 0 && visited < 20_000) {
-    const { node, depth } = stack.pop() ?? { node: undefined, depth: 0 }
-    visited += 1
-    if (!isObject(node) || depth > 24) {
-      continue
-    }
-    const identity = node['liveChatProfileIdentityViewModel']
+export type JoinedTextResult =
+  | { kind: 'text'; text: string }
+  | { kind: 'no-text' }
+  | { kind: 'unavailable' }
+  | { kind: 'transient' }
+
+/** What a moderator channel-activity panel says about an author's join date. */
+export type PanelJoinedText =
+  | { kind: 'text'; text: string }
+  /** A panel, but no single join text in it (none, or two that disagree). */
+  | { kind: 'no-text' }
+  /** Not the moderator panel at all (what a non-moderator, or an error page, gets). */
+  | { kind: 'no-panel' }
+
+/**
+ * The join text of a moderator channel-activity panel, read from where the captured panels hold it:
+ * `content.engagementPanelSectionListRenderer.content.sectionListRenderer.contents[]` items of
+ * `liveChatProfileIdentityViewModel.channelCreateTime.content`. Only that list is read (no search
+ * of the whole response), and two different join texts in it are treated as none.
+ */
+export function readJoinedText(panel: unknown): PanelJoinedText {
+  const contents = isObject(panel)
+    ? ((
+        (panel['content'] as Record<string, unknown> | undefined)?.[
+          'engagementPanelSectionListRenderer'
+        ] as Record<string, unknown> | undefined
+      )?.['content'] as Record<string, unknown> | undefined)
+    : undefined
+  const list = (contents?.['sectionListRenderer'] as Record<string, unknown> | undefined)?.[
+    'contents'
+  ]
+  if (!Array.isArray(list)) {
+    return { kind: 'no-panel' }
+  }
+  const texts = new Set<string>()
+  for (const item of list) {
+    const identity = isObject(item) ? item['liveChatProfileIdentityViewModel'] : undefined
     const created = isObject(identity) ? identity['channelCreateTime'] : undefined
     const text = isObject(created) ? created['content'] : undefined
     if (typeof text === 'string' && text !== '') {
-      return text
-    }
-    for (const child of Object.values(node)) {
-      stack.push({ node: child, depth: depth + 1 })
+      texts.add(text)
     }
   }
-  return undefined
+  const [only] = texts
+  return texts.size === 1 && only !== undefined ? { kind: 'text', text: only } : { kind: 'no-text' }
 }
 
 /**

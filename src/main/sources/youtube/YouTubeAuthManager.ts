@@ -594,6 +594,33 @@ export class YouTubeAuthManager {
   }
 
   /**
+   * The moderator channel-activity panel for one chat author, telling apart why it is missing:
+   * `logged-out` (no signed-in session), `failed` (the request failed, even after the usual auth
+   * recovery), or the raw `panel` response. {@link getChannelActivity} folds the first two into
+   * `undefined` for the best-effort user card; account-age lookups need the difference.
+   */
+  async readChannelActivity(
+    broadcasterChannelId: string,
+    videoId: string,
+    targetChannelId: string
+  ): Promise<{ kind: 'logged-out' } | { kind: 'failed' } | { kind: 'panel'; data: unknown }> {
+    if (this.#authed === undefined) {
+      return { kind: 'logged-out' }
+    }
+    const failed = Symbol('failed')
+    const data = await this.#readWithAuthRecovery<unknown>(async (yt) => {
+      const params = encodeChannelActivityParams(broadcasterChannelId, videoId, targetChannelId)
+      const response = await yt.actions.execute('get_panel', {
+        panelId: 'PAlc_channel_activity',
+        params,
+        parse: false
+      })
+      return response.data
+    }, failed)
+    return data === failed ? { kind: 'failed' } : { kind: 'panel', data }
+  }
+
+  /**
    * Run one of {@link getMessageActions}'s actions on a message. Re-fetches the menu (the token is
    * stable) and executes the chosen item's endpoint. An endpoint that opens a confirmation dialog
    * (block) is first resolved to the dialog's confirm button — the UI already confirmed the action.

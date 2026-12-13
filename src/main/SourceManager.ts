@@ -13,6 +13,7 @@ import type {
 import { legacyStreamerKey } from '@shared/streamerKey'
 import type { ChatSource, CurrentStream } from '@main/sources/ChatSource'
 import { channelId } from '@main/sources/channelId'
+import type { JoinedTextResult } from '@main/accountAge/ageEvidence'
 
 /** A source's emote identity: the platform + channel id its third-party emotes load under. */
 export interface EmoteScope {
@@ -383,9 +384,14 @@ export class SourceManager {
     return await this.#sources.get(channelId)?.getUserModerationHistory?.(userId)
   }
 
-  /** An author's join text from a column's moderator panel (YouTube); undefined when unavailable. */
-  async channelJoinedText(channelId: string, userId: string): Promise<string | undefined> {
-    return await this.#sources.get(channelId)?.channelJoinedText?.(userId)
+  /** An author's join text from a column's moderator panel (YouTube); see {@link JoinedTextResult}. */
+  async channelJoinedText(channelId: string, userId: string): Promise<JoinedTextResult> {
+    const source = this.#sources.get(channelId)
+    if (source?.channelJoinedText === undefined) {
+      // No such column (closed meanwhile), or a platform without the panel.
+      return source === undefined ? { kind: 'transient' } : { kind: 'unavailable' }
+    }
+    return await source.channelJoinedText(userId)
   }
 
   /** Re-fetch every source's native emotes (Twitch channel emotes, YouTube emoji catalogs). */

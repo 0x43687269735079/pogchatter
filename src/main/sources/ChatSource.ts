@@ -9,6 +9,7 @@ import type {
   UserModerationActivity,
   UserProfile
 } from '@shared/model'
+import type { JoinedTextResult } from '@main/accountAge/ageEvidence'
 
 export interface ChatSourceEventMap {
   message: [message: ChatMessage]
@@ -87,7 +88,7 @@ export interface ChatSource {
    * When an author joined the platform, as the moderator channel-activity panel words it
    * ("Joined 15 years ago"); undefined when the panel isn't available here (YouTube).
    */
-  channelJoinedText?(userId: string): Promise<string | undefined>
+  channelJoinedText?(userId: string): Promise<JoinedTextResult>
   /** Normalised username identifying the streamer across platforms, once known. */
   streamerKey?(): string
   /** The YouTube creator channel (id + name) this source's chat belongs to, once resolved. */

@@ -1,11 +1,16 @@
 import type { Platform } from '@shared/model'
-import { type CreationWindow, parseJoinedText } from '@main/accountAge/ageEvidence'
+import { isAccountId } from '@shared/accountId'
+import {
+  type CreationWindow,
+  type JoinedTextResult,
+  parseJoinedText
+} from '@main/accountAge/ageEvidence'
 
-/** Why an account's age is unknown; every one of them means "take no action". */
+/** Why an account's age is unknown; every one of them means "no flag". */
 export type AgeUnknownReason =
   /** Twitch: not signed in, so Helix can't be asked. */
   | 'logged-out'
-  /** YouTube: the channel-activity panel gave nothing (not signed in, not a moderator, failed). */
+  /** YouTube: the moderator panel isn't available in that column (signed out, not a moderator). */
   | 'unavailable'
   /** YouTube: the join text is worded in a way that isn't understood. */
   | 'unrecognized'
@@ -24,28 +29,27 @@ export interface AccountAgeResolverDeps {
   /** Helix users by id (at most 100): each found account's id and creation time. Throws on failure. */
   twitchUsers(ids: string[]): Promise<Array<{ id: string; createdAt: number }>>
   twitchLoggedIn(): boolean
-  /**
-   * The moderator channel-activity panel's join text for a YouTube author, read through the
-   * column's source; undefined when the panel isn't available there.
-   */
-  youtubeJoinedText(channelId: string, userId: string): Promise<string | undefined>
-  /** Told once per distinct shape of join text that couldn't be read. */
-  onUnrecognized?: (text: string) => void
+  /** The moderator channel-activity panel's join text for a YouTube author, read through a column. */
+  youtubeJoinedText(channelId: string, userId: string): Promise<JoinedTextResult>
+  /** Told once per distinct shape of join text that couldn't be read (letters and digits masked). */
+  onUnrecognized?: (shape: string) => void
   now?: () => number
 }
-
-const TWITCH_ID = /^\d{1,20}$/u
-const YOUTUBE_ID = /^UC[\w-]{22}$/u
 
 /** Helix takes at most 100 ids per `GET /users`; unseen ids wait this long to share a call. */
 const TWITCH_BATCH = 100
 const TWITCH_DELAY_MS = 2000
 const TWITCH_QUEUE_CAP = 1000
-/** One YouTube panel request at a time, at least this far apart, at most this many waiting. */
-const YOUTUBE_SPACING_MS = 1500
-const YOUTUBE_QUEUE_CAP = 200
-/** After a YouTube column's panel gives nothing, it isn't asked again for this long. */
+/**
+ * One YouTube panel request at a time, at least this far apart, at most this many waiting: a pace
+ * no faster than a moderator opening chatters' cards by hand.
+ */
+const YOUTUBE_SPACING_MS = 4000
+const YOUTUBE_QUEUE_CAP = 30
+/** After a YouTube column's panel is unavailable, it isn't asked again for this long. */
 const YOUTUBE_CHANNEL_BACKOFF_MS = 5 * 60_000
+/** A request that hasn't answered by then counts as failed (its late answer is ignored). */
+const REQUEST_DEADLINE_MS = 15_000
 /** How long a "not found" or an unreadable join text is remembered; a failure, for an account. */
 const NEGATIVE_TTL_MS = 10 * 60_000
 const TRANSIENT_TTL_MS = 30_000
@@ -57,9 +61,13 @@ interface Waiter {
 }
 
 interface YouTubeJob {
-  key: string
+  /** Joins concurrent lookups: per column, since availability is per column. */
+  waitKey: string
+  /** The answer's cache key: per account. */
+  cacheKey: string
   channelId: string
   userId: string
+  generation: number
 }
 
 function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
@@ -74,22 +82,40 @@ function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
   }
 }
 
-/** The shape of a join text, for logging it without the number (e.g. "Joined # days ago"). */
+/** A join text's shape with its words and numbers masked ("w w # w w"), safe to log. */
 function textShape(text: string): string {
-  return text.replace(/\d+/gu, '#').slice(0, 64)
+  return text
+    .replace(/\p{L}+/gu, 'w')
+    .replace(/\d+/gu, '#')
+    .replace(/[^w# ]/gu, '.')
+    .slice(0, 40)
+}
+
+/** `promise`, or a rejection after `ms` (the late result is then ignored). */
+function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`no answer within ${ms} ms`))
+    }, ms)
+  })
+  return Promise.race([promise, deadline]).finally(() => {
+    clearTimeout(timer)
+  })
 }
 
 /**
- * Finds when accounts were created, for account-age rules: Twitch from Helix (exact, batched up
- * to 100 ids), YouTube from the moderator channel-activity panel's relative join text (one
- * request at a time, spaced, per column). Every lookup resolves (never rejects) with a creation
- * window or the reason it is unknown; concurrent lookups of one account share one request.
+ * Finds when accounts were created, for account-age flagging: Twitch from Helix (exact, batched up
+ * to 100 ids, one call in flight), YouTube from the moderator channel-activity panel's relative join
+ * text (one request at a time, ≥4 s apart, through the chat's column). Every lookup resolves (never
+ * rejects) with a creation window or the reason it is unknown; concurrent lookups share a request
+ * (YouTube's per column, since the panel's availability is per column).
  *
- * Bounded throughout: queues refuse past their caps (`overloaded`), and the caches keep at most
- * {@link CACHE_CAP} accounts. Creation windows don't expire (creation time doesn't change); "not
- * found" and unreadable text are remembered for 10 minutes, a failure for 30 seconds, a YouTube
- * column whose panel gives nothing for 5 minutes. {@link resetPlatform} forgets the negative
- * answers when that platform's login changes.
+ * Bounded throughout: queues refuse past their caps (`overloaded`), each request has a 15 s deadline,
+ * and the caches keep at most {@link CACHE_CAP} accounts. Creation windows don't expire; "not found"
+ * and unreadable text are remembered for 10 minutes, a failure for 30 seconds, a column whose panel
+ * is unavailable for 5 minutes. {@link resetPlatform} starts a new generation for that platform's
+ * login: answers to requests made before it are passed on as `transient` and never cached.
  */
 export class AccountAgeResolver {
   readonly #deps: AccountAgeResolverDeps
@@ -97,9 +123,9 @@ export class AccountAgeResolver {
   readonly #created = new Map<string, CreationWindow>()
   readonly #unknown = new Map<string, { reason: AgeUnknownReason; until: number }>()
   readonly #waiting = new Map<string, Waiter[]>()
-  readonly #twitchQueue: string[] = []
+  readonly #generation: Record<Platform, number> = { twitch: 0, youtube: 0 }
+  readonly #twitchQueue: Array<{ userId: string; waitKey: string; generation: number }> = []
   #twitchTimer: ReturnType<typeof setTimeout> | undefined
-  /** A Helix call is in flight: further ids wait in the queue (bounded) for the next one. */
   #twitchBusy = false
   readonly #youtubeQueue: YouTubeJob[] = []
   #youtubeTimer: ReturnType<typeof setTimeout> | undefined
@@ -123,30 +149,38 @@ export class AccountAgeResolver {
    *   userId: The account id.
    */
   lookup(platform: Platform, channelId: string, userId: string): Promise<AgeLookup> {
-    const valid = platform === 'twitch' ? TWITCH_ID.test(userId) : YOUTUBE_ID.test(userId)
-    if (!valid) {
+    if (!isAccountId(platform, userId)) {
       return Promise.resolve({ ok: false, reason: 'invalid-id' })
     }
-    const key = `${platform}:${userId}`
-    const known = this.#cached(key)
+    const cacheKey = `${platform}:${userId}`
+    const known = this.#cached(cacheKey)
     if (known !== undefined) {
       return Promise.resolve(known)
     }
     if (this.#disposed) {
       return Promise.resolve({ ok: false, reason: 'transient' })
     }
-    const pending = this.#waiting.get(key)
+    const generation = this.#generation[platform]
+    const waitKey =
+      platform === 'youtube'
+        ? `${cacheKey}|${channelId}|${generation}`
+        : `${cacheKey}|${generation}`
+    const pending = this.#waiting.get(waitKey)
     if (pending !== undefined) {
       return new Promise((resolve) => pending.push({ resolve }))
     }
     if (platform === 'twitch') {
-      return this.#queueTwitch(key, userId)
+      return this.#queueTwitch(waitKey, userId, generation)
     }
-    return this.#queueYouTube(key, channelId, userId)
+    return this.#queueYouTube({ waitKey, cacheKey, channelId, userId, generation })
   }
 
-  /** Forget a platform's failures and unavailable columns (its login changed). */
+  /**
+   * A platform's login changed: forget its failures and unavailable columns, and treat answers to
+   * requests already made as `transient` (they were asked as the previous login).
+   */
   resetPlatform(platform: Platform): void {
+    this.#generation[platform] += 1
     for (const key of this.#unknown.keys()) {
       if (key.startsWith(`${platform}:`)) {
         this.#unknown.delete(key)
@@ -165,50 +199,68 @@ export class AccountAgeResolver {
     this.#twitchQueue.length = 0
     this.#youtubeQueue.length = 0
     for (const key of this.#waiting.keys()) {
-      this.#settle(key, { ok: false, reason: 'transient' })
+      this.#resolveWaiters(key, { ok: false, reason: 'transient' })
     }
   }
 
-  #cached(key: string): AgeLookup | undefined {
-    const created = this.#created.get(key)
+  #cached(cacheKey: string): AgeLookup | undefined {
+    const created = this.#created.get(cacheKey)
     if (created !== undefined) {
       return { ok: true, created }
     }
-    const unknown = this.#unknown.get(key)
+    const unknown = this.#unknown.get(cacheKey)
     if (unknown !== undefined && unknown.until > this.#now()) {
       return { ok: false, reason: unknown.reason }
     }
     return undefined
   }
 
-  #settle(key: string, lookup: AgeLookup, ttl?: number): void {
-    if (lookup.ok) {
-      setBounded(this.#created, key, lookup.created)
-    } else if (ttl !== undefined) {
-      setBounded(this.#unknown, key, { reason: lookup.reason, until: this.#now() + ttl })
+  /**
+   * Hand an answer to everyone waiting on `waitKey`, caching it under `cacheKey` (for `ttl` when it
+   * is negative) — unless the platform's login changed since the request, when it is passed on as
+   * `transient` and not cached.
+   */
+  #settle(
+    platform: Platform,
+    job: { waitKey: string; cacheKey: string; generation: number },
+    lookup: AgeLookup,
+    ttl?: number
+  ): void {
+    if (job.generation !== this.#generation[platform]) {
+      this.#resolveWaiters(job.waitKey, { ok: false, reason: 'transient' })
+      return
     }
-    const waiters = this.#waiting.get(key) ?? []
-    this.#waiting.delete(key)
+    if (lookup.ok) {
+      setBounded(this.#created, job.cacheKey, lookup.created)
+    } else if (ttl !== undefined) {
+      setBounded(this.#unknown, job.cacheKey, { reason: lookup.reason, until: this.#now() + ttl })
+    }
+    this.#resolveWaiters(job.waitKey, lookup)
+  }
+
+  #resolveWaiters(waitKey: string, lookup: AgeLookup): void {
+    const waiters = this.#waiting.get(waitKey) ?? []
+    this.#waiting.delete(waitKey)
     for (const waiter of waiters) {
       waiter.resolve(lookup)
     }
   }
 
-  #wait(key: string): Promise<AgeLookup> {
+  #wait(waitKey: string): Promise<AgeLookup> {
     return new Promise((resolve) => {
-      this.#waiting.set(key, [{ resolve }])
+      this.#waiting.set(waitKey, [{ resolve }])
     })
   }
 
-  #queueTwitch(key: string, userId: string): Promise<AgeLookup> {
+  #queueTwitch(waitKey: string, userId: string, generation: number): Promise<AgeLookup> {
     if (!this.#deps.twitchLoggedIn()) {
       return Promise.resolve({ ok: false, reason: 'logged-out' })
     }
     if (this.#twitchQueue.length >= TWITCH_QUEUE_CAP) {
       return Promise.resolve({ ok: false, reason: 'overloaded' })
     }
-    const result = this.#wait(key)
-    this.#twitchQueue.push(userId)
+    const result = this.#wait(waitKey)
+    this.#twitchQueue.push({ userId, waitKey, generation })
     this.#pumpTwitch()
     return result
   }
@@ -237,26 +289,30 @@ export class AccountAgeResolver {
     if (this.#twitchBusy) {
       return
     }
-    const ids = this.#twitchQueue.splice(0, TWITCH_BATCH)
-    if (ids.length === 0) {
+    const batch = this.#twitchQueue.splice(0, TWITCH_BATCH)
+    if (batch.length === 0) {
       return
     }
     this.#twitchBusy = true
+    const settle = (entry: (typeof batch)[number], lookup: AgeLookup, ttl?: number): void => {
+      this.#settle('twitch', { ...entry, cacheKey: `twitch:${entry.userId}` }, lookup, ttl)
+    }
     try {
-      const found = new Map((await this.#deps.twitchUsers(ids)).map((user) => [user.id, user]))
-      for (const id of ids) {
-        const user = found.get(id)
-        const key = `twitch:${id}`
+      const ids = [...new Set(batch.map((entry) => entry.userId))]
+      const users = await withDeadline(this.#deps.twitchUsers(ids), REQUEST_DEADLINE_MS)
+      const found = new Map(users.map((user) => [user.id, user]))
+      for (const entry of batch) {
+        const user = found.get(entry.userId)
         if (user !== undefined && Number.isFinite(user.createdAt)) {
           const created = { earliestMs: user.createdAt, latestMs: user.createdAt }
-          this.#settle(key, { ok: true, created })
+          settle(entry, { ok: true, created })
         } else {
-          this.#settle(key, { ok: false, reason: 'not-found' }, NEGATIVE_TTL_MS)
+          settle(entry, { ok: false, reason: 'not-found' }, NEGATIVE_TTL_MS)
         }
       }
     } catch {
-      for (const id of ids) {
-        this.#settle(`twitch:${id}`, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
+      for (const entry of batch) {
+        settle(entry, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
       }
     } finally {
       this.#twitchBusy = false
@@ -264,26 +320,45 @@ export class AccountAgeResolver {
     }
   }
 
-  #queueYouTube(key: string, channelId: string, userId: string): Promise<AgeLookup> {
-    const backoffUntil = this.#channelBackoff.get(channelId)
-    if (backoffUntil !== undefined && backoffUntil > this.#now()) {
+  #queueYouTube(job: YouTubeJob): Promise<AgeLookup> {
+    if (this.#backedOff(job.channelId)) {
       return Promise.resolve({ ok: false, reason: 'unavailable' })
     }
     if (this.#youtubeQueue.length >= YOUTUBE_QUEUE_CAP) {
       return Promise.resolve({ ok: false, reason: 'overloaded' })
     }
-    const result = this.#wait(key)
-    this.#youtubeQueue.push({ key, channelId, userId })
+    const result = this.#wait(job.waitKey)
+    this.#youtubeQueue.push(job)
     this.#pumpYouTube()
     return result
   }
 
-  /** Start the next YouTube request when none is running and the spacing allows. */
+  #backedOff(channelId: string): boolean {
+    const until = this.#channelBackoff.get(channelId)
+    return until !== undefined && until > this.#now()
+  }
+
+  /**
+   * Start the next YouTube request when none is running and the spacing allows. Jobs that no longer
+   * need a request (their column backed off, or their account answered meanwhile) are settled first,
+   * so they never take a spacing slot.
+   */
   #pumpYouTube(): void {
     if (this.#youtubeBusy || this.#youtubeTimer !== undefined || this.#disposed) {
       return
     }
-    const job = this.#youtubeQueue.shift()
+    let job = this.#youtubeQueue.shift()
+    while (job !== undefined) {
+      const known = this.#cached(job.cacheKey)
+      if (known !== undefined) {
+        this.#resolveWaiters(job.waitKey, known)
+      } else if (this.#backedOff(job.channelId)) {
+        this.#resolveWaiters(job.waitKey, { ok: false, reason: 'unavailable' })
+      } else {
+        break
+      }
+      job = this.#youtubeQueue.shift()
+    }
     if (job === undefined) {
       return
     }
@@ -305,33 +380,45 @@ export class AccountAgeResolver {
   }
 
   async #runYouTube(job: YouTubeJob): Promise<void> {
-    const backoffUntil = this.#channelBackoff.get(job.channelId)
-    if (backoffUntil !== undefined && backoffUntil > this.#now()) {
-      this.#settle(job.key, { ok: false, reason: 'unavailable' })
-      return
-    }
-    let text: string | undefined
+    let answer: JoinedTextResult
     try {
-      text = await this.#deps.youtubeJoinedText(job.channelId, job.userId)
+      answer = await withDeadline(
+        this.#deps.youtubeJoinedText(job.channelId, job.userId),
+        REQUEST_DEADLINE_MS
+      )
     } catch {
-      this.#settle(job.key, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
+      answer = { kind: 'transient' }
+    }
+    if (answer.kind === 'transient') {
+      this.#settle('youtube', job, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
       return
     }
-    if (text === undefined) {
-      setBounded(this.#channelBackoff, job.channelId, this.#now() + YOUTUBE_CHANNEL_BACKOFF_MS)
-      this.#settle(job.key, { ok: false, reason: 'unavailable' })
-      return
-    }
-    const created = parseJoinedText(text, this.#now())
-    if (created === undefined) {
-      const shape = textShape(text)
-      if (!this.#shapesLogged.has(shape) && this.#shapesLogged.size < 100) {
-        this.#shapesLogged.add(shape)
-        this.#deps.onUnrecognized?.(shape)
+    if (answer.kind === 'unavailable') {
+      if (job.generation === this.#generation.youtube) {
+        setBounded(this.#channelBackoff, job.channelId, this.#now() + YOUTUBE_CHANNEL_BACKOFF_MS)
       }
-      this.#settle(job.key, { ok: false, reason: 'unrecognized' }, NEGATIVE_TTL_MS)
+      // Per column, so not cached for the account: another column may well have the panel.
+      this.#settle('youtube', job, { ok: false, reason: 'unavailable' })
       return
     }
-    this.#settle(job.key, { ok: true, created })
+    if (answer.kind === 'no-text') {
+      this.#settle('youtube', job, { ok: false, reason: 'not-found' }, NEGATIVE_TTL_MS)
+      return
+    }
+    const created = parseJoinedText(answer.text, this.#now())
+    if (created === undefined) {
+      this.#noteUnrecognized(answer.text)
+      this.#settle('youtube', job, { ok: false, reason: 'unrecognized' }, NEGATIVE_TTL_MS)
+      return
+    }
+    this.#settle('youtube', job, { ok: true, created })
+  }
+
+  #noteUnrecognized(text: string): void {
+    const shape = textShape(text)
+    if (!this.#shapesLogged.has(shape) && this.#shapesLogged.size < 100) {
+      this.#shapesLogged.add(shape)
+      this.#deps.onUnrecognized?.(shape)
+    }
   }
 }

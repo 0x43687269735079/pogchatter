@@ -1440,3 +1440,74 @@ describe('YouTubeSource live metadata', () => {
     }
   })
 })
+
+describe('YouTubeSource channelJoinedText', () => {
+  const CHANNEL = 'UCcccccccccccccccccccccc'
+  const AUTHOR = 'UCaaaaaaaaaaaaaaaaaaaaaa'
+
+  /** A connected live source whose signed-in panel read answers with `read`. */
+  async function liveWith(read: unknown): Promise<{ source: YouTubeSource; calls: unknown[][] }> {
+    const calls: unknown[][] = []
+    const withPanel = {
+      ...(auth as unknown as Record<string, unknown>),
+      readChannelActivity: vi.fn(async (...args: unknown[]) => {
+        calls.push(args)
+        return read
+      })
+    } as unknown as YouTubeAuthManager
+    const info = {
+      basic_info: { is_live: true, channel_id: CHANNEL },
+      livechat: { continuation: 'c0', is_replay: false }
+    }
+    const yt = {
+      getInfo: vi.fn().mockResolvedValue(info),
+      getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+      actions: { execute: vi.fn().mockResolvedValue(emptyChatResponse()) }
+    }
+    const source = new YouTubeSource(
+      'aaaaaaaaaaa',
+      () => Promise.resolve(yt as never),
+      idleFetch,
+      emotes,
+      withPanel
+    )
+    await source.connect()
+    return { source, calls }
+  }
+
+  const panel = (items: unknown[]): unknown => ({
+    content: {
+      engagementPanelSectionListRenderer: { content: { sectionListRenderer: { contents: items } } }
+    }
+  })
+
+  it('reads the join text through the stream’s broadcaster and video', async () => {
+    const { source, calls } = await liveWith({
+      kind: 'panel',
+      data: panel([
+        {
+          liveChatProfileIdentityViewModel: { channelCreateTime: { content: 'Joined 2 days ago' } }
+        }
+      ])
+    })
+    await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual({
+      kind: 'text',
+      text: 'Joined 2 days ago'
+    })
+    expect(calls).toEqual([[CHANNEL, 'aaaaaaaaaaa', AUTHOR]])
+    await source.disconnect()
+  })
+
+  it('tells signed out, failed, not a panel and no text apart', async () => {
+    for (const [read, expected] of [
+      [{ kind: 'logged-out' }, { kind: 'unavailable' }],
+      [{ kind: 'failed' }, { kind: 'transient' }],
+      [{ kind: 'panel', data: { error: 'not allowed' } }, { kind: 'unavailable' }],
+      [{ kind: 'panel', data: panel([]) }, { kind: 'no-text' }]
+    ] as const) {
+      const { source } = await liveWith(read)
+      await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual(expected)
+      await source.disconnect()
+    }
+  })
+})

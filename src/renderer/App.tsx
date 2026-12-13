@@ -396,8 +396,8 @@ export function App(): ReactElement {
   // Every open chat feeds the flagged view; memoized so its merge isn't recomputed on every render.
   const allChannelIds = useMemo(() => channels.map((channel) => channel.id), [channels])
   const renderPrefs = useMemo<RenderPrefs>(
-    () => ({ embedGifs: settings.embedGifs }),
-    [settings.embedGifs]
+    () => ({ embedGifs: settings.embedGifs, theme: settings.theme }),
+    [settings.embedGifs, settings.theme]
   )
 
   const monitorIds = useMemo(

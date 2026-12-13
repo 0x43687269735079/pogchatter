@@ -1,0 +1,139 @@
+import { describe, expect, it } from 'vitest'
+import { contrastRatio, readableOn, relativeLuminance } from '@renderer/color'
+import {
+  authorNameColor,
+  NAME_MIN_CONTRAST,
+  NAME_SURFACE_LUMINANCE,
+  nameColor,
+  readableNameColor,
+  THEME_PALETTES,
+  type ThemeKey
+} from '@renderer/theme'
+
+const THEMES: ThemeKey[] = ['ice', 'midnight']
+
+function rgbOf(hex: string): [number, number, number] {
+  const value = parseInt(hex.slice(1), 16)
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255]
+}
+
+/** Contrast of a `#rrggbb` colour against a theme's brightest name surface. */
+function contrastOn(hex: string, theme: ThemeKey): number {
+  return contrastRatio(relativeLuminance(rgbOf(hex)), NAME_SURFACE_LUMINANCE[theme])
+}
+
+/** Hue angle in degrees of an sRGB colour (HSV hue — enough to tell blue from purple or cyan). */
+function hueOf(hex: string): number {
+  const [r, g, b] = rgbOf(hex).map((channel) => channel / 255) as [number, number, number]
+  const max = Math.max(r, g, b)
+  const delta = max - Math.min(r, g, b)
+  if (delta === 0) {
+    return 0
+  }
+  const sector =
+    max === r ? ((g - b) / delta) % 6 : max === g ? (b - r) / delta + 2 : (r - g) / delta + 4
+  return (sector * 60 + 360) % 360
+}
+
+describe('contrast maths', () => {
+  it('matches the WCAG reference points', () => {
+    expect(relativeLuminance([0, 0, 0])).toBe(0)
+    expect(relativeLuminance([255, 255, 255])).toBeCloseTo(1, 10)
+    expect(contrastRatio(1, 0)).toBeCloseTo(21, 10)
+    expect(contrastRatio(0, 1)).toBeCloseTo(21, 10)
+  })
+
+  it('targets the brighter plain surface of each theme (the modal background)', () => {
+    expect(NAME_SURFACE_LUMINANCE.ice).toBeCloseTo(relativeLuminance(rgbOf('#2a313d')), 12)
+    expect(NAME_SURFACE_LUMINANCE.midnight).toBeCloseTo(relativeLuminance(rgbOf('#0e131c')), 12)
+  })
+})
+
+describe('readableNameColor', () => {
+  for (const theme of THEMES) {
+    describe(theme, () => {
+      it('lifts pure deep blue to a readable blue', () => {
+        expect(contrastOn('#0000ff', theme)).toBeLessThan(NAME_MIN_CONTRAST)
+        const fixed = readableNameColor('#0000FF', theme)
+        expect(fixed).toMatch(/^#[0-9a-f]{6}$/)
+        expect(contrastOn(fixed ?? '', theme)).toBeGreaterThanOrEqual(NAME_MIN_CONTRAST)
+        // Still blue: hue within 25° of the original, not washed to grey or white.
+        expect(Math.abs(hueOf(fixed ?? '') - hueOf('#0000ff'))).toBeLessThan(25)
+        expect(fixed).not.toBe('#ffffff')
+      })
+
+      it('accepts the 3-digit form the same as the 6-digit one', () => {
+        expect(readableNameColor('#00f', theme)).toBe(readableNameColor('#0000ff', theme))
+      })
+
+      it('sends black and dark greys to the palette instead of one shared grey', () => {
+        expect(readableNameColor('#000000', theme)).toBeUndefined()
+        expect(readableNameColor('#1e1e1e', theme)).toBeUndefined()
+      })
+
+      it('keeps a colour that already reads unchanged', () => {
+        expect(readableNameColor('#ff7f50', theme)).toBe('#ff7f50')
+        expect(readableNameColor('#FF7F50', theme)).toBe('#ff7f50')
+      })
+
+      it('makes every dark saturated colour readable without collapsing distinct hues', () => {
+        const dark = ['#8b0000', '#006400', '#4b0082', '#000080', '#800080', '#5c3a00']
+        const fixed = dark.map((hex) => readableNameColor(hex, theme))
+        for (const hex of fixed) {
+          expect(contrastOn(hex ?? '', theme)).toBeGreaterThanOrEqual(NAME_MIN_CONTRAST)
+        }
+        expect(new Set(fixed).size).toBe(dark.length)
+      })
+
+      it('refuses anything that is not a hex colour', () => {
+        for (const bad of ['', 'blue', '#12345', '#ggg', 'rgb(0,0,255)', '#0000ff00']) {
+          expect(readableNameColor(bad, theme)).toBeUndefined()
+        }
+      })
+
+      it('keeps every fallback palette colour readable as it is', () => {
+        for (const hex of THEME_PALETTES[theme]) {
+          expect(contrastOn(hex, theme)).toBeGreaterThanOrEqual(NAME_MIN_CONTRAST)
+        }
+      })
+    })
+  }
+
+  it('answers per theme, not from the other theme’s cache', () => {
+    const ice = readableNameColor('#2a2a9a', 'ice')
+    const midnight = readableNameColor('#2a2a9a', 'midnight')
+    expect(contrastOn(ice ?? '', 'ice')).toBeGreaterThanOrEqual(NAME_MIN_CONTRAST)
+    expect(contrastOn(midnight ?? '', 'midnight')).toBeGreaterThanOrEqual(NAME_MIN_CONTRAST)
+  })
+})
+
+describe('readableOn', () => {
+  it('reaches the requested ratio on a given surface', () => {
+    const surface = relativeLuminance([40, 40, 40])
+    const fixed = readableOn('#330066', surface, 7)
+    expect(
+      contrastRatio(relativeLuminance(rgbOf(fixed ?? '#000000')), surface)
+    ).toBeGreaterThanOrEqual(7)
+  })
+})
+
+describe('authorNameColor', () => {
+  const palette = THEME_PALETTES.ice
+
+  it('uses the palette colour when the platform gives none (YouTube)', () => {
+    expect(authorNameColor({}, 'someviewer', 'ice', palette)).toBe(nameColor('someviewer', palette))
+  })
+
+  it('gives black-named chatters their own distinct palette colours', () => {
+    const names = ['alpha_one', 'bravo_two', 'charlie_3', 'delta4', 'echo_five', 'fox_six']
+    const colours = names.map((name) => authorNameColor({ color: '#000000' }, name, 'ice', palette))
+    expect(colours).toEqual(names.map((name) => nameColor(name, palette)))
+    expect(new Set(colours).size).toBeGreaterThan(1)
+  })
+
+  it('uses the corrected platform colour when there is one', () => {
+    expect(authorNameColor({ color: '#0000FF' }, 'x', 'ice', palette)).toBe(
+      readableNameColor('#0000FF', 'ice')
+    )
+  })
+})

@@ -4,6 +4,7 @@ import {
   memo,
   type ReactElement,
   type ReactNode,
+  useContext,
   useState
 } from 'react'
 import type { ChatMessage, Fragment as Frag, HeldAction, HeldActionHandler } from '@shared/model'
@@ -13,7 +14,8 @@ import { EmoteImg } from '@renderer/components/EmoteImg'
 import { GifImg } from '@renderer/components/GifImg'
 import { atName, clockHM } from '@renderer/format'
 import { contrastText, darken } from '@renderer/color'
-import { nameColor } from '@renderer/theme'
+import { RenderPrefsContext } from '@renderer/renderPrefs'
+import { authorNameColor } from '@renderer/theme'
 
 const PROVIDER_DOT: Record<string, string | undefined> = {
   '7tv': '#1bb8c4',
@@ -195,6 +197,7 @@ function HeldCard({
   const held = message.held
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
+  const { theme } = useContext(RenderPrefsContext)
   const name = message.author.displayName
 
   async function run(action: HeldAction): Promise<void> {
@@ -237,7 +240,7 @@ function HeldCard({
             <Avatar name={message.author.name} url={message.author.avatarUrl} palette={palette} />
             <span
               className="pc-user"
-              style={{ color: message.author.color ?? nameColor(name, palette) }}
+              style={{ color: authorNameColor(message.author, name, theme, palette) }}
             >
               {atName(name)}
             </span>
@@ -284,6 +287,7 @@ export const MessageRow = memo(function MessageRow({
   inThread,
   threadReplyCount
 }: MessageRowProps): ReactElement {
+  const { theme } = useContext(RenderPrefsContext)
   const handleContextMenu =
     onContextMenu !== undefined
       ? (event: React.MouseEvent): void => {
@@ -399,7 +403,7 @@ export const MessageRow = memo(function MessageRow({
           <Badges badges={message.author.badges} />
           <span
             className="pc-user"
-            style={{ color: message.author.color ?? nameColor(name, palette) }}
+            style={{ color: authorNameColor(message.author, name, theme, palette) }}
           >
             {atName(name)}
           </span>
@@ -437,7 +441,7 @@ export const MessageRow = memo(function MessageRow({
   const isFirst = highlight?.kind === 'first_message'
   const monitored = monitoredKeys?.has(`${message.platform}:${message.author.id}`) === true
   const color =
-    message.self === true ? 'var(--accent)' : (message.author.color ?? nameColor(name, palette))
+    message.self === true ? 'var(--accent)' : authorNameColor(message.author, name, theme, palette)
   const classes = ['pc-msg']
   if (message.self === true) {
     classes.push('you')

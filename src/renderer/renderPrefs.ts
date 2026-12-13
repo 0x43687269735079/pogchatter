@@ -1,4 +1,5 @@
 import { createContext } from 'react'
+import type { ThemeKey } from '@renderer/theme'
 
 /**
  * Settings that change how a chat row renders, provided once at the root so a row deep in a column
@@ -8,6 +9,8 @@ import { createContext } from 'react'
 export interface RenderPrefs {
   /** Show Twitch chat GIFs as images; off shows each GIF's name as text. */
   embedGifs: boolean
+  /** The active theme: chatter name colours are corrected against its backgrounds. */
+  theme: ThemeKey
 }
 
-export const RenderPrefsContext = createContext<RenderPrefs>({ embedGifs: true })
+export const RenderPrefsContext = createContext<RenderPrefs>({ embedGifs: true, theme: 'ice' })

@@ -82,6 +82,13 @@ describe('parseUpdatedMetadata', () => {
     expect(update.likes).toBeUndefined()
   })
 
+  it('ignores a view count marked not live (the total after the stream ended)', () => {
+    const ended = structuredClone(LIVE)
+    ended.actions[0]!.updateViewershipAction.viewCount.videoViewCountRenderer.isLive = false
+    expect(parseUpdatedMetadata(ended).viewers).toBeUndefined()
+    expect(parseUpdatedMetadata(ended).likes).toBe(209)
+  })
+
   it('answers any input without throwing', () => {
     for (const value of [
       undefined,

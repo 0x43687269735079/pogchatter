@@ -1511,3 +1511,144 @@ describe('YouTubeSource channelJoinedText', () => {
     }
   })
 })
+
+describe('YouTubeSource live metadata — one request at a time', () => {
+  function metadata(viewers: string, timeoutMs = 5000): unknown {
+    return {
+      data: {
+        continuation: { timedContinuationData: { timeoutMs, continuation: `m-${viewers}` } },
+        actions: [
+          {
+            updateViewershipAction: {
+              viewCount: { videoViewCountRenderer: { originalViewCount: viewers, isLive: true } }
+            }
+          }
+        ]
+      }
+    }
+  }
+
+  function live(metadataResponses: () => Promise<unknown>): {
+    source: YouTubeSource
+    calls: () => number
+  } {
+    const execute = vi.fn((endpoint: string) =>
+      endpoint === '/updated_metadata' ? metadataResponses() : Promise.resolve(emptyChatResponse())
+    )
+    const yt = {
+      getInfo: vi.fn().mockResolvedValue(liveInfo()),
+      getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+      actions: { execute }
+    }
+    const source = new YouTubeSource(
+      'aaaaaaaaaaa',
+      () => Promise.resolve(yt as never),
+      idleFetch,
+      emotes,
+      auth
+    )
+    return {
+      source,
+      calls: () =>
+        execute.mock.calls.filter(([endpoint]) => endpoint === '/updated_metadata').length
+    }
+  }
+
+  it('starts no second request while one is in flight, even when the status poll confirms live', async () => {
+    vi.useFakeTimers()
+    try {
+      const held: Array<(value: unknown) => void> = []
+      const { source, calls } = live(
+        () =>
+          new Promise((resolve) => {
+            held.push(resolve)
+          })
+      )
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls()).toBe(1)
+      await vi.advanceTimersByTimeAsync(31_000) // a status poll says live again, request still out
+      expect(calls()).toBe(1)
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up on a request after 15 s and tries again later', async () => {
+    vi.useFakeTimers()
+    try {
+      let first = true
+      const { source, calls } = live(() => {
+        if (first) {
+          first = false
+          return new Promise(() => {})
+        }
+        return Promise.resolve(metadata('10'))
+      })
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(15_000)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(calls()).toBe(2)
+      expect(source.status()).toMatchObject({ state: 'live', viewers: 10 })
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('never waits less than 30 s or more than 5 minutes, whatever the server suggests', async () => {
+    vi.useFakeTimers()
+    try {
+      const { source, calls } = live(() => Promise.resolve(metadata('10', 3_000_000_000)))
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls()).toBe(1)
+      await vi.advanceTimersByTimeAsync(29_000)
+      expect(calls()).toBe(1)
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 4000)
+      expect(calls()).toBe(2)
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts a reconnected session from the video id, not the old continuation', async () => {
+    vi.useFakeTimers()
+    try {
+      const requests: unknown[] = []
+      const execute = vi.fn((endpoint: string, args: unknown) => {
+        if (endpoint === '/updated_metadata') {
+          requests.push(args)
+          return Promise.resolve(metadata('10'))
+        }
+        return Promise.resolve(emptyChatResponse())
+      })
+      const yt = {
+        getInfo: vi.fn().mockResolvedValue(liveInfo()),
+        getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+        actions: { execute }
+      }
+      const source = new YouTubeSource(
+        'aaaaaaaaaaa',
+        () => Promise.resolve(yt as never),
+        idleFetch,
+        emotes,
+        auth
+      )
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      await source.disconnect()
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(requests).toEqual([
+        { videoId: 'aaaaaaaaaaa', parse: false },
+        { videoId: 'aaaaaaaaaaa', parse: false }
+      ])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

@@ -22,6 +22,7 @@ import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManage
 import { parseUpdatedMetadata } from '@main/sources/youtube/updatedMetadata'
 import { type JoinedTextResult, readJoinedText } from '@main/accountAge/ageEvidence'
 import { buildLiveStatus } from '@main/sources/liveStatus'
+import { withDeadline } from '@main/withDeadline'
 
 // The reverse-engineered push "signaler" drives a live chat's updates in real time, with
 // adaptive polling as the fallback. On by default; it's best-effort, so any failure just leaves the
@@ -51,6 +52,10 @@ const STATUS_BACKOFF_MAX_MS = 60_000
 const METADATA_POLL_MS = 30_000
 const METADATA_JITTER_MS = 3_000
 const METADATA_RETRY_MS = 60_000
+/** The longest wait between metadata requests, whatever the server suggests. */
+const METADATA_MAX_DELAY_MS = 5 * 60_000
+/** A metadata request that hasn't answered by then counts as failed. */
+const METADATA_DEADLINE_MS = 15_000
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
 /** Longest description kept on a user-card profile; channel descriptions can run to pages. */
 const PROFILE_DESCRIPTION_MAX = 300
@@ -110,6 +115,8 @@ export class YouTubeSource extends BaseChatSource {
   #resolveTimer: ReturnType<typeof setTimeout> | undefined
   #statusTimer: ReturnType<typeof setTimeout> | undefined
   #metadataTimer: ReturnType<typeof setTimeout> | undefined
+  /** The generation whose metadata request is in flight, so no second one starts beside it. */
+  #metadataRequest: number | undefined
   /** The live broadcast's viewers and likes, for the video they were read for (see #pollMetadata). */
   #liveMeta: LiveMeta | undefined
   #generation = 0
@@ -367,6 +374,8 @@ export class YouTubeSource extends BaseChatSource {
   /** Begin a new lifecycle generation; returns its token. */
   #begin(): number {
     this.#generation += 1
+    // Viewers, likes and the continuation belong to the reader session that read them.
+    this.#liveMeta = undefined
     this.#chatStalled = false
     this.#statusStalled = false
     this.#statusFailures = 0
@@ -404,13 +413,17 @@ export class YouTubeSource extends BaseChatSource {
     }
   }
 
-  /** A live status with the current video's viewers and likes, when known. */
+  /** A live status with the current video's title, viewers and likes, when known. */
   #withLiveMeta(status: SourceStatus): SourceStatus {
-    const meta = this.#liveMeta
-    if (status.state !== 'live' || meta === undefined || meta.videoId !== this.#videoId) {
+    if (status.state !== 'live') {
       return status
     }
-    return buildLiveStatus({ viewers: meta.viewers, likes: meta.likes })
+    const meta = this.#liveMeta?.videoId === this.#videoId ? this.#liveMeta : undefined
+    return buildLiveStatus({
+      viewers: meta?.viewers,
+      likes: meta?.likes,
+      title: this.#titleVideoId === this.#videoId ? this.#title : undefined
+    })
   }
 
   /**
@@ -970,7 +983,11 @@ export class YouTubeSource extends BaseChatSource {
   }
 
   #scheduleMetadata(generation: number, delay: number): void {
-    if (this.#isStale(generation) || this.#metadataTimer !== undefined) {
+    if (
+      this.#isStale(generation) ||
+      this.#metadataTimer !== undefined ||
+      this.#metadataRequest === generation
+    ) {
       return
     }
     this.#metadataTimer = setTimeout(() => {
@@ -1002,8 +1019,12 @@ export class YouTubeSource extends BaseChatSource {
     const request =
       meta.continuation === undefined ? { videoId } : { continuation: meta.continuation }
     let delay = METADATA_RETRY_MS
+    this.#metadataRequest = generation
     try {
-      const response = await yt.actions.execute('/updated_metadata', { ...request, parse: false })
+      const response = await withDeadline(
+        yt.actions.execute('/updated_metadata', { ...request, parse: false }),
+        METADATA_DEADLINE_MS
+      )
       if (this.#isStale(generation) || this.#videoId !== videoId) {
         return
       }
@@ -1024,13 +1045,18 @@ export class YouTubeSource extends BaseChatSource {
       this.#liveMeta = next
       this.#updateTitle(update.title)
       this.#refreshStatus()
-      delay = Math.max(update.timeoutMs ?? 0, METADATA_POLL_MS) + Math.random() * METADATA_JITTER_MS
+      const suggested = Math.max(update.timeoutMs ?? 0, METADATA_POLL_MS)
+      delay = Math.min(suggested, METADATA_MAX_DELAY_MS) + Math.random() * METADATA_JITTER_MS
     } catch {
       if (this.#isStale(generation)) {
         return
       }
       const { continuation: _dropped, ...kept } = meta
       this.#liveMeta = kept
+    } finally {
+      if (this.#metadataRequest === generation) {
+        this.#metadataRequest = undefined
+      }
     }
     if (this.#streamStatus.state === 'live') {
       this.#scheduleMetadata(generation, delay)

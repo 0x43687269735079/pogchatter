@@ -67,15 +67,10 @@ function readActions(actions: unknown, update: MetadataUpdate): void {
     return
   }
   for (const action of actions) {
-    const viewers = count(
-      at(
-        action,
-        'updateViewershipAction',
-        'viewCount',
-        'videoViewCountRenderer',
-        'originalViewCount'
-      )
-    )
+    // A count marked not live is the video's total views (the stream ended), not people watching.
+    const renderer = at(action, 'updateViewershipAction', 'viewCount', 'videoViewCountRenderer')
+    const viewers =
+      at(renderer, 'isLive') === false ? undefined : count(at(renderer, 'originalViewCount'))
     if (viewers !== undefined) {
       update.viewers = viewers
     }

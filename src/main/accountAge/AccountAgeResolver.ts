@@ -1,5 +1,6 @@
 import type { Platform } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
+import { withDeadline } from '@main/withDeadline'
 import {
   type CreationWindow,
   type JoinedTextResult,
@@ -89,19 +90,6 @@ function textShape(text: string): string {
     .replace(/\d+/gu, '#')
     .replace(/[^w# ]/gu, '.')
     .slice(0, 40)
-}
-
-/** `promise`, or a rejection after `ms` (the late result is then ignored). */
-function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error(`no answer within ${ms} ms`))
-    }, ms)
-  })
-  return Promise.race([promise, deadline]).finally(() => {
-    clearTimeout(timer)
-  })
 }
 
 /**

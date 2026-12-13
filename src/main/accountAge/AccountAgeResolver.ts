@@ -31,6 +31,8 @@ export interface AccountAgeResolverDeps {
   twitchUsers(ids: string[]): Promise<Array<{ id: string; createdAt: number }>>
   twitchLoggedIn(): boolean
   youtubeLoggedIn(): boolean
+  /** Whether a column is still open; a closed column's queued YouTube jobs are dropped unsent. */
+  columnOpen(channelId: string): boolean
   /** The moderator channel-activity panel's join text for a YouTube author, read through a column. */
   youtubeJoinedText(channelId: string, userId: string): Promise<JoinedTextResult>
   /** Told once per distinct shape of join text that couldn't be read (letters and digits masked). */
@@ -50,7 +52,10 @@ const YOUTUBE_SPACING_MS = 4000
 const YOUTUBE_QUEUE_CAP = 30
 /** After a YouTube column's panel is unavailable, it isn't asked again for this long. */
 const YOUTUBE_CHANNEL_BACKOFF_MS = 5 * 60_000
-/** A request that hasn't answered by then counts as failed (its late answer is ignored). */
+/**
+ * A request that hasn't answered by then counts as failed for its waiters (its late answer is
+ * ignored). The request itself keeps its slot until it ends, so there is never a second one.
+ */
 const REQUEST_DEADLINE_MS = 15_000
 /** How long a "not found" or an unreadable join text is remembered; a failure, for an account. */
 const NEGATIVE_TTL_MS = 10 * 60_000
@@ -70,6 +75,19 @@ interface YouTubeJob {
   channelId: string
   userId: string
   generation: number
+}
+
+/** Resolves once `work` has ended, whichever way. */
+function ended(work: Promise<unknown>): Promise<void> {
+  return work.then(
+    () => undefined,
+    () => undefined
+  )
+}
+
+/** A YouTube failure's cache key: per column, since its cause (not ready, closed) is per column. */
+function columnKey(job: { cacheKey: string; channelId: string }): string {
+  return `${job.cacheKey}|${job.channelId}`
 }
 
 function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
@@ -142,7 +160,8 @@ export class AccountAgeResolver {
       return Promise.resolve({ ok: false, reason: 'invalid-id' })
     }
     const cacheKey = `${platform}:${userId}`
-    const known = this.#cached(cacheKey)
+    const known =
+      platform === 'youtube' ? this.#cachedYouTube({ cacheKey, channelId }) : this.#cached(cacheKey)
     if (known !== undefined) {
       return Promise.resolve(known)
     }
@@ -165,8 +184,9 @@ export class AccountAgeResolver {
   }
 
   /**
-   * A platform's login changed: forget its failures and unavailable columns, and treat answers to
-   * requests already made as `transient` (they were asked as the previous login).
+   * A platform's login changed: forget its failures and unavailable columns, drop its queued jobs
+   * unsent, and treat answers to requests already made as `transient` (they were asked as the
+   * previous login).
    */
   resetPlatform(platform: Platform): void {
     this.#generation[platform] += 1
@@ -177,6 +197,20 @@ export class AccountAgeResolver {
     }
     if (platform === 'youtube') {
       this.#channelBackoff.clear()
+    }
+    this.#dropQueued(platform)
+  }
+
+  /** Flagging was switched off: drop every queued job unsent, answering its waiters `transient`. */
+  cancelQueued(): void {
+    this.#dropQueued('twitch')
+    this.#dropQueued('youtube')
+  }
+
+  #dropQueued(platform: Platform): void {
+    const queue = platform === 'twitch' ? this.#twitchQueue : this.#youtubeQueue
+    for (const job of queue.splice(0)) {
+      this.#resolveWaiters(job.waitKey, { ok: false, reason: 'transient' })
     }
   }
 
@@ -202,6 +236,10 @@ export class AccountAgeResolver {
       return { ok: false, reason: unknown.reason }
     }
     return undefined
+  }
+
+  #cachedYouTube(job: { cacheKey: string; channelId: string }): AgeLookup | undefined {
+    return this.#cached(job.cacheKey) ?? this.#cached(columnKey(job))
   }
 
   /**
@@ -286,9 +324,10 @@ export class AccountAgeResolver {
     const settle = (entry: (typeof batch)[number], lookup: AgeLookup, ttl?: number): void => {
       this.#settle('twitch', { ...entry, cacheKey: `twitch:${entry.userId}` }, lookup, ttl)
     }
+    const ids = [...new Set(batch.map((entry) => entry.userId))]
+    const request = Promise.resolve().then(() => this.#deps.twitchUsers(ids))
     try {
-      const ids = [...new Set(batch.map((entry) => entry.userId))]
-      const users = await withDeadline(this.#deps.twitchUsers(ids), REQUEST_DEADLINE_MS)
+      const users = await withDeadline(request, REQUEST_DEADLINE_MS)
       const found = new Map(users.map((user) => [user.id, user]))
       for (const entry of batch) {
         const user = found.get(entry.userId)
@@ -304,6 +343,7 @@ export class AccountAgeResolver {
         settle(entry, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
       }
     } finally {
+      await ended(request)
       this.#twitchBusy = false
       this.#pumpTwitch()
     }
@@ -332,8 +372,8 @@ export class AccountAgeResolver {
 
   /**
    * Start the next YouTube request when none is running and the spacing allows. Jobs that no longer
-   * need a request (their column backed off, or their account answered meanwhile) are settled first,
-   * so they never take a spacing slot.
+   * need a request (their column closed or backed off, or their account answered meanwhile) are
+   * settled first, so they never take a spacing slot.
    */
   #pumpYouTube(): void {
     if (this.#youtubeBusy || this.#youtubeTimer !== undefined || this.#disposed) {
@@ -341,14 +381,11 @@ export class AccountAgeResolver {
     }
     let job = this.#youtubeQueue.shift()
     while (job !== undefined) {
-      const known = this.#cached(job.cacheKey)
-      if (known !== undefined) {
-        this.#resolveWaiters(job.waitKey, known)
-      } else if (this.#backedOff(job.channelId)) {
-        this.#resolveWaiters(job.waitKey, { ok: false, reason: 'unavailable' })
-      } else {
+      const answer = this.#answerWithoutAsking(job)
+      if (answer === undefined) {
         break
       }
+      this.#resolveWaiters(job.waitKey, answer)
       job = this.#youtubeQueue.shift()
     }
     if (job === undefined) {
@@ -371,18 +408,36 @@ export class AccountAgeResolver {
     })
   }
 
+  /** A queued job's answer when it no longer needs a request; undefined when it does. */
+  #answerWithoutAsking(job: YouTubeJob): AgeLookup | undefined {
+    if (!this.#deps.columnOpen(job.channelId)) {
+      return { ok: false, reason: 'transient' }
+    }
+    if (this.#backedOff(job.channelId)) {
+      return { ok: false, reason: 'unavailable' }
+    }
+    return this.#cachedYouTube(job)
+  }
+
+  /** One panel request; it keeps the slot (the caller's `busy`) until it has really ended. */
   async #runYouTube(job: YouTubeJob): Promise<void> {
+    const request = Promise.resolve().then(() =>
+      this.#deps.youtubeJoinedText(job.channelId, job.userId)
+    )
     let answer: JoinedTextResult
     try {
-      answer = await withDeadline(
-        this.#deps.youtubeJoinedText(job.channelId, job.userId),
-        REQUEST_DEADLINE_MS
-      )
+      answer = await withDeadline(request, REQUEST_DEADLINE_MS)
     } catch {
       answer = { kind: 'transient' }
     }
+    this.#settleYouTube(job, answer)
+    await ended(request)
+  }
+
+  #settleYouTube(job: YouTubeJob, answer: JoinedTextResult): void {
     if (answer.kind === 'transient') {
-      this.#settle('youtube', job, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
+      const perColumn = { ...job, cacheKey: columnKey(job) }
+      this.#settle('youtube', perColumn, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
       return
     }
     if (answer.kind === 'logged-out') {

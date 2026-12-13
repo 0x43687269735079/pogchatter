@@ -862,6 +862,7 @@ void app
       twitchUsers: (ids) => twitchCreatedAt((url) => twitchAuth.helixFetch(url), ids),
       twitchLoggedIn: () => twitchAuth.isLoggedIn,
       youtubeLoggedIn: () => youtubeAuth?.isLoggedIn ?? false,
+      columnOpen: (channelId) => sourceManager.has(channelId),
       youtubeJoinedText: (channelId, userId) => sourceManager.channelJoinedText(channelId, userId),
       onUnrecognized: (shape) => {
         debugLog('accountAge', 'unrecognized join text', { shape })

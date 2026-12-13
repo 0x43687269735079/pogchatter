@@ -29,6 +29,7 @@ function setup(over: Partial<AccountAgeResolverDeps> = {}): {
     twitchUsers,
     twitchLoggedIn: () => true,
     youtubeLoggedIn: () => true,
+    columnOpen: () => true,
     youtubeJoinedText,
     onUnrecognized,
     now: () => Date.now(),
@@ -145,6 +146,28 @@ describe('AccountAgeResolver — Twitch', () => {
     expect((await Promise.all(queued)).every((lookup) => lookup.ok)).toBe(true)
     expect(twitchUsers).toHaveBeenCalledTimes(11)
   })
+
+  it('answers a slow call’s waiters after 15 s, but sends no second call until it ends', async () => {
+    const { resolver, twitchUsers } = setup()
+    let finish: (() => void) | undefined
+    twitchUsers.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve([])
+        })
+    )
+    const slow = resolver.lookup('twitch', 'twitch:x', '60')
+    await vi.advanceTimersByTimeAsync(2000)
+    const later = resolver.lookup('twitch', 'twitch:x', '61')
+    await vi.advanceTimersByTimeAsync(15_000)
+    await expect(slow).resolves.toEqual({ ok: false, reason: 'transient' })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(twitchUsers).toHaveBeenCalledTimes(1)
+    finish?.()
+    await vi.advanceTimersByTimeAsync(2000)
+    await expect(later).resolves.toMatchObject({ ok: true })
+    expect(twitchUsers).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('AccountAgeResolver — YouTube', () => {
@@ -233,15 +256,92 @@ describe('AccountAgeResolver — YouTube', () => {
     await expect(other).resolves.toMatchObject({ ok: true })
   })
 
-  it('treats a request that never answers as failed after 15 s, and goes on', async () => {
+  // The 15 s deadline answers the waiters; it doesn't stop the request. Starting the next one then
+  // would put two requests in flight, so the slot stays taken until the slow one really ends
+  // (undici gives up on a silent server after 300 s at most).
+  it('answers a slow request’s waiters after 15 s, but asks nothing more until it ends', async () => {
     const { resolver, youtubeJoinedText } = setup()
-    youtubeJoinedText.mockImplementationOnce(() => new Promise(() => {}))
+    let finish: (() => void) | undefined
+    youtubeJoinedText.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ kind: 'transient' })
+        })
+    )
     const stuck = resolver.lookup('youtube', 'youtube:c', YT_A)
     const next = resolver.lookup('youtube', 'youtube:c', YT_B)
     await vi.advanceTimersByTimeAsync(15_000)
     await expect(stuck).resolves.toEqual({ ok: false, reason: 'transient' })
-    await vi.advanceTimersByTimeAsync(4000)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(youtubeJoinedText).toHaveBeenCalledTimes(1)
+    finish?.()
+    await vi.advanceTimersByTimeAsync(0)
     await expect(next).resolves.toMatchObject({ ok: true })
+    expect(youtubeJoinedText).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a failure in one column from answering for another', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    youtubeJoinedText.mockImplementation(async (channelId) =>
+      channelId === 'youtube:starting' ? { kind: 'transient' } : text('Joined 3 days ago')
+    )
+    const viaStarting = resolver.lookup('youtube', 'youtube:starting', YT_A)
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(viaStarting).resolves.toEqual({ ok: false, reason: 'transient' })
+    const viaLive = resolver.lookup('youtube', 'youtube:live', YT_A)
+    await vi.advanceTimersByTimeAsync(4000)
+    await expect(viaLive).resolves.toMatchObject({ ok: true })
+  })
+
+  it('drops queued jobs of a closed column without spending spacing on them', async () => {
+    const open = new Set(['youtube:kept'])
+    const { resolver, youtubeJoinedText } = setup({ columnOpen: (id) => open.has(id) })
+    open.add('youtube:closing')
+    const first = resolver.lookup('youtube', 'youtube:kept', YT_A)
+    const closing = Array.from({ length: 3 }, (_, i) =>
+      resolver.lookup('youtube', 'youtube:closing', `UC${String(i).padStart(22, 'z')}`)
+    )
+    const kept = resolver.lookup('youtube', 'youtube:kept', YT_B)
+    await vi.advanceTimersByTimeAsync(0)
+    open.delete('youtube:closing')
+    await vi.advanceTimersByTimeAsync(4000)
+    for (const lookup of closing) {
+      await expect(lookup).resolves.toEqual({ ok: false, reason: 'transient' })
+    }
+    await expect(first).resolves.toMatchObject({ ok: true })
+    await expect(kept).resolves.toMatchObject({ ok: true })
+    expect(youtubeJoinedText.mock.calls.map(([channelId]) => channelId)).toEqual([
+      'youtube:kept',
+      'youtube:kept'
+    ])
+  })
+
+  it('drops the queued jobs of a login that changed, sending none of them', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    const lookups = [YT_A, YT_B, 'UCcccccccccccccccccccccc'].map((id) =>
+      resolver.lookup('youtube', 'youtube:c', id)
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    resolver.resetPlatform('youtube')
+    await vi.advanceTimersByTimeAsync(20_000)
+    await expect(Promise.all(lookups.slice(1))).resolves.toEqual([
+      { ok: false, reason: 'transient' },
+      { ok: false, reason: 'transient' }
+    ])
+    expect(youtubeJoinedText).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops every queued job when flagging is switched off', async () => {
+    const { resolver, youtubeJoinedText, twitchUsers } = setup()
+    const youtube = [YT_A, YT_B].map((id) => resolver.lookup('youtube', 'youtube:c', id))
+    const twitch = resolver.lookup('twitch', 'twitch:c', '61')
+    await vi.advanceTimersByTimeAsync(0)
+    resolver.cancelQueued()
+    await vi.advanceTimersByTimeAsync(20_000)
+    await expect(youtube[1]).resolves.toEqual({ ok: false, reason: 'transient' })
+    await expect(twitch).resolves.toEqual({ ok: false, reason: 'transient' })
+    expect(youtubeJoinedText).toHaveBeenCalledTimes(1)
+    expect(twitchUsers).not.toHaveBeenCalled()
   })
 
   it('remembers an author with no join text as not found', async () => {

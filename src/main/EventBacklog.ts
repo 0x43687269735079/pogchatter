@@ -1,6 +1,6 @@
 import { BACKLOG_MESSAGES_PER_CHANNEL } from '@shared/model'
 import type { ChatEvent, ChatMessage, ClearTarget } from '@shared/model'
-import { flagAuthorMessages } from '@shared/authorFlag'
+import { applyAuthorFlag } from '@shared/authorFlag'
 
 /**
  * Bounded per-channel ring of the chat already sent to the renderer, replayed via
@@ -51,12 +51,10 @@ export class EventBacklog {
       }
     } else if (event.kind === 'authorFlag') {
       // Keep the ring in step with the renderer, so a reload's replay still shows the flags.
-      const list = this.#byChannel.get(event.channelId)
-      if (list !== undefined) {
-        this.#byChannel.set(event.channelId, [
-          ...flagAuthorMessages(list, event.authorId, event.reason)
-        ])
-      }
+      const list = this.#byChannel.get(event.channelId) ?? []
+      this.#byChannel.set(event.channelId, [
+        ...applyAuthorFlag(list, event, (rows, message) => [...rows, message])
+      ])
     } else if (event.kind === 'channels') {
       const present = new Set(event.channels.map((channel) => channel.id))
       for (const channelId of this.#byChannel.keys()) {

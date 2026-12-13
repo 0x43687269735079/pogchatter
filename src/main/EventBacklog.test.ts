@@ -239,15 +239,67 @@ describe('EventBacklog — account-age flags', () => {
     })
     backlog.record(msg('a', '111'))
     backlog.record(msg('b', '222'))
+    const trigger = msg('a', '111')
     backlog.record({
       kind: 'authorFlag',
       channelId: 'twitch:c',
       authorId: '111',
-      reason: 'account under 7 days old'
+      reason: 'account under 7 days old',
+      message:
+        trigger.kind === 'message'
+          ? { ...trigger.message, flagged: true, flagReason: 'account under 7 days old' }
+          : (undefined as never)
     })
     const replay = backlog.snapshot()
     expect(
       replay.map((event) => (event.kind === 'message' ? event.message.flagReason : 'x'))
     ).toEqual(['account under 7 days old', undefined])
+  })
+
+  it('keeps the flagged triggering message when the author has no row left', () => {
+    const backlog = new EventBacklog()
+    const other: ChatEvent = {
+      kind: 'message',
+      channelId: 'twitch:c',
+      message: {
+        id: 'b',
+        platform: 'twitch',
+        channelId: 'twitch:c',
+        timestamp: 2,
+        author: {
+          id: '222',
+          name: 'x',
+          displayName: 'x',
+          badges: [],
+          roles: { broadcaster: false, moderator: false }
+        },
+        fragments: [{ type: 'text', text: 'hi' }]
+      }
+    }
+    backlog.record(other)
+    const trigger = {
+      ...(other as ChatEvent & { kind: 'message' }).message,
+      id: 'a',
+      author: {
+        id: '111',
+        name: 'n',
+        displayName: 'n',
+        badges: [],
+        roles: { broadcaster: false, moderator: false }
+      },
+      flagged: true,
+      flagReason: 'account under 7 days old'
+    }
+    backlog.record({
+      kind: 'authorFlag',
+      channelId: 'twitch:c',
+      authorId: '111',
+      reason: trigger.flagReason,
+      message: trigger
+    })
+    expect(backlog.messagesFor('twitch:c').map((m) => [m.id, m.flagReason])).toEqual([
+      ['b', undefined],
+      ['a', 'account under 7 days old']
+    ])
   })
 })

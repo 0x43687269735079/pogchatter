@@ -114,3 +114,38 @@ describe('clearUnread', () => {
     expect(clearUnread(prev, 'tw:b')).toBe(prev)
   })
 })
+
+describe('foldUnread — account-age flags', () => {
+  it('raises the chat and the visible flagged view to alert', () => {
+    const next = foldUnread({
+      prev: new Map(),
+      events: [
+        {
+          kind: 'authorFlag',
+          channelId: 'twitch:b',
+          authorId: '1',
+          reason: 'account under 7 days old',
+          message: {
+            id: 'm',
+            platform: 'twitch',
+            channelId: 'twitch:b',
+            timestamp: 1,
+            author: {
+              id: '1',
+              name: 'n',
+              displayName: 'n',
+              badges: [],
+              roles: { broadcaster: false, moderator: false }
+            },
+            fragments: []
+          }
+        }
+      ],
+      activeId: 'twitch:a',
+      flaggedColumnId: '__flagged__',
+      flaggedVisible: true
+    })
+    expect(next.get('twitch:b')).toBe('alert')
+    expect(next.get('__flagged__')).toBe('alert')
+  })
+})

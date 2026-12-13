@@ -241,6 +241,16 @@ export function App(): ReactElement {
         seenIdCapacity(settingsRef.current.bufferSize)
       )
       const batch = processEvents(fresh, settingsRef.current)
+      // Something to review (a held message, an account-age flag) shows the flagged view from this
+      // batch on, so its tab alert isn't lost to the render that latches it.
+      const reviewArrived = fresh.some(
+        (event) =>
+          event.kind === 'authorFlag' ||
+          (event.kind === 'message' && event.message.held !== undefined)
+      )
+      if (reviewArrived) {
+        setHeldSeen(true)
+      }
       // Tab bar unread/alert (tabs layout only): fold the already-tagged batch into per-column levels.
       if (layoutRef.current === 'tabs') {
         setUnread((prev) =>
@@ -249,7 +259,7 @@ export function App(): ReactElement {
             events: fresh,
             activeId: activeIdRef.current,
             flaggedColumnId: FLAGGED_COLUMN_ID,
-            flaggedVisible: flaggedVisibleRef.current
+            flaggedVisible: flaggedVisibleRef.current || reviewArrived
           })
         )
       }

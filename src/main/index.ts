@@ -801,9 +801,12 @@ void app
     }
     const sourceManager = new SourceManager(
       (event) => {
-        // An author an account-age highlight flagged in this chat arrives already flagged, so the
-        // renderer, the replay ring and every later view agree without a second event.
-        if (event.kind === 'message' && event.message.system !== true) {
+        // An author account-age flagging flagged in this chat arrives already flagged — a new line or
+        // a replacement of one — so the renderer, the replay ring and every later view agree.
+        if (
+          (event.kind === 'message' || event.kind === 'replace') &&
+          event.message.system !== true
+        ) {
           const reason = autoMod?.flagReasonFor(event.channelId, event.message.author.id)
           if (reason !== undefined) {
             event.message.flagged = true

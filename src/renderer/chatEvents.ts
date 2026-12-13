@@ -155,6 +155,17 @@ export function processEvents(events: ChatEvent[], settings: AppSettings): Proce
           }
         }
       }
+    } else if (event.kind === 'replace') {
+      // A replacement is a new object for a row already shown (held → approved, a back-filled
+      // reward name, re-tokenized emotes): tag it the same way so it keeps its highlight and
+      // watchlist flag, but never alert again.
+      const hit = matchHighlight(event.message, settings.highlights)
+      if (hit !== undefined) {
+        event.message.ping = { color: hit.color }
+      }
+      if (isFlagged(event.message, settings.moderation.rules)) {
+        event.message.flagged = true
+      }
     } else if (event.kind === 'authorFlag') {
       // An account-age rule flagged an author (once per author and chat): alert like a watchlist
       // hit. Their later messages arrive already flagged and don't alert again.

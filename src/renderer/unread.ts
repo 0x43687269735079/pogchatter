@@ -41,6 +41,16 @@ export function foldUnread(input: FoldUnreadInput): ReadonlyMap<string, UnreadLe
   const next = new Map(prev)
   let changed = false
   for (const event of events) {
+    if (event.kind === 'authorFlag') {
+      // An account-age flag lands after the author's message did: it alerts like a flagged message.
+      if (event.channelId !== activeId) {
+        changed = escalate(next, event.channelId, 'alert') || changed
+      }
+      if (flaggedVisible && flaggedColumnId !== activeId) {
+        changed = escalate(next, flaggedColumnId, 'alert') || changed
+      }
+      continue
+    }
     if (event.kind !== 'message') {
       continue
     }

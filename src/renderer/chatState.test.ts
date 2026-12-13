@@ -406,7 +406,12 @@ describe('applyEventsToMessages — account-age flags', () => {
         kind: 'authorFlag',
         channelId: 'youtube:c',
         authorId: 'u1',
-        reason: 'account under 1 day old'
+        reason: 'account under 1 day old',
+        message: {
+          ...message('a', 'youtube:c', 'u1'),
+          flagged: true,
+          flagReason: 'account under 1 day old'
+        }
       }
     ])
     expect(after['youtube:c']?.map((m) => [m.id, m.flagReason])).toEqual([
@@ -414,5 +419,30 @@ describe('applyEventsToMessages — account-age flags', () => {
       ['b', undefined]
     ])
     expect(after['youtube:other']).toBe(before['youtube:other'])
+  })
+})
+
+describe('applyEventsToMessages — a flag after the author left the buffer', () => {
+  it('adds the flagged triggering message, so there is something to review', () => {
+    const before = applyEventsToMessages({}, [messageEvent('b', 'youtube:c', 'u2')])
+    const trigger = {
+      ...message('a', 'youtube:c', 'u1'),
+      flagged: true,
+      flagReason: 'account under 7 days old'
+    }
+    const after = applyEventsToMessages(before, [
+      {
+        kind: 'authorFlag',
+        channelId: 'youtube:c',
+        authorId: 'u1',
+        reason: 'account under 7 days old',
+        message: trigger
+      }
+    ])
+    expect(after['youtube:c']?.map((m) => [m.id, m.flagReason])).toContainEqual([
+      'a',
+      'account under 7 days old'
+    ])
+    expect(after['youtube:c']).toHaveLength(2)
   })
 })

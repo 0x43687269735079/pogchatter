@@ -25,3 +25,20 @@ export function flagAuthorMessages(
   })
   return changed ? next : list
 }
+
+/**
+ * The buffered messages with an `authorFlag` applied: the author's rows flagged, or — when none
+ * is buffered any more (the lookup outlasted the buffer) — the flagged triggering message added,
+ * so the flag always leaves something to review. `insert` places it (each buffer has its own
+ * ordering). The same list back when nothing changed.
+ */
+export function applyAuthorFlag(
+  list: readonly ChatMessage[],
+  flag: { authorId: string; reason: string; message: ChatMessage },
+  insert: (list: readonly ChatMessage[], message: ChatMessage) => readonly ChatMessage[]
+): readonly ChatMessage[] {
+  if (list.some((message) => message.author.id === flag.authorId && message.system !== true)) {
+    return flagAuthorMessages(list, flag.authorId, flag.reason)
+  }
+  return list.some((message) => message.id === flag.message.id) ? list : insert(list, flag.message)
+}

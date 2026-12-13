@@ -339,7 +339,8 @@ describe('processEvents — account-age flags', () => {
     kind: 'authorFlag',
     channelId: 'c',
     authorId: 'u1',
-    reason: 'account under 7 days old'
+    reason: 'account under 7 days old',
+    message: message({ flagged: true, flagReason: 'account under 7 days old' })
   }
 
   it('alerts like a watchlist hit, following the moderation sound and notify settings', () => {
@@ -380,5 +381,28 @@ describe('processEvents — YouTube history', () => {
     expect(result.flashed.size).toBe(0)
     expect(result.sound).toBe(false)
     expect(result.notify).toBeUndefined()
+  })
+})
+
+describe('processEvents — replacements', () => {
+  it('tags a replacement like a new message, without alerting again', () => {
+    const replacement: ChatEvent = {
+      kind: 'replace',
+      channelId: 'c',
+      message: message({ id: 'm1' })
+    }
+    const result = processEvents(
+      [replacement],
+      settings({
+        highlights: [{ pattern: 'alice', isRegex: false, target: 'user' }],
+        moderation: { rules: [{ pattern: 'hello', isRegex: false }], sound: true, notify: true }
+      })
+    )
+    const tagged = (replacement as ChatEvent & { kind: 'replace' }).message
+    expect(tagged.ping).toEqual({ color: expect.any(String) })
+    expect(tagged.flagged).toBe(true)
+    expect(result.sound).toBe(false)
+    expect(result.flashed.size).toBe(0)
+    expect(result.added).toBe(0)
   })
 })

@@ -818,10 +818,17 @@ export type ChatEvent =
   /** A collected donation's message was removed from chat by a moderator. */
   | { kind: 'donationsRemoved'; ids: string[] }
   /**
-   * An account-age highlight rule flagged an author in a chat: their buffered messages there are
-   * flagged with `reason` (later ones arrive already flagged).
+   * Account-age flagging flagged an author in a chat: their buffered messages there are flagged with
+   * `reason` (later ones arrive already flagged). `message` is the line that triggered it, already
+   * flagged, kept for review when the author's rows have left the buffer by the time the flag lands.
    */
-  | { kind: 'authorFlag'; channelId: string; authorId: string; reason: string }
+  | {
+      kind: 'authorFlag'
+      channelId: string
+      authorId: string
+      reason: string
+      message: ChatMessage
+    }
   /** A moderator note was saved (`note`) or deleted (undefined) for one account. */
   | { kind: 'userNote'; platform: Platform; userId: string; note: UserNote | undefined }
   /**

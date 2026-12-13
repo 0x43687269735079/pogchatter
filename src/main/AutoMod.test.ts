@@ -412,7 +412,8 @@ describe('AutoMod — account-age flagging', () => {
         kind: 'authorFlag',
         channelId: 'twitch:chan',
         authorId: '4242',
-        reason: 'account under 7 days old'
+        reason: 'account under 7 days old',
+        message: { ...fresh(), flagged: true, flagReason: 'account under 7 days old' }
       }
     ])
     expect(h.actions).not.toHaveBeenCalled()

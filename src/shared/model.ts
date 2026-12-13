@@ -415,6 +415,12 @@ export interface UserNote {
   handle?: string
 }
 
+/** The stored notes, and what went wrong loading the notes file (a copy kept aside, saving off). */
+export interface UserNotesLoad {
+  notes: UserNote[]
+  problem?: string
+}
+
 /** A YouTube channel the signed-in account can post as. */
 export interface YouTubeChannel {
   /** `default` for the cookie's own identity, otherwise the channel's `X-Goog-PageId`. */
@@ -859,8 +865,8 @@ export interface ChatApi {
   getDonations(): Promise<DonationsSnapshot>
   /** Chatter statistics for the YouTube creator a column belongs to (see `ChatterStats`). */
   getChatterStats(channelId: string): Promise<ChatterStatsResult>
-  /** Every moderator note on a user (kept on this computer). */
-  getUserNotes(): Promise<UserNote[]>
+  /** Every moderator note on a user (kept on this computer), and any problem loading them. */
+  getUserNotes(): Promise<UserNotesLoad>
   /**
    * Save one account's note (empty deletes it). Resolves once it is on disk, or with the reason it
    * isn't; a saved change also arrives as a `userNote` event, for every window.

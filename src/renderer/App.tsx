@@ -169,6 +169,24 @@ export function App(): ReactElement {
   const notesTouchedRef = useRef<Set<string> | undefined>(new Set<string>())
   // The note editor stays read-only until the notes are known, so it can't save over one unseen.
   const [notesStatus, setNotesStatus] = useState<NotesStatus>('loading')
+  // What went wrong loading the notes file (a copy kept aside, saving off), shown in the editor.
+  const [notesProblem, setNotesProblem] = useState<string | undefined>(undefined)
+  // Load (or, after a failure, load again) the stored notes; a failure keeps editing off.
+  const loadNotes = useCallback((): void => {
+    setNotesStatus('loading')
+    window.chat
+      .getUserNotes()
+      .then((loaded) => {
+        const touched = notesTouchedRef.current ?? new Set<string>()
+        notesTouchedRef.current = undefined
+        setNotes((prev) => mergeLoadedNotes(prev, loaded.notes, touched))
+        setNotesProblem(loaded.problem)
+        setNotesStatus('ready')
+      })
+      .catch(() => {
+        setNotesStatus('failed')
+      })
+  }, [])
   const [chatterStatsFor, setChatterStatsFor] = useState<
     { channelId: string; label: string } | undefined
   >(undefined)
@@ -311,22 +329,7 @@ export function App(): ReactElement {
     // firing alert side effects — these lines were alerted on first delivery, or predate this
     // renderer. Tagging still runs so highlights and the flagged review view survive a reload.
     // The donations panel opens from main's durable store, not from the chat buffers.
-    void window.chat
-      .getUserNotes()
-      .then((loaded) => {
-        if (active) {
-          const touched = notesTouchedRef.current ?? new Set<string>()
-          notesTouchedRef.current = undefined
-          setNotes((prev) => mergeLoadedNotes(prev, loaded, touched))
-          setNotesStatus('ready')
-        }
-      })
-      .catch(() => {
-        // Without the stored notes, saving could overwrite one unseen: the editor stays read-only.
-        if (active) {
-          setNotesStatus('failed')
-        }
-      })
+    loadNotes()
     void window.chat
       .getDonations()
       .then((snapshot) => {
@@ -365,7 +368,7 @@ export function App(): ReactElement {
       unsubscribe()
       gate.rearm()
     }
-  }, [])
+  }, [loadNotes])
 
   useEffect(() => {
     if (auth.twitch.loggedIn) {
@@ -436,9 +439,23 @@ export function App(): ReactElement {
   // Every open chat feeds the flagged view; memoized so its merge isn't recomputed on every render.
   const allChannelIds = useMemo(() => channels.map((channel) => channel.id), [channels])
   const renderPrefs = useMemo<RenderPrefs>(
-    () => ({ embedGifs: settings.embedGifs, theme: settings.theme, notes, notesStatus }),
-    [settings.embedGifs, settings.theme, notes, notesStatus]
+    () => ({
+      embedGifs: settings.embedGifs,
+      theme: settings.theme,
+      notes,
+      notesStatus,
+      ...(notesProblem !== undefined ? { notesProblem } : {})
+    }),
+    [settings.embedGifs, settings.theme, notes, notesStatus, notesProblem]
   )
+  // Opening a user card after the notes failed to load asks for them again, so one failure doesn't
+  // keep note editing off for the rest of the session.
+  const cardOpen = userActivity !== undefined
+  useEffect(() => {
+    if (cardOpen && notesStatus === 'failed') {
+      loadNotes()
+    }
+  }, [cardOpen, notesStatus, loadNotes])
 
   const monitorIds = useMemo(
     () => new Set(settings.monitors.map((monitor) => monitor.id)),

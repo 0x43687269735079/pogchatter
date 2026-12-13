@@ -16,6 +16,8 @@ export interface RenderPrefs {
   notes: NoteMap
   /** Whether the stored notes have been loaded (editing waits for it). */
   notesStatus: NotesStatus
+  /** What went wrong loading the notes file (a copy kept aside, saving off), if anything. */
+  notesProblem?: string
 }
 
 export type NotesStatus = 'loading' | 'ready' | 'failed'

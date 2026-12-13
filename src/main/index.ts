@@ -907,7 +907,15 @@ void app
       broadcastAuth,
       backlogSnapshot: () => backlog.snapshot(),
       chatterStats: chatterStatsFor,
-      userNotes: () => userNotes?.list() ?? [],
+      userNotes: () => {
+        // An empty list before the store opens would read as "no notes": fail, so the renderer
+        // keeps editing off and asks again.
+        if (userNotes === undefined) {
+          throw new Error('Notes are not available yet')
+        }
+        const problem = userNotes.problem()
+        return { notes: userNotes.list(), ...(problem !== undefined ? { problem } : {}) }
+      },
       setUserNote: (platform, userId, text, handle) => {
         const saved = userNotes?.set(platform, userId, text, handle) ?? {
           ok: false,

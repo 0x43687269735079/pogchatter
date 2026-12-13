@@ -52,7 +52,7 @@ export function UserNoteEditor({
   handle,
   verified
 }: UserNoteEditorProps): ReactElement {
-  const { notes, notesStatus } = useContext(RenderPrefsContext)
+  const { notes, notesStatus, notesProblem } = useContext(RenderPrefsContext)
   const blocked = noteBlockedReason({ platform, userId, verified, notesStatus })
   const saved = notes.get(noteKey(platform, userId))?.text ?? ''
   const [draft, setDraft] = useState(saved)
@@ -132,6 +132,9 @@ export function UserNoteEditor({
         ) : null}
         {error !== undefined ? (
           <span className="pc-ua-logstatus err">could not save: {error}</span>
+        ) : null}
+        {notesProblem !== undefined ? (
+          <span className="pc-ua-logstatus err">{notesProblem}</span>
         ) : null}
       </div>
     </div>

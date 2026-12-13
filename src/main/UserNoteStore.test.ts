@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -16,8 +16,12 @@ class MemoryFiles implements NoteFiles {
   failWrites = false
   failRename = false
   failCopy = false
+  failRead = false
 
   read(path: string): string {
+    if (this.failRead) {
+      throw new Error('EACCES: permission denied')
+    }
     const contents = this.data.get(path)
     if (contents === undefined) {
       throw new Error(`ENOENT: ${path}`)
@@ -49,11 +53,20 @@ class MemoryFiles implements NoteFiles {
     this.data.set(to, contents)
   }
 
+  /** Like the real copy: creates `to` exclusively, refusing one that already exists. */
   copy(from: string, to: string): void {
     if (this.failCopy) {
       throw new Error('EACCES')
     }
+    if (this.data.has(to)) {
+      throw new Error(`EEXIST: ${to}`)
+    }
     this.data.set(to, this.read(from))
+  }
+
+  /** The backups the store made, by name. */
+  backups(): string[] {
+    return [...this.data.keys()].filter((path) => path.startsWith(`${FILE}.bad`))
   }
 }
 
@@ -136,13 +149,47 @@ describe('UserNoteStore', () => {
     expect(notes.set('twitch', '999999999', 'fits now').ok).toBe(true)
   })
 
-  it('backs up an unreadable file and starts empty', () => {
+  it('backs up an unparseable file, starts empty, and says where the copy is', () => {
     const files = new MemoryFiles()
     files.data.set(FILE, '{ not json')
     const notes = store(files)
     expect(notes.list()).toEqual([])
-    expect(files.data.get(`${FILE}.bad`)).toBe('{ not json')
+    expect(files.backups().map((path) => files.data.get(path))).toEqual(['{ not json'])
+    expect(notes.problem()).toContain(files.backups()[0]?.split('/').at(-1))
     expect(notes.set('twitch', TWITCH_ID, 'new').ok).toBe(true)
+  })
+
+  // One fixed backup name was overwritten by the next one: every backup is kept.
+  it('keeps every backup: a second set-aside never overwrites the first', () => {
+    const files = new MemoryFiles()
+    files.data.set(FILE, '{ first')
+    store(files, 1_000).set('twitch', TWITCH_ID, 'new')
+    files.data.set(FILE, '{ second')
+    store(files, 1_000)
+    expect(
+      files
+        .backups()
+        .map((path) => files.data.get(path))
+        .sort()
+    ).toEqual(['{ first', '{ second'])
+  })
+
+  it('leaves a file it couldn’t read untouched and refuses to save over it', () => {
+    const files = new MemoryFiles()
+    files.data.set(FILE, JSON.stringify({ version: 1, notes: [] }))
+    files.failRead = true
+    const notes = store(files)
+    files.failRead = false
+    expect(notes.set('twitch', TWITCH_ID, 'new')).toMatchObject({ ok: false })
+    expect(files.data.get(FILE)).toBe(JSON.stringify({ version: 1, notes: [] }))
+    expect(files.backups()).toEqual([])
+    expect(notes.problem()).toContain('couldn’t be read')
+  })
+
+  it('reports nothing when the file loaded cleanly', () => {
+    const files = new MemoryFiles()
+    store(files).set('twitch', TWITCH_ID, 'x')
+    expect(store(files).problem()).toBeUndefined()
   })
 
   it('refuses to save over an unreadable file it could not back up', () => {
@@ -154,18 +201,37 @@ describe('UserNoteStore', () => {
     expect(files.data.get(FILE)).toBe('{ not json')
   })
 
-  it('drops invalid entries from a hand-edited file and keeps the newest of a repeated account', () => {
+  // Entries it can't use are not lost: the whole file is copied aside before any save.
+  it('loads the valid notes of a hand-edited file, keeping the file aside for the rest', () => {
+    const files = new MemoryFiles()
+    const contents = JSON.stringify({
+      notes: [
+        { platform: 'twitch', userId: TWITCH_ID, text: 'older', updatedAt: 1 },
+        { platform: 'twitch', userId: TWITCH_ID, text: 'newer', updatedAt: 2 },
+        { platform: 'kick', userId: '1', text: 'x', updatedAt: 1 },
+        { platform: 'youtube', userId: 'Some Name', text: 'kept aside', updatedAt: 1 },
+        { platform: 'youtube', userId: YT_ID, text: '   ', updatedAt: 1 },
+        'junk',
+        null
+      ]
+    })
+    files.data.set(FILE, contents)
+    const notes = store(files)
+    expect(notes.list().map((note) => note.text)).toEqual(['newer'])
+    expect(files.backups().map((path) => files.data.get(path))).toEqual([contents])
+    expect(notes.problem()).toContain('5')
+    expect(notes.set('twitch', TWITCH_ID, 'edited').ok).toBe(true)
+  })
+
+  it('makes no copy when a repeated account is the only oddity', () => {
     const files = new MemoryFiles()
     files.data.set(
       FILE,
       JSON.stringify({
+        version: 1,
         notes: [
           { platform: 'twitch', userId: TWITCH_ID, text: 'older', updatedAt: 1 },
-          { platform: 'twitch', userId: TWITCH_ID, text: 'newer', updatedAt: 2 },
-          { platform: 'kick', userId: '1', text: 'x', updatedAt: 1 },
-          { platform: 'youtube', userId: YT_ID, text: '   ', updatedAt: 1 },
-          'junk',
-          null
+          { platform: 'twitch', userId: TWITCH_ID, text: 'newer', updatedAt: 2 }
         ]
       })
     )
@@ -174,6 +240,7 @@ describe('UserNoteStore', () => {
         .list()
         .map((note) => note.text)
     ).toEqual(['newer'])
+    expect(files.backups()).toEqual([])
   })
 })
 
@@ -213,7 +280,7 @@ describe('UserNoteStore — hardening', () => {
       files.data.set(FILE, contents)
       const notes = store(files)
       expect(notes.list()).toEqual([])
-      expect(files.data.get(`${FILE}.bad`)).toBe(contents)
+      expect(files.backups().map((path) => files.data.get(path))).toEqual([contents])
     }
   })
 
@@ -271,6 +338,27 @@ describe('UserNoteStore — hardening', () => {
     const dir = mkdtempSync(join(tmpdir(), 'pogchatter-notes-'))
     try {
       const notes = new UserNoteStore({ dir })
+      expect(notes.set('twitch', TWITCH_ID, 'private').ok).toBe(true)
+      expect(statSync(join(dir, 'user-notes.json')).mode & 0o777).toBe(0o600)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  // A file that already exists keeps its mode when written to: a stale temp file or a
+  // world-readable original must not make the notes or their backup readable by others.
+  it('keeps notes and backups private even when older files were readable by others', () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'pogchatter-notes-'))
+    try {
+      writeFileSync(join(dir, 'user-notes.json.tmp'), 'stale', { mode: 0o644 })
+      writeFileSync(join(dir, 'user-notes.json'), '{ broken', { mode: 0o644 })
+      const notes = new UserNoteStore({ dir })
+      const backup = readdirSync(dir).find((name) => name.startsWith('user-notes.json.bad'))
+      expect(backup).toBeDefined()
+      expect(statSync(join(dir, backup ?? '')).mode & 0o777).toBe(0o600)
       expect(notes.set('twitch', TWITCH_ID, 'private').ok).toBe(true)
       expect(statSync(join(dir, 'user-notes.json')).mode & 0o777).toBe(0o600)
     } finally {

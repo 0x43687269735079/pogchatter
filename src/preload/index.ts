@@ -20,7 +20,7 @@ import type {
   SendResult,
   TwitchLoginPrompt,
   UserModerationActivity,
-  UserNote,
+  UserNotesLoad,
   UserProfile,
   WindowControlsApi
 } from '@shared/model'
@@ -50,8 +50,8 @@ const api: ChatApi = {
   getChatterStats(channelId: string): Promise<ChatterStatsResult> {
     return ipcRenderer.invoke('chat:getChatterStats', channelId) as Promise<ChatterStatsResult>
   },
-  getUserNotes(): Promise<UserNote[]> {
-    return ipcRenderer.invoke('chat:getUserNotes') as Promise<UserNote[]>
+  getUserNotes(): Promise<UserNotesLoad> {
+    return ipcRenderer.invoke('chat:getUserNotes') as Promise<UserNotesLoad>
   },
   setUserNote(
     platform: Platform,

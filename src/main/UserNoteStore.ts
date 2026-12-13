@@ -1,13 +1,5 @@
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync
-} from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { MAX_USER_NOTE_LENGTH, MAX_USER_NOTES, type Platform, type UserNote } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
 import { isPlatform } from '@main/sources/channelId'
@@ -18,31 +10,40 @@ const NOTES_VERSION = 1
 
 /**
  * File operations the store uses, replaceable in tests to make a write fail. Every file it creates
- * (the notes, the temp file, a backup) is readable by the user only: notes are private.
+ * (the notes, the temp file, a backup) is created new and readable by the user only: notes are
+ * private, and an existing file would keep its own mode.
  */
 export interface NoteFiles {
   read(path: string): string
   exists(path: string): boolean
+  /** Create `path` (it must not exist) with `contents`, readable by the user only. */
   write(path: string, contents: string): void
   rename(from: string, to: string): void
+  /** Copy `from` to a new file `to` (refusing one that exists), readable by the user only. */
   copy(from: string, to: string): void
   remove(path: string): void
 }
+
+const PRIVATE_NEW_FILE = { mode: 0o600, flag: 'wx' } as const
 
 const NODE_FILES: NoteFiles = {
   read: (path) => readFileSync(path, 'utf8'),
   exists: existsSync,
   write: (path, contents) => {
-    writeFileSync(path, contents, { mode: 0o600 })
+    writeFileSync(path, contents, PRIVATE_NEW_FILE)
   },
   rename: renameSync,
   copy: (from, to) => {
-    copyFileSync(from, to)
-    chmodSync(to, 0o600)
+    writeFileSync(to, readFileSync(from), PRIVATE_NEW_FILE)
   },
   remove: (path) => {
     rmSync(path, { force: true })
   }
+}
+
+/** The error's name only: a parse error quotes the text it choked on, which is a note. */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error
 }
 
 export interface UserNoteStoreDeps {
@@ -89,23 +90,33 @@ export function sanitizeUserNote(value: unknown): UserNote | undefined {
  *
  * A save is acknowledged only once it is on disk (temp file + rename, as the config is written);
  * a failed write leaves the notes as they were and says why. At {@link MAX_USER_NOTES} a new note
- * is refused rather than an old one dropped. A file that can't be parsed is copied to
- * `user-notes.json.bad` and the store starts empty, so the next save can't destroy it; if even the
- * copy fails, saving is refused instead.
+ * is refused rather than an old one dropped.
+ *
+ * Nothing in the file is lost to a save: a file that can't be parsed, isn't a version 1 document,
+ * or holds entries that can't be used is first copied to a new `user-notes.json.bad-<time>` (never
+ * over an earlier copy), keeping the notes it could read. A file that can't be read at all, or
+ * can't be copied, is left untouched and saving is refused. {@link problem} says what happened.
  */
 export class UserNoteStore {
   readonly #path: string
   readonly #now: () => number
   readonly #files: NoteFiles
   #notes: Map<string, UserNote>
-  /** Set when an unreadable file could not be backed up: saving would destroy its only copy. */
+  /** Set when saving would destroy the only copy of a file that couldn't be read or copied. */
   #blocked: string | undefined
+  /** What went wrong loading the file, for the user; undefined when it loaded cleanly. */
+  #problem: string | undefined
 
   constructor(deps: UserNoteStoreDeps) {
     this.#path = join(deps.dir, 'user-notes.json')
     this.#now = deps.now ?? Date.now
     this.#files = deps.files ?? NODE_FILES
     this.#notes = this.#load()
+  }
+
+  /** What went wrong loading the notes file (where its copy is, or why saving is off). */
+  problem(): string | undefined {
+    return this.#problem
   }
 
   /** Every note, in a stable order (platform, then account id). */
@@ -163,11 +174,20 @@ export class UserNoteStore {
     if (!this.#files.exists(this.#path)) {
       return notes
     }
+    let text: string
+    try {
+      text = this.#files.read(this.#path)
+    } catch (error) {
+      // Not a broken file but an unreadable one (permissions, I/O): it may be intact, so leave it.
+      console.error(`Could not read the user notes (${errorName(error)})`)
+      this.#block('The notes file couldn’t be read')
+      return notes
+    }
     let parsed: unknown
     try {
-      parsed = JSON.parse(this.#files.read(this.#path))
+      parsed = JSON.parse(text)
     } catch (error) {
-      this.#backUpUnreadable(error)
+      this.#setAside(`it couldn’t be parsed (${errorName(error)})`)
       return notes
     }
     const document = parsed as { version?: unknown; notes?: unknown } | null
@@ -179,13 +199,15 @@ export class UserNoteStore {
       (document.version !== undefined && document.version !== NOTES_VERSION)
     ) {
       // Valid JSON, but not a notes document this version understands (another version, a broken
-      // hand edit): keep it aside like an unreadable one rather than treat it as empty.
-      this.#backUpUnreadable(new Error('not a version 1 notes document'))
+      // hand edit): keep it aside like an unparseable one rather than treat it as empty.
+      this.#setAside('it isn’t a version 1 notes document')
       return notes
     }
+    let rejected = 0
     for (const entry of document.notes) {
       const note = sanitizeUserNote(entry)
       if (note === undefined) {
+        rejected += 1
         continue
       }
       // A hand-edited file may repeat an account: the most recently saved note wins.
@@ -197,22 +219,40 @@ export class UserNoteStore {
         notes.set(key, note)
       }
     }
+    if (rejected > 0) {
+      // Entries this version can't use (another id format, a hand edit) would vanish at the next
+      // save: copy the whole file aside first.
+      this.#setAside(`${rejected} of its entries couldn’t be used`)
+    }
     return notes
   }
 
-  #backUpUnreadable(error: unknown): void {
-    // The error's name only: a JSON parse error quotes the text it choked on, which is a note.
-    const name = error instanceof Error ? error.name : typeof error
-    console.error(`Could not read the user notes (${name}); keeping a copy in user-notes.json.bad`)
-    try {
-      this.#files.copy(this.#path, `${this.#path}.bad`)
-    } catch (copyError) {
-      const name = copyError instanceof Error ? copyError.name : typeof copyError
-      console.error(`Could not back up the unreadable user notes (${name})`)
-      this.#blocked =
-        'The notes file could not be read or backed up; notes are not saved until it is fixed ' +
-        '(user-notes.json in the app data folder)'
+  /** Copy the file, as loaded, to a new backup before any save; refuse saving if that fails. */
+  #setAside(why: string): void {
+    const backup = `${this.#path}.bad-${this.#now()}`
+    console.error(`Some user notes couldn’t be loaded; keeping a copy of the file (${why})`)
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const target = attempt === 0 ? backup : `${backup}-${attempt}`
+      if (this.#files.exists(target)) {
+        continue
+      }
+      try {
+        this.#files.copy(this.#path, target)
+        this.#problem =
+          `Some notes couldn’t be loaded because ${why}; the file was kept as ` +
+          `${basename(target)} in the app data folder`
+        return
+      } catch (error) {
+        console.error(`Could not copy the user notes aside (${errorName(error)})`)
+        break
+      }
     }
+    this.#block(`Some notes couldn’t be loaded because ${why}, and the file couldn’t be copied`)
+  }
+
+  #block(what: string): void {
+    this.#blocked = `${what}; notes are not saved until user-notes.json (app data folder) is fixed`
+    this.#problem = this.#blocked
   }
 
   /** Write the notes; the error text when it failed, undefined when it is on disk. */
@@ -220,6 +260,8 @@ export class UserNoteStore {
     const contents = JSON.stringify({ version: NOTES_VERSION, notes: [...notes.values()] }, null, 2)
     const temp = `${this.#path}.tmp`
     try {
+      // A leftover temp file (a crash mid-save) would keep its own mode: start from none.
+      this.#files.remove(temp)
       this.#files.write(temp, contents)
       this.#files.rename(temp, this.#path)
       return undefined

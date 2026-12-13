@@ -21,7 +21,7 @@ import {
   type RawLogStatus,
   type SendResult,
   type TwitchLoginPrompt,
-  type UserNote
+  type UserNotesLoad
 } from '@shared/model'
 import { type ConfigStore, sanitizeBanRule, sanitizeModerationRule } from '@main/ConfigStore'
 import { debugLog, debugLogEnabled } from '@main/debugLog'
@@ -69,7 +69,8 @@ export interface IpcDeps {
   /** Chatter statistics for the creator a YouTube column belongs to. */
   chatterStats(channelId: string): ChatterStatsResult
   /** Every moderator note on a user. */
-  userNotes(): UserNote[]
+  /** The stored notes and any load problem; throws while the store isn't open yet. */
+  userNotes(): UserNotesLoad
   /** Save (or, empty, delete) one account's note; resolved once on disk. */
   setUserNote(platform: Platform, userId: string, text: string, handle?: string): SendResult
   /** Search the chat logs for one account's messages (cancels any search in flight). */

@@ -172,10 +172,12 @@ export interface ChatMessage {
   ping?: { color: string }
   /**
    * Set when the message is flagged for a moderator to review: it matched a moderation watchlist
-   * term, or its author tripped an account-age highlight rule (see {@link flagReason}).
+   * term ({@link termMatch}), its author was flagged as a new account ({@link flagReason}), or both.
    */
   flagged?: boolean
-  /** Why the message was flagged when it wasn't a watchlist term (e.g. "account under 7 days old"). */
+  /** Set when the message matched a moderation watchlist term. */
+  termMatch?: boolean
+  /** Why the author was flagged, independent of any watchlist term (e.g. "account under 7 days old"). */
   flagReason?: string
   /**
    * Set on a YouTube message YouTube's automod held for review (only delivered to moderators/the
@@ -818,16 +820,15 @@ export type ChatEvent =
   /** A collected donation's message was removed from chat by a moderator. */
   | { kind: 'donationsRemoved'; ids: string[] }
   /**
-   * Account-age flagging flagged an author in a chat: their buffered messages there are flagged with
-   * `reason` (later ones arrive already flagged). `message` is the line that triggered it, already
-   * flagged, kept for review when the author's rows have left the buffer by the time the flag lands.
+   * Account-age flagging flagged an author in a chat: their messages still buffered there are flagged
+   * with `reason` (later ones arrive already flagged). Rows that have left the buffer are not brought
+   * back.
    */
   | {
       kind: 'authorFlag'
       channelId: string
       authorId: string
       reason: string
-      message: ChatMessage
     }
   /** A moderator note was saved (`note`) or deleted (undefined) for one account. */
   | { kind: 'userNote'; platform: Platform; userId: string; note: UserNote | undefined }

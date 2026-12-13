@@ -414,8 +414,7 @@ describe('AutoMod — account-age flagging', () => {
         kind: 'authorFlag',
         channelId: 'twitch:chan',
         authorId: '4242',
-        reason: 'account under 7 days old',
-        message: { ...fresh(), flagged: true, flagReason: 'account under 7 days old' }
+        reason: 'account under 7 days old'
       }
     ])
     expect(h.actions).not.toHaveBeenCalled()
@@ -485,8 +484,10 @@ describe('AutoMod — account-age flagging', () => {
     expect(flags(h)).toEqual([])
   })
 
+  // The stale lookup answers "young", the fresh one "not found": no flag means the stale answer
+  // was ignored and the fresh one decided.
   it('gives a reopened column a fresh lookup, and ignores the closed one’s', async () => {
-    const h = ageHarness()
+    const h = ageHarness({ ok: false, reason: 'not-found' })
     const release = holdNextLookup(h)
     const old = h.mod.onMessage('twitch:chan', fresh())
     h.mod.retainChannels([])
@@ -495,13 +496,11 @@ describe('AutoMod — account-age flagging', () => {
     expect(h.lookup).toHaveBeenCalledTimes(2)
     release(YOUNG)
     await old
-    // One flag, from the reopened column's own lookup.
-    expect(flags(h)).toHaveLength(1)
-    expect(flags(h)[0]).toMatchObject({ message: { id: 'after-reopen' } })
+    expect(flags(h)).toEqual([])
   })
 
   it('looks an author up afresh after a login change on that platform', async () => {
-    const h = ageHarness()
+    const h = ageHarness({ ok: false, reason: 'not-found' })
     const release = holdNextLookup(h)
     const old = h.mod.onMessage('twitch:chan', fresh())
     h.mod.resetPermanentFailures('twitch')
@@ -509,8 +508,7 @@ describe('AutoMod — account-age flagging', () => {
     expect(h.lookup).toHaveBeenCalledTimes(2)
     release(YOUNG)
     await old
-    expect(flags(h)).toHaveLength(1)
-    expect(flags(h)[0]).toMatchObject({ message: { id: 'after-login' } })
+    expect(flags(h)).toEqual([])
   })
 
   it('does not flag an author that pre-ban acted on while the lookup ran', async () => {

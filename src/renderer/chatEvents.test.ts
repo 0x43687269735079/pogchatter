@@ -339,8 +339,7 @@ describe('processEvents — account-age flags', () => {
     kind: 'authorFlag',
     channelId: 'c',
     authorId: 'u1',
-    reason: 'account under 7 days old',
-    message: message({ flagged: true, flagReason: 'account under 7 days old' })
+    reason: 'account under 7 days old'
   }
 
   it('alerts like a watchlist hit, following the moderation sound and notify settings', () => {

@@ -239,16 +239,11 @@ describe('EventBacklog — account-age flags', () => {
     })
     backlog.record(msg('a', '111'))
     backlog.record(msg('b', '222'))
-    const trigger = msg('a', '111')
     backlog.record({
       kind: 'authorFlag',
       channelId: 'twitch:c',
       authorId: '111',
-      reason: 'account under 7 days old',
-      message:
-        trigger.kind === 'message'
-          ? { ...trigger.message, flagged: true, flagReason: 'account under 7 days old' }
-          : (undefined as never)
+      reason: 'account under 7 days old'
     })
     const replay = backlog.snapshot()
     expect(
@@ -256,7 +251,9 @@ describe('EventBacklog — account-age flags', () => {
     ).toEqual(['account under 7 days old', undefined])
   })
 
-  it('keeps the flagged triggering message when the author has no row left', () => {
+  // Owner decision (2026-12-13): a flag marks only rows still shown; one whose author has left the
+  // buffer adds nothing back.
+  it('adds nothing when the author has no row left', () => {
     const backlog = new EventBacklog()
     const other: ChatEvent = {
       kind: 'message',
@@ -277,29 +274,14 @@ describe('EventBacklog — account-age flags', () => {
       }
     }
     backlog.record(other)
-    const trigger = {
-      ...(other as ChatEvent & { kind: 'message' }).message,
-      id: 'a',
-      author: {
-        id: '111',
-        name: 'n',
-        displayName: 'n',
-        badges: [],
-        roles: { broadcaster: false, moderator: false }
-      },
-      flagged: true,
-      flagReason: 'account under 7 days old'
-    }
     backlog.record({
       kind: 'authorFlag',
       channelId: 'twitch:c',
       authorId: '111',
-      reason: trigger.flagReason,
-      message: trigger
+      reason: 'account under 7 days old'
     })
     expect(backlog.messagesFor('twitch:c').map((m) => [m.id, m.flagReason])).toEqual([
-      ['b', undefined],
-      ['a', 'account under 7 days old']
+      ['b', undefined]
     ])
   })
 })

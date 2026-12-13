@@ -144,6 +144,7 @@ export function processEvents(events: ChatEvent[], settings: AppSettings): Proce
       const moderation = settings.moderation
       if (isFlagged(event.message, moderation.rules)) {
         event.message.flagged = true
+        event.message.termMatch = true
         if (live) {
           flashed.add(event.channelId)
           sound ||= moderation.sound
@@ -165,6 +166,7 @@ export function processEvents(events: ChatEvent[], settings: AppSettings): Proce
       }
       if (isFlagged(event.message, settings.moderation.rules)) {
         event.message.flagged = true
+        event.message.termMatch = true
       }
     } else if (event.kind === 'authorFlag') {
       // An account-age rule flagged an author (once per author and chat): alert like a watchlist

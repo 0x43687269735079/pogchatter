@@ -145,21 +145,7 @@ describe('foldUnread — account-age flags', () => {
           kind: 'authorFlag',
           channelId: 'twitch:b',
           authorId: '1',
-          reason: 'account under 7 days old',
-          message: {
-            id: 'm',
-            platform: 'twitch',
-            channelId: 'twitch:b',
-            timestamp: 1,
-            author: {
-              id: '1',
-              name: 'n',
-              displayName: 'n',
-              badges: [],
-              roles: { broadcaster: false, moderator: false }
-            },
-            fragments: []
-          }
+          reason: 'account under 7 days old'
         }
       ],
       activeId: 'twitch:a',

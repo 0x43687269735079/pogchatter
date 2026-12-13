@@ -202,19 +202,21 @@ function ReviewTags({ message }: { message: ChatMessage }): ReactElement | null 
         </span>
       ) : null}
       {message.flagged === true ? (
-        <span
-          className="pc-flag-tag"
-          title={
-            message.flagReason === undefined
-              ? 'Matched a moderation term — review'
-              : `Flagged for review: ${message.flagReason}`
-          }
-        >
+        <span className="pc-flag-tag" title={flagTitle(message)}>
           ⚑
         </span>
       ) : null}
     </>
   )
+}
+
+/** Every reason a row is flagged for review: a watchlist term, an account-age flag, or both. */
+function flagTitle(message: ChatMessage): string {
+  const reasons = [
+    ...(message.termMatch === true ? ['matched a moderation term'] : []),
+    ...(message.flagReason !== undefined ? [message.flagReason] : [])
+  ]
+  return reasons.length === 0 ? 'Flagged for review' : `Flagged for review: ${reasons.join('; ')}`
 }
 
 function HeldCard({
@@ -353,6 +355,7 @@ export const MessageRow = memo(function MessageRow({
     return (
       <div className="pc-hl" data-msgid={message.id} onContextMenu={handleContextMenu}>
         <div className="pc-sc-head" style={{ background: darken(base, 0.18), color: fg }}>
+          <ReviewTags message={message} />
           <span className="nm">{atName(name)}</span>
           <span className="pc-sc-time">{time}</span>
           <span className="amt">{highlight.displayAmount ?? ''}</span>
@@ -383,6 +386,7 @@ export const MessageRow = memo(function MessageRow({
         <div className="pc-hl-line pc-hl-member">
           <span className="ic">✦</span>
           <span>
+            <ReviewTags message={message} />
             <b>{atName(name)}</b> <span className="pc-member-head">{label}</span>
           </span>
         </div>
@@ -398,6 +402,7 @@ export const MessageRow = memo(function MessageRow({
       <>
         <span className="ic">★</span>
         <span>
+          <ReviewTags message={message} />
           <b>{atName(name)}</b> {highlight.headerText ?? 'subscribed'}
           {highlight.tier !== undefined ? ` (${highlight.tier})` : ''}
           {highlight.months !== undefined ? ` · ${highlight.months}mo` : ''}

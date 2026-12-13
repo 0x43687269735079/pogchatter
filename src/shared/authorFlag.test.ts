@@ -32,8 +32,22 @@ describe('flagAuthorMessages', () => {
     expect(next[1]).toBe(list[1])
   })
 
-  it('leaves system lines and watchlist hits as they are', () => {
-    const list = [message('s', '1', { system: true }), message('w', '1', { flagged: true })]
+  it('leaves system lines alone', () => {
+    const list = [message('s', '1', { system: true })]
+    expect(flagAuthorMessages(list, '1', 'x')).toBe(list)
+  })
+
+  // A row can be flagged for both reasons; neither may hide the other. This used to leave a
+  // watchlist hit without the age reason.
+  it('adds the reason to a watchlist hit, keeping its term match', () => {
+    const list = [message('w', '1', { flagged: true, termMatch: true })]
+    expect(flagAuthorMessages(list, '1', 'account under 7 days old')).toEqual([
+      message('w', '1', { flagged: true, termMatch: true, flagReason: 'account under 7 days old' })
+    ])
+  })
+
+  it('returns the same list when the rows already carry the reason', () => {
+    const list = [message('a', '1', { flagged: true, flagReason: 'x' })]
     expect(flagAuthorMessages(list, '1', 'x')).toBe(list)
   })
 

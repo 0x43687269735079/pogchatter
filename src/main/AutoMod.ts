@@ -422,13 +422,7 @@ export class AutoMod {
         }
       }
       const reason = `account under ${days(settings.underDays)} old`
-      this.#deps.emit({
-        kind: 'authorFlag',
-        channelId,
-        authorId: message.author.id,
-        reason,
-        message: { ...message, flagged: true, flagReason: reason }
-      })
+      this.#deps.emit({ kind: 'authorFlag', channelId, authorId: message.author.id, reason })
     } finally {
       if (this.#ageLookups.get(key) === token) {
         this.#ageLookups.delete(key)

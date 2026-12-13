@@ -47,6 +47,27 @@ describe('foldUnread', () => {
     )
   })
 
+  it('raises nothing for history: the backlog or opening snapshot, pinged or flagged or not', () => {
+    for (const history of [{ backlog: true }, { snapshot: true }]) {
+      const out = fold(
+        new Map(),
+        [
+          msgEvent('tw:a', history),
+          msgEvent('tw:a', { ...history, ping: { color: '#f00' } }),
+          msgEvent('tw:a', { ...history, flagged: true })
+        ],
+        'tw:b'
+      )
+      expect(out.size).toBe(0)
+    }
+  })
+
+  it('still alerts for a held item in the opening snapshot: the queue is waiting on a moderator', () => {
+    const out = fold(new Map(), [msgEvent('yt:a', { snapshot: true, held: { actions: [] } })], 'x')
+    expect(out.get('yt:a')).toBe('alert')
+    expect(out.get('flagged')).toBe('alert')
+  })
+
   it('does not let a later plain message downgrade an alert', () => {
     const first = fold(new Map(), [msgEvent('tw:a', { flagged: true })], 'tw:b')
     const second = fold(first, [msgEvent('tw:a')], 'tw:b')

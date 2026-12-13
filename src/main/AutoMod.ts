@@ -18,13 +18,7 @@ import { ageVerdict, type CreationWindow } from '@main/accountAge/ageEvidence'
  */
 const RATE_CAP = 5
 const RATE_WINDOW_MS = 60_000
-/**
- * Account-age flagging looks only at lines at most this much older than the newest line seen in
- * the same chat: a reconnect can replay earlier lines, and those were there before the author's
- * arrival was noticed. Measured against the chat's own timestamps, so the local clock never matters.
- */
-const AGE_FRESH_MS = 120_000
-/** Authors remembered as flagged, per chat, oldest dropped first. */
+/** Authors remembered as flagged, per chat, least recently active dropped first. */
 const AGE_MEMORY_CAP = 10_000
 
 export interface AutoModDeps {
@@ -188,8 +182,6 @@ export class AutoMod {
    * off, the platform's login changes or the column closes.
    */
   readonly #ageNoticed = new Set<string>()
-  /** The newest message timestamp seen per chat, the freshness reference for age flagging. */
-  readonly #newest = new Map<string, number>()
   /** Whether age flagging was on at the last look, so switching it off forgets the flags. */
   #ageWasOn = false
 
@@ -232,8 +224,8 @@ export class AutoMod {
 
   /**
    * The open columns changed: forget the age-flagging state of every column not in `open` (flags,
-   * notices, pending lookups, freshness reference), so a column reopened under the same id starts
-   * afresh and a lookup made for the closed one answers for nothing.
+   * notices, pending lookups), so a column reopened under the same id starts afresh and a lookup
+   * made for the closed one answers for nothing.
    */
   retainChannels(open: readonly string[]): void {
     const kept = new Set(open)
@@ -245,7 +237,6 @@ export class AutoMod {
         this.#ageNoticed.delete(notice)
       }
     }
-    deleteWhere(this.#newest, (channelId) => !kept.has(channelId))
   }
 
   /**
@@ -379,14 +370,13 @@ export class AutoMod {
    * Account-age flagging for a message no name rule matched: look up when the author's account was
    * created (without holding the message: delivery has already happened) and, when it is certainly
    * younger than the threshold, flag the author in this chat. Each author is looked up once at a
-   * time per chat; an unknown age never flags.
+   * time per chat; an unknown age never flags. Lines replayed on a (re)connect arrive marked as
+   * history by their source and never get here (see {@link eligible}).
    */
   #onAge(channelId: string, message: ChatMessage): Promise<void> {
-    const newest = Math.max(this.#newest.get(channelId) ?? message.timestamp, message.timestamp)
-    this.#newest.set(channelId, newest)
     const settings = this.#syncAge()
     const ages = this.#deps.ages
-    if (settings === undefined || ages === undefined || message.timestamp < newest - AGE_FRESH_MS) {
+    if (settings === undefined || ages === undefined) {
       return Promise.resolve()
     }
     const key = `${channelId}|${message.author.id}`

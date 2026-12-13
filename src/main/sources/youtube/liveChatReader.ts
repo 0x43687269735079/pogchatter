@@ -139,6 +139,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object'
 }
 
+/**
+ * When YouTube says an added chat item was sent (its renderer's `timestampUsec`, in epoch ms), or
+ * undefined when the item carries none — the normalizer substitutes the local clock then, which
+ * must not decide whether a line is history.
+ */
+function actionTimeMs(action: RawAction): number | undefined {
+  const item: unknown = action.addChatItemAction?.item
+  if (!isRecord(item)) {
+    return undefined
+  }
+  for (const renderer of Object.values(item)) {
+    const usec = isRecord(renderer) ? Number(renderer['timestampUsec']) : Number.NaN
+    if (Number.isFinite(usec) && usec > 0) {
+      return Math.floor(usec / 1000)
+    }
+  }
+  return undefined
+}
+
 /** Depth-first search for the first object node satisfying `match`. */
 function findNode(
   root: unknown,
@@ -221,12 +240,18 @@ export class LiveChatReader {
   #continuation: string | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
   /**
-   * The next response carries history (messages sent before this reader connected): the first one a
-   * reader handles (the page snapshot, or the first poll), and the reload right after a view switch,
-   * which YouTube fills with the chat's recent messages again. Cleared once a later response has
-   * been dispatched; a replay reader's messages are all history.
+   * The continuation whose answer carries history (the chat's recent lines): the reader's first one
+   * (the page snapshot, or the first poll), then the reload right after a view switch, which YouTube
+   * fills with the recent lines again. Bound to the continuation, not to one dispatch, so asking it
+   * again after a failure still gets history; cleared once a later continuation is reached. A
+   * replay reader's messages are all history.
    */
-  #historyPending = true
+  #historyContinuation: string | undefined
+  /**
+   * When this reader started (local clock): in a history answer, a line YouTube timestamps at or
+   * after this was sent while the reader was connecting, so it is live.
+   */
+  #startedAt = 0
   #running = false
   #failures = 0
   /** Consecutive 200 responses with no readable continuation (see {@link END_CONFIRM_POLLS}). */
@@ -281,6 +306,7 @@ export class LiveChatReader {
     this.#actions = actions
     this.#sourceId = sourceId
     this.#continuation = continuation
+    this.#historyContinuation = continuation
     this.#isReplay = isReplay
     this.#endpoint = isReplay ? 'live_chat/get_live_chat_replay' : 'live_chat/get_live_chat'
     this.#handlers = handlers
@@ -297,6 +323,7 @@ export class LiveChatReader {
       return
     }
     this.#running = true
+    this.#startedAt = Date.now()
     if (initialResponse !== undefined) {
       // The page snapshot may carry the moderator's "Moderation activity" toggle; if so, switch the
       // poll to its continuation (below) so the held-for-review queue keeps arriving, not just the
@@ -451,18 +478,16 @@ export class LiveChatReader {
     const switchTo = this.#initialSwitchContinuation(live)
     if (switchTo !== undefined) {
       const snapshot = live.actions ?? []
-      this.#dispatch(snapshot, true)
+      this.#dispatch(snapshot, this.#historyBefore())
       // The reload on the new continuation replays the recent messages: history too.
-      this.#historyPending = true
+      this.#historyContinuation = switchTo.continuation
       this.#unreadable = 0
       this.#switchedToLive = true
       this.#continuation = switchTo.continuation
       this.#logSwitch(snapshot.length, switchTo.kind)
       return 0
     }
-    const hadMessages =
-      this.#dispatch(live.actions ?? [], this.#isReplay || this.#historyPending) > 0
-    this.#historyPending = false
+    const hadMessages = this.#dispatch(live.actions ?? [], this.#historyBefore()) > 0
     const cont = live.continuations?.[0]
     this.#logMode(cont)
     const next =
@@ -474,6 +499,8 @@ export class LiveChatReader {
     }
     this.#unreadable = 0
     this.#continuation = next.continuation
+    // A readable answer moved the reader past the history continuation: what follows is live.
+    this.#historyContinuation = undefined
     if (this.#failures > 0) {
       this.#failures = 0
       this.#handlers.onResume?.()
@@ -486,6 +513,17 @@ export class LiveChatReader {
    * ended (onEnd fired, reader stopped). The streak only resets on a readable continuation, so a
    * thrown poll in between doesn't break it.
    */
+  /**
+   * For the answer to the current continuation: lines sent before this time are history (every line
+   * of a replay; lines from before the reader started in a history answer); undefined when all live.
+   */
+  #historyBefore(): number | undefined {
+    if (this.#isReplay) {
+      return Number.POSITIVE_INFINITY
+    }
+    return this.#continuation === this.#historyContinuation ? this.#startedAt : undefined
+  }
+
   #confirmEnd(): boolean {
     this.#unreadable += 1
     if (this.#unreadable >= END_CONFIRM_POLLS) {
@@ -637,13 +675,13 @@ export class LiveChatReader {
     return ceiling / 2 + Math.random() * (ceiling / 2)
   }
 
-  /** Normalize and emit the batch; returns the number of chat messages produced. */
   /**
-   * Normalize and hand on one response's actions; returns how many messages it held. `snapshot`
-   * marks history (see {@link #historyPending}): messages sent before this reader connected, which
-   * must never be auto-moderated or alerted on.
+   * Normalize and hand on one response's actions; returns how many messages it held. Lines sent
+   * before `historyBefore` (see {@link #historyBefore}) are marked history (`snapshot`): sent before
+   * this reader connected, they must never be auto-moderated or alerted on. A line without its own
+   * timestamp counts as sent before.
    */
-  #dispatch(actions: RawAction[], snapshot = false): number {
+  #dispatch(actions: RawAction[], historyBefore?: number): number {
     const messages: ChatMessage[] = []
     const replacements: ChatMessage[] = []
     const clears: ClearTarget[] = []
@@ -658,17 +696,18 @@ export class LiveChatReader {
         batchUnknown += 1
       }
       const result = normalizeAction(this.#sourceId, action)
+      const sentAt = actionTimeMs(action)
+      if (historyBefore !== undefined && (sentAt === undefined || sentAt < historyBefore)) {
+        for (const message of result.messages) {
+          message.snapshot = true
+        }
+      }
       messages.push(...result.messages)
       replacements.push(...result.replacements)
       clears.push(...result.clears)
     }
     this.#warnUnknownTypes(newUnknownTypes)
     this.#trackDegradation(batchKnown, batchUnknown)
-    if (snapshot) {
-      for (const message of messages) {
-        message.snapshot = true
-      }
-    }
     if (messages.length > 0) {
       this.#handlers.onMessages(messages)
     }

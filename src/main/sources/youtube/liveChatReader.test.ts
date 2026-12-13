@@ -946,6 +946,126 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
     }
   })
 
+  /** A chat line sent at `ms` (epoch milliseconds). */
+  function textAt(id: string, ms: number): unknown {
+    return {
+      addChatItemAction: {
+        item: {
+          liveChatTextMessageRenderer: {
+            id,
+            authorName: { simpleText: 'Alice' },
+            message: { runs: [{ text: 'hello' }] },
+            timestampUsec: String(ms * 1000)
+          }
+        }
+      }
+    }
+  }
+
+  const START = Date.parse('2026-12-13T20:00:00Z')
+
+  /** Whether each message id was history the first time it was delivered. */
+  function snapshotFlags(onMessages: ReturnType<typeof vi.fn>): Record<string, boolean> {
+    const flags: Record<string, boolean> = {}
+    for (const [batch] of onMessages.mock.calls as Array<
+      [Array<{ id: string; snapshot?: boolean }>]
+    >) {
+      for (const message of batch) {
+        flags[message.id] ??= message.snapshot === true
+      }
+    }
+    return flags
+  }
+
+  it('counts a line sent after the reader started as live, even in the history response', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(START)
+    try {
+      const execute = vi
+        .fn()
+        .mockResolvedValue(
+          liveResponse([textAt('before', START - 60_000), textAt('during', START + 800)], 'n', 5000)
+        )
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers({ onMessages })
+      )
+      reader.start()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(snapshotFlags(onMessages)).toEqual({ before: true, during: false })
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a late first answer’s new lines live after earlier polls failed', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(START)
+    try {
+      const execute = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('fetch failed'))
+        .mockRejectedValueOnce(new Error('fetch failed'))
+        .mockResolvedValue(
+          liveResponse([textAt('before', START - 60_000), textAt('meanwhile', START + 20_000)])
+        )
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers({ onMessages })
+      )
+      reader.start()
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(snapshotFlags(onMessages)).toMatchObject({ before: true, meanwhile: false })
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps history marked when the history response is asked for again', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(START)
+    try {
+      const noContinuation = {
+        data: {
+          continuationContents: {
+            liveChatContinuation: { actions: [textAt('old', START - 60_000)] }
+          }
+        }
+      }
+      // The first answer has no readable continuation, so the same continuation is asked again and
+      // YouTube repeats the same recent lines: still history.
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce(noContinuation)
+        .mockResolvedValue(liveResponse([textAt('old-again', START - 60_000)], 'n', 5000))
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers({ onMessages })
+      )
+      reader.start()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(execute.mock.calls[1]?.[1]).toMatchObject({ continuation: 'c0' })
+      expect(snapshotFlags(onMessages)).toMatchObject({ old: true, 'old-again': true })
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('marks every message of a replay as history', async () => {
     vi.useFakeTimers()
     try {

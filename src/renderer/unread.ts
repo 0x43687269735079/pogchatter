@@ -29,7 +29,7 @@ export interface FoldUnreadInput {
 }
 
 /**
- * Fold a batch of chat events into per-column unread levels for the tab bar. A new message in a
+ * Fold a batch of chat events into per-column unread levels for the tab bar. A new live message in a
  * non-active column raises it to `activity`; a ping/flag/held message raises it to `alert` (alert
  * never downgrades). Any flagged/held message also raises the flagged-view tab to `alert` while it's
  * visible and not active — so a moderator sees a held/flagged item land even in a hidden tab. The
@@ -55,6 +55,12 @@ export function foldUnread(input: FoldUnreadInput): ReadonlyMap<string, UnreadLe
       continue
     }
     const message = event.message
+    // History (a fetched backlog, the opening snapshot) was there before this session: like sound and
+    // notifications, it raises nothing — except a held item, which still waits on a moderator.
+    const history = message.backlog === true || message.snapshot === true
+    if (history && message.held === undefined) {
+      continue
+    }
     // A ping/highlight alerts the chat's own tab; only a moderation flag or held item also alerts the
     // flagged-for-review tab (that view aggregates flagged/held, not highlights).
     const flagged = message.flagged === true || message.held !== undefined

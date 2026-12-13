@@ -500,21 +500,6 @@ describe('AutoMod — account-age flagging', () => {
     expect(flags(h)[0]).toMatchObject({ message: { id: 'after-reopen' } })
   })
 
-  it('measures a reopened column’s freshness from its own messages', async () => {
-    const h = ageHarness({ ok: false, reason: 'not-found' })
-    await h.mod.onMessage('twitch:chan', {
-      ...fresh({ id: 'ahead' }),
-      timestamp: NOW + 10 * 60_000
-    })
-    h.mod.retainChannels([])
-    h.mod.retainChannels(['twitch:chan'])
-    await h.mod.onMessage(
-      'twitch:chan',
-      fresh({ id: 'now', author: { ...fresh().author, id: '77' } })
-    )
-    expect(h.lookup).toHaveBeenCalledWith('twitch', 'twitch:chan', '77')
-  })
-
   it('looks an author up afresh after a login change on that platform', async () => {
     const h = ageHarness()
     const release = holdNextLookup(h)
@@ -625,14 +610,6 @@ describe('AutoMod — account-age flagging', () => {
       await h.mod.onMessage('twitch:chan', m)
     }
     expect(h.lookup).not.toHaveBeenCalled()
-  })
-
-  it('ignores a line well behind the newest one in that chat, whatever the local clock says', async () => {
-    const h = ageHarness()
-    vi.setSystemTime(NOW + 10 * DAY) // a wildly wrong local clock changes nothing
-    await h.mod.onMessage('twitch:chan', fresh({ id: 'now', name: 'someone' }))
-    await h.mod.onMessage('twitch:chan', { ...fresh({ id: 'replayed' }), timestamp: NOW - 121_000 })
-    expect(h.lookup).toHaveBeenCalledTimes(1)
   })
 
   it('lets a matching name rule decide, without looking up the age', async () => {

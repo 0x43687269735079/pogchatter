@@ -45,7 +45,7 @@ export async function twitchCreatedAt(
   return users
 }
 
-/** Helix's `created_at`: RFC 3339 in UTC ("2016-12-14T20:32:28Z", fractions allowed). */
+/** Helix's `created_at`: RFC 3339 in UTC ("2019-03-04T05:06:07Z", fractions allowed). */
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u
 
 /**

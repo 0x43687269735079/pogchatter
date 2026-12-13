@@ -11,16 +11,16 @@ describe('twitchCreatedAt', () => {
   it('asks for every id in one request and reads each created_at', async () => {
     const helix = helixReturning(200, {
       data: [
-        { id: '141981764', login: 'someviewer', created_at: '2016-12-14T20:32:28Z', type: '' },
+        { id: '900000017', login: 'someviewer', created_at: '2019-03-04T05:06:07Z', type: '' },
         { id: '222', login: 'newviewer', created_at: '2026-12-13T19:00:00Z', type: '' }
       ]
     })
-    const users = await twitchCreatedAt(helix, ['141981764', '222', '333'])
+    const users = await twitchCreatedAt(helix, ['900000017', '222', '333'])
     expect(helix).toHaveBeenCalledWith(
-      'https://api.twitch.tv/helix/users?id=141981764&id=222&id=333'
+      'https://api.twitch.tv/helix/users?id=900000017&id=222&id=333'
     )
     expect(users).toEqual([
-      { id: '141981764', createdAt: Date.parse('2016-12-14T20:32:28Z') },
+      { id: '900000017', createdAt: Date.parse('2019-03-04T05:06:07Z') },
       { id: '222', createdAt: Date.parse('2026-12-13T19:00:00Z') }
     ])
   })

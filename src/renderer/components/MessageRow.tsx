@@ -184,6 +184,39 @@ interface MessageRowProps {
  * it's a component rather than an inline branch of MessageRow (which can't hold hooks past its early
  * returns).
  */
+/**
+ * The markers a moderator reviews by, shown on every kind of row with an author: a moderator note
+ * on the author (✎), and a flag for review (⚑) with why — a watchlist term or a new account.
+ */
+function ReviewTags({ message }: { message: ChatMessage }): ReactElement | null {
+  const { notes } = useContext(RenderPrefsContext)
+  const hasNote = notes.has(noteKey(message.platform, message.author.id))
+  if (!hasNote && message.flagged !== true) {
+    return null
+  }
+  return (
+    <>
+      {hasNote ? (
+        <span className="pc-note-tag" title="Has a moderator note — open the user card to read it">
+          ✎
+        </span>
+      ) : null}
+      {message.flagged === true ? (
+        <span
+          className="pc-flag-tag"
+          title={
+            message.flagReason === undefined
+              ? 'Matched a moderation term — review'
+              : `Flagged for review: ${message.flagReason}`
+          }
+        >
+          ⚑
+        </span>
+      ) : null}
+    </>
+  )
+}
+
 function HeldCard({
   message,
   palette,
@@ -246,6 +279,7 @@ function HeldCard({
               {atName(name)}
             </span>
             <Badges badges={message.author.badges} />
+            <ReviewTags message={message} />
             <span className="pc-time">{clockHM(message.timestamp)}</span>
           </div>
           <div className="pc-held-text">{renderFragments(message.fragments)}</div>
@@ -288,7 +322,7 @@ export const MessageRow = memo(function MessageRow({
   inThread,
   threadReplyCount
 }: MessageRowProps): ReactElement {
-  const { theme, notes } = useContext(RenderPrefsContext)
+  const { theme } = useContext(RenderPrefsContext)
   const handleContextMenu =
     onContextMenu !== undefined
       ? (event: React.MouseEvent): void => {
@@ -401,6 +435,7 @@ export const MessageRow = memo(function MessageRow({
         <span className="pc-time">{time}</span>
         <Avatar name={message.author.name} url={message.author.avatarUrl} palette={palette} />
         <span className="pc-body-txt">
+          <ReviewTags message={message} />
           <Badges badges={message.author.badges} />
           <span
             className="pc-user"
@@ -441,7 +476,6 @@ export const MessageRow = memo(function MessageRow({
 
   const isFirst = highlight?.kind === 'first_message'
   const monitored = monitoredKeys?.has(`${message.platform}:${message.author.id}`) === true
-  const hasNote = notes.has(noteKey(message.platform, message.author.id))
   const color =
     message.self === true ? 'var(--accent)' : authorNameColor(message.author, name, theme, palette)
   const classes = ['pc-msg']
@@ -515,26 +549,7 @@ export const MessageRow = memo(function MessageRow({
               👁
             </span>
           ) : null}
-          {hasNote ? (
-            <span
-              className="pc-note-tag"
-              title="Has a moderator note — open the user card to read it"
-            >
-              ✎
-            </span>
-          ) : null}
-          {message.flagged === true ? (
-            <span
-              className="pc-flag-tag"
-              title={
-                message.flagReason === undefined
-                  ? 'Matched a moderation term — review'
-                  : `Flagged for review: ${message.flagReason}`
-              }
-            >
-              ⚑
-            </span>
-          ) : null}
+          <ReviewTags message={message} />
           {message.deleted === true ? (
             <span className="pc-del-tag" title="Hidden by a moderator — visible to you only">
               HIDDEN

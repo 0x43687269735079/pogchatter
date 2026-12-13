@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { contrastRatio, readableOn, relativeLuminance } from '@renderer/color'
+import { contrastRatio, mixedLuminance, readableOn, relativeLuminance } from '@renderer/color'
 import {
   authorNameColor,
   NAME_MIN_CONTRAST,
@@ -135,5 +135,17 @@ describe('authorNameColor', () => {
     expect(authorNameColor({ color: '#0000FF' }, 'x', 'ice', palette)).toBe(
       readableNameColor('#0000FF', 'ice')
     )
+  })
+})
+
+describe('readableOn — limits', () => {
+  it('answers undefined when even white can’t reach the ratio (a light surface)', () => {
+    expect(readableOn('#336699', 0.25, 4.5)).toBeUndefined()
+  })
+
+  it('refuses a non-hex colour in mixedLuminance and clamps the amount', () => {
+    expect(() => mixedLuminance('blue', 0.5, '#000000')).toThrow('hex')
+    expect(mixedLuminance('#ffffff', 2, '#000000')).toBeCloseTo(1, 10)
+    expect(mixedLuminance('#ffffff', -1, '#000000')).toBe(0)
   })
 })

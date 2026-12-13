@@ -2852,3 +2852,18 @@ body,
   flex: 0 0 64px;
   min-width: 0;
 }
+/* A chatter's name in the stats table: opens their user card; looks like the name it replaces. */
+.pc-cs-name {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pc-cs-name:hover,
+.pc-cs-name:focus-visible {
+  color: var(--accent);
+  text-decoration: underline;
+}

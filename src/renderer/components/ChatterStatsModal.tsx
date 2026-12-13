@@ -58,18 +58,20 @@ function useChatterStats(channelId: string): ChatterStatsResult | undefined {
 }
 
 /**
- * One row per chatter; the channel id is the name's tooltip, since names change. Right-clicking a
- * row opens its menu.
+ * One row per chatter; the channel id is the name's tooltip, since names change. The name opens the
+ * chatter's user card (click or keyboard); right-clicking a row opens its menu.
  */
 function ChatterTable({
   rows,
   streams,
-  onRowMenu
+  onRowMenu,
+  onOpen
 }: {
   rows: readonly ChatterSummary[]
   /** Streams tracked in total, so attendance reads as "3/5". */
   streams: number
   onRowMenu: (chatter: ChatterSummary, x: number, y: number) => void
+  onOpen: (chatter: ChatterSummary) => void
 }): ReactElement {
   return (
     <div className="pc-cs-scroll">
@@ -92,7 +94,19 @@ function ChatterTable({
                 onRowMenu(chatter, event.clientX, event.clientY)
               }}
             >
-              <td title={chatter.id}>{chatter.name}</td>
+              <td title={chatter.id}>
+                {/* A button, so the card opens from the keyboard too (Tab, Enter). */}
+                <button
+                  type="button"
+                  className="pc-cs-name"
+                  title={`Open ${chatter.name}'s user card`}
+                  onClick={() => {
+                    onOpen(chatter)
+                  }}
+                >
+                  {chatter.name}
+                </button>
+              </td>
               <td>
                 {chatter.streams}/{streams}
               </td>
@@ -182,6 +196,7 @@ export function ChatterStatsModal({
                 onRowMenu={(chatter, x, y) => {
                   setMenu({ chatter, x, y })
                 }}
+                onOpen={onOpenUser}
               />
             )}
             {summary.chatters.length > CHATTER_ROW_LIMIT && filter.trim() === '' ? (

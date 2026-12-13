@@ -66,11 +66,19 @@ export function contrastRatio(a: number, b: number): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
-/** Relative luminance of `foreground` mixed `amount` (0–1) over `background`, as CSS color-mix does. */
+/**
+ * Relative luminance of `foreground` mixed `amount` (clamped to 0–1) over `background`, as CSS
+ * color-mix does. Throws for a colour that isn't hex: callers pass theme constants, so a bad one is
+ * a programming error, not something to paper over with black.
+ */
 export function mixedLuminance(foreground: string, amount: number, background: string): number {
-  const fg = parseHex(foreground) ?? [0, 0, 0]
-  const bg = parseHex(background) ?? [0, 0, 0]
-  const mix = fg.map((channel, i) => channel * amount + (bg[i] ?? 0) * (1 - amount))
+  const fg = parseHex(foreground)
+  const bg = parseHex(background)
+  if (fg === undefined || bg === undefined) {
+    throw new Error(`mixedLuminance needs hex colours, got ${foreground} and ${background}`)
+  }
+  const share = Math.min(1, Math.max(0, amount))
+  const mix = fg.map((channel, i) => channel * share + (bg[i] ?? 0) * (1 - share))
   return relativeLuminance([mix[0] ?? 0, mix[1] ?? 0, mix[2] ?? 0])
 }
 
@@ -144,7 +152,8 @@ const ACHROMATIC_CHROMA = 0.03
  * it already reaches `minRatio`, else lightened in OKLCH (same hue, as much of its chroma as sRGB
  * allows) to the least lightness that reaches it. Undefined when the input isn't a hex colour, or
  * when it fails and is a grey or black — lightening those would turn every such chatter the same
- * grey, so the caller gives them their distinct palette colour instead.
+ * grey, so the caller gives them their distinct palette colour instead — and when even white can't
+ * reach `minRatio` (a light surface): lightening only works on dark backgrounds.
  *
  * Args:
  *   hex: The platform colour (`#rrggbb` or `#rgb`).
@@ -163,10 +172,13 @@ export function readableOn(hex: string, surface: number, minRatio: number): stri
   if (start.c < ACHROMATIC_CHROMA) {
     return undefined
   }
-  // Lightness 1 is white, which always passes on a dark surface; search for the least that does.
+  // Lightness 1 is white, the best lightening can do; search for the least lightness that passes.
   let low = start.l
   let high = 1
   let best = gamutClamped({ ...start, l: high })
+  if (contrastRatio(relativeLuminance(best), surface) < minRatio) {
+    return undefined
+  }
   for (let step = 0; step < 20; step++) {
     const mid = (low + high) / 2
     const candidate = gamutClamped({ ...start, l: mid })

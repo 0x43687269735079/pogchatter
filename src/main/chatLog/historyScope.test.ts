@@ -27,12 +27,12 @@ describe('historyOwners', () => {
       'youtube:@somecreator',
       lookup({ 'youtube:@somecreator': CREATOR }, [
         { id: 'youtube:@somecreator', creatorId: CREATOR },
-        { id: 'youtube:dQw4w9WgXcQ', creatorId: CREATOR },
+        { id: 'youtube:AbCdEfGhIj7', creatorId: CREATOR },
         { id: 'youtube:@someoneelse', creatorId: OTHER },
         { id: 'twitch:somecreator' }
       ])
     )
-    expect([...owners].sort()).toEqual(['@somecreator', CREATOR, 'dQw4w9WgXcQ'].sort())
+    expect([...owners].sort()).toEqual(['@somecreator', CREATOR, 'AbCdEfGhIj7'].sort())
   })
 
   it('falls back to the saved creator id while the column is closed or unresolved', () => {

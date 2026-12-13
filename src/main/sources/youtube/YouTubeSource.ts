@@ -1005,8 +1005,10 @@ export class YouTubeSource extends BaseChatSource {
   /**
    * Read the live broadcast's viewers, likes and title edits from `/updated_metadata` (see
    * `updatedMetadata.ts`), through the same client the chat is read with, and reschedule. Runs only
-   * while the stream is live, one request at a time per source. The values belong to the video they
-   * were read for, so a new video starts empty. A failure keeps the last values, drops the
+   * while the stream is live, one request at a time per source: a request past its 15 s deadline
+   * counts as failed but keeps the slot until it has really ended. The values belong to the video
+   * they were read for, so a new video starts empty, and a stream that moved to a new video while a
+   * request was out is asked about at once. A failure keeps the last values, drops the
    * continuation (the next request starts again from the video id) and waits longer; it never
    * changes the stream state, the stall reporting or the end detection.
    */
@@ -1021,52 +1023,71 @@ export class YouTubeSource extends BaseChatSource {
     ) {
       return
     }
-    const meta: LiveMeta = this.#liveMeta?.videoId === videoId ? this.#liveMeta : { videoId }
-    const request =
-      meta.continuation === undefined ? { videoId } : { continuation: meta.continuation }
-    let delay = METADATA_RETRY_MS
     this.#metadataRequest = generation
+    const request = Promise.resolve().then(() =>
+      yt.actions.execute('/updated_metadata', { ...this.#metadataTarget(videoId), parse: false })
+    )
+    let delay = METADATA_RETRY_MS
     try {
-      const response = await withDeadline(
-        yt.actions.execute('/updated_metadata', { ...request, parse: false }),
-        METADATA_DEADLINE_MS
+      delay = this.#applyMetadata(
+        generation,
+        videoId,
+        await withDeadline(request, METADATA_DEADLINE_MS)
       )
-      if (this.#isStale(generation) || this.#videoId !== videoId) {
-        return
-      }
-      const update = parseUpdatedMetadata(response.data)
-      // A response that leaves a value out keeps the last one read for this video.
-      const next: LiveMeta = { videoId }
-      const viewers = update.viewers ?? meta.viewers
-      const likes = update.likes ?? meta.likes
-      if (update.continuation !== undefined) {
-        next.continuation = update.continuation
-      }
-      if (viewers !== undefined) {
-        next.viewers = viewers
-      }
-      if (likes !== undefined) {
-        next.likes = likes
-      }
-      this.#liveMeta = next
-      this.#updateTitle(update.title)
-      this.#refreshStatus()
-      const suggested = Math.max(update.timeoutMs ?? 0, METADATA_POLL_MS)
-      delay = Math.min(suggested, METADATA_MAX_DELAY_MS) + Math.random() * METADATA_JITTER_MS
     } catch {
-      if (this.#isStale(generation)) {
-        return
+      if (!this.#isStale(generation) && this.#liveMeta?.videoId === videoId) {
+        const { continuation: _dropped, ...kept } = this.#liveMeta
+        this.#liveMeta = kept
       }
-      const { continuation: _dropped, ...kept } = meta
-      this.#liveMeta = kept
-    } finally {
-      if (this.#metadataRequest === generation) {
-        this.#metadataRequest = undefined
-      }
+    }
+    await request.then(
+      () => undefined,
+      () => undefined
+    )
+    if (this.#metadataRequest === generation) {
+      this.#metadataRequest = undefined
     }
     if (this.#streamStatus.state === 'live') {
-      this.#scheduleMetadata(generation, delay)
+      this.#scheduleMetadata(generation, this.#videoId === videoId ? delay : 0)
     }
+  }
+
+  /** Where the next metadata request for `videoId` starts: its continuation, else the video. */
+  #metadataTarget(videoId: string): { videoId: string } | { continuation: string } {
+    const continuation =
+      this.#liveMeta?.videoId === videoId ? this.#liveMeta.continuation : undefined
+    return continuation === undefined ? { videoId } : { continuation }
+  }
+
+  /**
+   * Take one `/updated_metadata` response for `videoId` into the live status, unless the source
+   * moved on meanwhile; returns the wait before the next request.
+   */
+  #applyMetadata(generation: number, videoId: string, response: { data: unknown }): number {
+    if (this.#isStale(generation) || this.#videoId !== videoId) {
+      return METADATA_POLL_MS
+    }
+    const meta: LiveMeta = this.#liveMeta?.videoId === videoId ? this.#liveMeta : { videoId }
+    const update = parseUpdatedMetadata(response.data)
+    // A response that leaves a value out keeps the last one read for this video; a count marked
+    // not live clears it.
+    const next: LiveMeta = { videoId }
+    const viewers = update.viewers === null ? undefined : (update.viewers ?? meta.viewers)
+    const likes = update.likes ?? meta.likes
+    if (update.continuation !== undefined) {
+      next.continuation = update.continuation
+    }
+    if (viewers !== undefined) {
+      next.viewers = viewers
+    }
+    if (likes !== undefined) {
+      next.likes = likes
+    }
+    this.#liveMeta = next
+    this.#updateTitle(update.title)
+    this.#refreshStatus()
+    const suggested = Math.max(update.timeoutMs ?? 0, METADATA_POLL_MS)
+    return Math.min(suggested + Math.random() * METADATA_JITTER_MS, METADATA_MAX_DELAY_MS)
   }
 }
 

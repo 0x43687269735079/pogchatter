@@ -15,7 +15,8 @@
  */
 
 export interface MetadataUpdate {
-  viewers?: number
+  /** People watching now; `null` when the count says the stream is no longer live. */
+  viewers?: number | null
   likes?: number
   title?: string
   continuation?: string
@@ -70,7 +71,7 @@ function readActions(actions: unknown, update: MetadataUpdate): void {
     // A count marked not live is the video's total views (the stream ended), not people watching.
     const renderer = at(action, 'updateViewershipAction', 'viewCount', 'videoViewCountRenderer')
     const viewers =
-      at(renderer, 'isLive') === false ? undefined : count(at(renderer, 'originalViewCount'))
+      at(renderer, 'isLive') === false ? null : count(at(renderer, 'originalViewCount'))
     if (viewers !== undefined) {
       update.viewers = viewers
     }

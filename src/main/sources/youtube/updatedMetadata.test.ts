@@ -82,10 +82,12 @@ describe('parseUpdatedMetadata', () => {
     expect(update.likes).toBeUndefined()
   })
 
-  it('ignores a view count marked not live (the total after the stream ended)', () => {
+  // `null`, not `undefined`: absent means "keep the last count", but this count says nobody is
+  // watching live any more, so the last count must go.
+  it('reports a view count marked not live (the total after the stream ended) as no viewers', () => {
     const ended = structuredClone(LIVE)
     ended.actions[0]!.updateViewershipAction.viewCount.videoViewCountRenderer.isLive = false
-    expect(parseUpdatedMetadata(ended).viewers).toBeUndefined()
+    expect(parseUpdatedMetadata(ended).viewers).toBeNull()
     expect(parseUpdatedMetadata(ended).likes).toBe(209)
   })
 

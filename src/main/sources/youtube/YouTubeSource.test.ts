@@ -1516,14 +1516,14 @@ describe('YouTubeSource channelJoinedText', () => {
 })
 
 describe('YouTubeSource live metadata — one request at a time', () => {
-  function metadata(viewers: string, timeoutMs = 5000): unknown {
+  function metadata(viewers: string, timeoutMs = 5000, isLive = true): unknown {
     return {
       data: {
         continuation: { timedContinuationData: { timeoutMs, continuation: `m-${viewers}` } },
         actions: [
           {
             updateViewershipAction: {
-              viewCount: { videoViewCountRenderer: { originalViewCount: viewers, isLive: true } }
+              viewCount: { videoViewCountRenderer: { originalViewCount: viewers, isLive } }
             }
           }
         ]
@@ -1578,19 +1578,26 @@ describe('YouTubeSource live metadata — one request at a time', () => {
     }
   })
 
-  it('gives up on a request after 15 s and tries again later', async () => {
+  // The 15 s deadline stops waiting, not the request: the next one waits until the slow one has
+  // really ended (undici fails a silent request within 300 s), so two are never out at once.
+  it('gives up on a slow request after 15 s, and asks again only once it has ended', async () => {
     vi.useFakeTimers()
     try {
+      let fail: ((error: Error) => void) | undefined
       let first = true
       const { source, calls } = live(() => {
         if (first) {
           first = false
-          return new Promise(() => {})
+          return new Promise((_, reject) => {
+            fail = reject
+          })
         }
         return Promise.resolve(metadata('10'))
       })
       await source.connect()
-      await vi.advanceTimersByTimeAsync(15_000)
+      await vi.advanceTimersByTimeAsync(15_000 + 120_000)
+      expect(calls()).toBe(1)
+      fail?.(new Error('headers timeout'))
       await vi.advanceTimersByTimeAsync(60_000)
       expect(calls()).toBe(2)
       expect(source.status()).toMatchObject({ state: 'live', viewers: 10 })
@@ -1600,8 +1607,78 @@ describe('YouTubeSource live metadata — one request at a time', () => {
     }
   })
 
+  it('stops showing viewers once a count says the stream is no longer live', async () => {
+    vi.useFakeTimers()
+    try {
+      const ended = metadata('99999', 5000, false)
+      const responses = vi.fn().mockResolvedValueOnce(metadata('1500')).mockResolvedValue(ended)
+      const { source } = live(responses)
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(source.status()).toMatchObject({ viewers: 1500 })
+      await vi.advanceTimersByTimeAsync(34_000)
+      expect(source.status()).not.toHaveProperty('viewers')
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps polling when the stream moves to a new video while a request is out', async () => {
+    vi.useFakeTimers()
+    try {
+      const requests: unknown[] = []
+      let release: ((value: unknown) => void) | undefined
+      const execute = vi.fn((endpoint: string, args: unknown) => {
+        if (endpoint !== '/updated_metadata') {
+          return Promise.resolve(emptyChatResponse())
+        }
+        requests.push(args)
+        if (requests.length === 1) {
+          return new Promise((resolve) => {
+            release = resolve
+          })
+        }
+        return Promise.resolve(metadata('10'))
+      })
+      const chatNotOpenYet = { basic_info: { is_live: true, channel_id: 'UC1' } }
+      const yt = {
+        getInfo: vi.fn().mockResolvedValueOnce(chatNotOpenYet).mockResolvedValue(liveInfo()),
+        getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+        actions: { execute }
+      }
+      const page = (videoId: string): unknown => ({
+        ok: true,
+        url: `https://www.youtube.com/watch?v=${videoId}`,
+        text: () => Promise.resolve('')
+      })
+      const pageFetch = vi
+        .fn()
+        .mockResolvedValueOnce(page('ddddddddddd'))
+        .mockResolvedValue(page('eeeeeeeeeee'))
+      const source = new YouTubeSource(
+        '@foo',
+        () => Promise.resolve(yt as never),
+        pageFetch as unknown as typeof fetch,
+        emotes,
+        auth
+      )
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(requests).toEqual([{ videoId: 'ddddddddddd', parse: false }])
+      await vi.advanceTimersByTimeAsync(60_000) // the re-resolve finds the stream's new video
+      release?.(metadata('5'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(requests.at(-1)).toEqual({ videoId: 'eeeeeeeeeee', parse: false })
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('never waits less than 30 s or more than 5 minutes, whatever the server suggests', async () => {
     vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
     try {
       const { source, calls } = live(() => Promise.resolve(metadata('10', 3_000_000_000)))
       await source.connect()
@@ -1609,10 +1686,14 @@ describe('YouTubeSource live metadata — one request at a time', () => {
       expect(calls()).toBe(1)
       await vi.advanceTimersByTimeAsync(29_000)
       expect(calls()).toBe(1)
-      await vi.advanceTimersByTimeAsync(5 * 60_000 + 4000)
+      // The ceiling holds with the jitter included.
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 29_000 - 1)
+      expect(calls()).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
       expect(calls()).toBe(2)
       await source.disconnect()
     } finally {
+      random.mockRestore()
       vi.useRealTimers()
     }
   })

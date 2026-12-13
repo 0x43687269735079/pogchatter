@@ -870,8 +870,8 @@ void app
       hasChannel: (channelId) => sourceManager.has(channelId),
       getMessageActions: (channelId, menuToken) =>
         sourceManager.getMessageActions(channelId, menuToken),
-      runMessageAction: (channelId, menuToken, actionId, timeoutSeconds) =>
-        sourceManager.runMessageAction(channelId, menuToken, actionId, timeoutSeconds),
+      runMessageAction: (channelId, menuToken, actionId) =>
+        sourceManager.runMessageAction(channelId, menuToken, actionId),
       emit: emitEvent
     })
     registerIpc({

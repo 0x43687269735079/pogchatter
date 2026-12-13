@@ -11,8 +11,8 @@ multi-column window. Built with Electron, React, and TypeScript.
   with private moderator notes that can load a chatter's messages from your local chat logs, for
   the chat you're in or across every logged stream (also opened from a row of the YouTube chat
   stats)
-- Account-age rules: ban, time out or flag for review chatters whose account is newer than a set
-  number of days (off and dry-run by default; YouTube ages come from the moderator channel panel)
+- New-account flagging: messages from chatters whose account is younger than a set number of days
+  (7 by default) are flagged for review; off by default, nothing is sent to the platform
 - Live stream details on each column: viewers, uptime, title, category and likes
 - Chatter name colours lightened where needed so dark names (navy, black) stay readable
 - 7TV / BTTV / FFZ and Twitch emotes, plus the live YouTube emoji catalog

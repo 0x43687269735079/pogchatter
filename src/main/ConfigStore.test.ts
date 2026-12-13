@@ -33,7 +33,7 @@ const DEFAULTS = {
   monitors: [],
   moderation: { rules: [], sound: true, notify: false },
   preban: { enabled: false, dryRun: true, rules: [] },
-  accountAge: { enabled: false, dryRun: true, rules: [] },
+  accountAge: { enabled: false, underDays: 7 },
   monitoredUsers: [],
   theme: 'ice',
   fontSize: 13,
@@ -353,67 +353,36 @@ describe('ConfigStore spelling and raw-log settings', () => {
 })
 
 describe('sanitizeAccountAge', () => {
-  it('defaults to off and dry-run unless explicitly set', () => {
-    expect(sanitizeAccountAge({})).toEqual({ enabled: false, dryRun: true, rules: [] })
-    expect(sanitizeAccountAge({ enabled: 'yes', dryRun: 0 })).toEqual({
-      enabled: false,
-      dryRun: true,
-      rules: []
-    })
-    expect(sanitizeAccountAge({ enabled: true, dryRun: false, rules: [] })).toEqual({
-      enabled: true,
-      dryRun: false,
-      rules: []
-    })
+  it('is off unless explicitly on, with the default threshold', () => {
+    expect(sanitizeAccountAge({})).toEqual({ enabled: false, underDays: 7 })
+    expect(sanitizeAccountAge({ enabled: 'yes' })).toEqual({ enabled: false, underDays: 7 })
     expect(sanitizeAccountAge(null)).toBeUndefined()
     expect(sanitizeAccountAge('x')).toBeUndefined()
   })
 
-  it('keeps valid rules and drops each invalid one on its own', () => {
-    const settings = sanitizeAccountAge({
+  it('keeps a whole number of days in 1–365 and replaces anything else with the default', () => {
+    expect(sanitizeAccountAge({ enabled: true, underDays: 3 })).toEqual({
       enabled: true,
-      rules: [
-        { underDays: 1, action: { kind: 'ban' } },
-        { underDays: 3, action: { kind: 'timeout', seconds: 600 } },
-        { underDays: 7, action: { kind: 'highlight' } },
-        { underDays: 2, action: { kind: 'timeout', seconds: 300 } },
-        { underDays: 0, action: { kind: 'ban' } },
-        { underDays: 366, action: { kind: 'ban' } },
-        { underDays: 1.5, action: { kind: 'ban' } },
-        { underDays: '4', action: { kind: 'ban' } },
-        { underDays: 5, action: { kind: 'kick' } },
-        { underDays: 6 },
-        null
-      ]
+      underDays: 3
     })
-    expect(settings?.rules).toEqual([
-      { underDays: 1, action: { kind: 'ban' } },
-      { underDays: 3, action: { kind: 'timeout', seconds: 600 } },
-      { underDays: 7, action: { kind: 'highlight' } }
-    ])
+    expect(sanitizeAccountAge({ enabled: true, underDays: 365 })?.underDays).toBe(365)
+    for (const bad of [0, 366, 1.5, '4', Number.NaN, -1, null]) {
+      expect(sanitizeAccountAge({ enabled: true, underDays: bad })?.underDays).toBe(7)
+    }
   })
 
-  it('keeps the first rule for a repeated threshold and at most 20 rules', () => {
-    const repeated = sanitizeAccountAge({
-      rules: [
-        { underDays: 1, action: { kind: 'highlight' } },
-        { underDays: 1, action: { kind: 'ban' } }
-      ]
-    })
-    expect(repeated?.rules).toEqual([{ underDays: 1, action: { kind: 'highlight' } }])
-    const many = sanitizeAccountAge({
-      rules: Array.from({ length: 30 }, (_, i) => ({ underDays: i + 1, action: { kind: 'ban' } }))
-    })
-    expect(many?.rules).toHaveLength(20)
+  it('drops fields from the old rule-list shape', () => {
+    expect(
+      sanitizeAccountAge({
+        enabled: true,
+        dryRun: false,
+        rules: [{ underDays: 1, action: { kind: 'ban' } }]
+      })
+    ).toEqual({ enabled: true, underDays: 7 })
   })
 
   it('is persisted and restored with the settings', () => {
-    const accountAge = {
-      enabled: true,
-      dryRun: false,
-      rules: [{ underDays: 7, action: { kind: 'highlight' as const } }]
-    }
-    new ConfigStore().setSettings({ accountAge })
-    expect(new ConfigStore().settings().accountAge).toEqual(accountAge)
+    new ConfigStore().setSettings({ accountAge: { enabled: true, underDays: 3 } })
+    expect(new ConfigStore().settings().accountAge).toEqual({ enabled: true, underDays: 3 })
   })
 })

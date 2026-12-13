@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { AccountAgeRule } from '@shared/model'
-import {
-  extractChannelCreateTime,
-  matchAgeRule,
-  parseJoinedText
-} from '@main/accountAge/ageEvidence'
+import { extractChannelCreateTime, ageVerdict, parseJoinedText } from '@main/accountAge/ageEvidence'
 
 const NOW = Date.parse('2026-12-13T20:00:00Z')
 const HOUR = 3_600_000
@@ -106,41 +101,30 @@ describe('extractChannelCreateTime', () => {
   })
 })
 
-describe('matchAgeRule', () => {
-  const ban: AccountAgeRule = { underDays: 1, action: { kind: 'ban' } }
-  const timeout: AccountAgeRule = { underDays: 3, action: { kind: 'timeout', seconds: 600 } }
-  const highlight: AccountAgeRule = { underDays: 7, action: { kind: 'highlight' } }
-  const rules = [highlight, ban, timeout]
+describe('ageVerdict', () => {
   const exact = (ageMs: number) => ({ earliestMs: NOW - ageMs, latestMs: NOW - ageMs })
 
-  it('applies the strictest rule an exact age is under, whatever the rule order', () => {
-    expect(matchAgeRule(exact(5 * HOUR), rules, NOW)).toEqual({ kind: 'match', rule: ban })
-    expect(matchAgeRule(exact(2 * DAY), rules, NOW)).toEqual({ kind: 'match', rule: timeout })
-    expect(matchAgeRule(exact(6 * DAY), [...rules].reverse(), NOW)).toEqual({
-      kind: 'match',
-      rule: highlight
-    })
+  it('is younger only when the whole window is under the threshold', () => {
+    expect(ageVerdict(exact(5 * HOUR), 1, NOW)).toBe('younger')
+    expect(ageVerdict(exact(6 * DAY), 7, NOW)).toBe('younger')
+    expect(ageVerdict(exact(8 * DAY), 7, NOW)).toBe('older')
   })
 
-  it('treats a threshold as exclusive: exactly one day old is not under one day', () => {
-    expect(matchAgeRule(exact(DAY), [ban], NOW)).toEqual({ kind: 'none' })
-    expect(matchAgeRule(exact(DAY - 1), [ban], NOW)).toEqual({ kind: 'match', rule: ban })
+  it('treats the threshold as exclusive: exactly one day old is not under one day', () => {
+    expect(ageVerdict(exact(DAY), 1, NOW)).toBe('older')
+    expect(ageVerdict(exact(DAY - 1), 1, NOW)).toBe('younger')
   })
 
-  it('skips a stricter rule the window only straddles and applies the next certain one', () => {
+  it('is unsure when a relative join text straddles the threshold', () => {
+    // "Joined 1 day ago" means 12 to 48 hours old.
     const oneDay = parseJoinedText('Joined 1 day ago', NOW)!
-    expect(matchAgeRule(oneDay, [ban, highlight], NOW)).toEqual({ kind: 'match', rule: highlight })
+    expect(ageVerdict(oneDay, 1, NOW)).toBe('unsure')
+    expect(ageVerdict(oneDay, 7, NOW)).toBe('younger')
+    expect(ageVerdict(parseJoinedText('Joined 9 years ago', NOW)!, 7, NOW)).toBe('older')
   })
 
-  it('is ambiguous when the only rules in reach are straddled', () => {
-    const oneDay = parseJoinedText('Joined 1 day ago', NOW)!
-    expect(matchAgeRule(oneDay, [ban], NOW)).toEqual({ kind: 'ambiguous' })
-  })
-
-  it('matches nothing for an old account or no rules', () => {
-    expect(matchAgeRule(parseJoinedText('Joined 9 years ago', NOW)!, rules, NOW)).toEqual({
-      kind: 'none'
-    })
-    expect(matchAgeRule(exact(HOUR), [], NOW)).toEqual({ kind: 'none' })
+  it('never calls a future or reversed window young', () => {
+    expect(ageVerdict({ earliestMs: NOW + DAY, latestMs: NOW + DAY }, 7, NOW)).toBe('unsure')
+    expect(ageVerdict({ earliestMs: NOW - HOUR, latestMs: NOW - 2 * HOUR }, 7, NOW)).toBe('unsure')
   })
 })

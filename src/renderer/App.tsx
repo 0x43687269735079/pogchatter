@@ -15,7 +15,7 @@ import {
   type ChatEvent,
   type ChatMessage,
   DEFAULT_SETTINGS,
-  type AccountAgeRule,
+  type AccountAgeSettings,
   type BanRule,
   type HighlightRule,
   type ModerationRule,
@@ -828,13 +828,8 @@ export function App(): ReactElement {
     updateSettings({ preban: { ...settingsRef.current.preban, ...patch } })
   }
 
-  // Account-age rules: the same anti-clobber pattern as the pre-ban list.
-  function updateAccountAgeRules(apply: (rules: AccountAgeRule[]) => AccountAgeRule[]): void {
-    const accountAge = settingsRef.current.accountAge
-    updateSettings({ accountAge: { ...accountAge, rules: apply(accountAge.rules) } })
-  }
-
-  function setAccountAgeToggles(patch: { enabled?: boolean; dryRun?: boolean }): void {
+  // Account-age flagging, patched against the latest settings (same anti-clobber pattern).
+  function updateAccountAge(patch: Partial<AccountAgeSettings>): void {
     updateSettings({ accountAge: { ...settingsRef.current.accountAge, ...patch } })
   }
 
@@ -1370,8 +1365,7 @@ export function App(): ReactElement {
             onModerationAlert={setModerationAlert}
             onPrebanChange={updatePrebanRules}
             onPrebanToggle={setPrebanToggles}
-            onAccountAgeChange={updateAccountAgeRules}
-            onAccountAgeToggle={setAccountAgeToggles}
+            onAccountAgeChange={updateAccountAge}
             onClose={() => {
               setSettingsOpen(false)
             }}

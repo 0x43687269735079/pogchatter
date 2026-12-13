@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
-  AccountAgeRule,
   AccountAgeSettings,
   BanRule,
   ChatAction,
@@ -340,16 +339,11 @@ describe('AutoMod', () => {
   })
 })
 
-describe('AutoMod — account-age rules', () => {
+describe('AutoMod — account-age flagging', () => {
   const NOW = Date.parse('2026-12-13T20:00:00Z')
   const HOUR = 3_600_000
   const DAY = 24 * HOUR
-  const TIMEOUT: ChatAction = {
-    id: 'timeout',
-    label: 'Timeout user',
-    destructive: true,
-    timeoutDurations: [10, 60, 600, 1800, 3600, 86400]
-  }
+  const YOUNG: AgeLookup = { ok: true, created: { earliestMs: NOW - HOUR, latestMs: NOW - HOUR } }
 
   interface AgeHarness {
     mod: AutoMod
@@ -362,16 +356,15 @@ describe('AutoMod — account-age rules', () => {
     open: Set<string>
   }
 
-  /** An AutoMod whose account lookups answer with a fixed creation time (or a reason). */
+  /** An AutoMod whose account lookups answer with a fixed result. */
   function ageHarness(
-    rules: AccountAgeRule[],
-    answer: AgeLookup = { ok: true, created: { earliestMs: NOW - HOUR, latestMs: NOW - HOUR } },
+    answer: AgeLookup = YOUNG,
     over: Partial<AccountAgeSettings> = {}
   ): AgeHarness {
-    const age: AccountAgeSettings = { enabled: true, dryRun: false, rules, ...over }
+    const age: AccountAgeSettings = { enabled: true, underDays: 7, ...over }
     const preban: PrebanSettings = { enabled: false, dryRun: false, rules: [] }
     const lookup = vi.fn(async () => answer)
-    const actions = vi.fn().mockResolvedValue([BAN, TIMEOUT])
+    const actions = vi.fn().mockResolvedValue([BAN])
     const run = vi.fn().mockResolvedValue(undefined)
     const emitted: ChatEvent[] = []
     const open = new Set(['twitch:chan'])
@@ -403,94 +396,90 @@ describe('AutoMod — account-age rules', () => {
     }
   }
 
+  const flags = (h: AgeHarness): ChatEvent[] => h.emitted.filter((e) => e.kind === 'authorFlag')
+
   beforeEach(() => {
     vi.setSystemTime(NOW)
   })
 
-  it('bans an account younger than a ban rule', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }])
-    await h.mod.onMessage('twitch:chan', fresh())
-    expect(h.lookup).toHaveBeenCalledWith('twitch', 'twitch:chan', '4242')
-    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
-    expect(noticeTexts(h.emitted).at(-1)).toContain('banned "newbie"')
-    expect(noticeTexts(h.emitted).at(-1)).toContain('account under 1 day old')
-  })
-
-  it('times out for exactly the rule’s length', async () => {
-    const h = ageHarness([{ underDays: 3, action: { kind: 'timeout', seconds: 600 } }])
-    await h.mod.onMessage('twitch:chan', fresh())
-    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'timeout', 600)
-    expect(noticeTexts(h.emitted).at(-1)).toContain('timed out for 10m')
-  })
-
-  it('refuses a timeout length the menu doesn’t offer, saying so', async () => {
-    const h = ageHarness([{ underDays: 3, action: { kind: 'timeout', seconds: 1800 } }])
-    h.actions.mockResolvedValue([{ ...TIMEOUT, timeoutDurations: [10, 300, 86400] }])
-    await h.mod.onMessage('twitch:chan', fresh())
-    expect(h.run).not.toHaveBeenCalled()
-    expect(noticeTexts(h.emitted).at(-1)).toContain("a 30m timeout isn't offered here")
-  })
-
-  it('in dry-run only says what it would do, once per author', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }], undefined, { dryRun: true })
+  it('flags an account younger than the threshold, once, without any platform action', async () => {
+    const h = ageHarness()
     await h.mod.onMessage('twitch:chan', fresh())
     await h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
-    expect(h.run).not.toHaveBeenCalled()
-    expect(noticeTexts(h.emitted).filter((text) => text.startsWith('DRY RUN'))).toHaveLength(1)
-  })
-
-  it('highlights by flagging the author, also in dry-run, and stamps later messages', async () => {
-    const h = ageHarness([{ underDays: 7, action: { kind: 'highlight' } }], undefined, {
-      dryRun: true
-    })
-    await h.mod.onMessage('twitch:chan', fresh())
-    expect(h.emitted).toContainEqual({
-      kind: 'authorFlag',
-      channelId: 'twitch:chan',
-      authorId: '4242',
-      reason: 'account under 7 days old'
-    })
+    expect(h.lookup).toHaveBeenCalledWith('twitch', 'twitch:chan', '4242')
+    expect(flags(h)).toEqual([
+      {
+        kind: 'authorFlag',
+        channelId: 'twitch:chan',
+        authorId: '4242',
+        reason: 'account under 7 days old'
+      }
+    ])
+    expect(h.actions).not.toHaveBeenCalled()
     expect(h.run).not.toHaveBeenCalled()
     expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBe('account under 7 days old')
     expect(h.mod.flagReasonFor('twitch:other', '4242')).toBeUndefined()
   })
 
-  it('forgets flags when the rules change', async () => {
-    const h = ageHarness([{ underDays: 7, action: { kind: 'highlight' } }])
+  it('does not flag an older or uncertain account', async () => {
+    const old = ageHarness({
+      ok: true,
+      created: { earliestMs: NOW - 30 * DAY, latestMs: NOW - 30 * DAY }
+    })
+    await old.mod.onMessage('twitch:chan', fresh())
+    const unsure = ageHarness({
+      ok: true,
+      created: { earliestMs: NOW - 10 * DAY, latestMs: NOW - 2 * DAY }
+    })
+    await unsure.mod.onMessage('twitch:chan', fresh())
+    expect(flags(old)).toEqual([])
+    expect(flags(unsure)).toEqual([])
+  })
+
+  it('ends a flag once the account is no longer under the threshold, and follows a new threshold', async () => {
+    const h = ageHarness()
     await h.mod.onMessage('twitch:chan', fresh())
-    h.age.rules = [{ underDays: 2, action: { kind: 'highlight' } }]
+    h.age.underDays = 1
+    expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBe('account under 1 day old')
+    vi.setSystemTime(NOW + 2 * DAY)
     expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
   })
 
-  it('applies the strictest rule the account is certainly under', async () => {
-    const h = ageHarness(
-      [
-        { underDays: 7, action: { kind: 'highlight' } },
-        { underDays: 1, action: { kind: 'ban' } }
-      ],
-      { ok: true, created: { earliestMs: NOW - 3 * DAY, latestMs: NOW - 3 * DAY } }
-    )
+  it('forgets flags when switched off', async () => {
+    const h = ageHarness()
     await h.mod.onMessage('twitch:chan', fresh())
-    expect(h.run).not.toHaveBeenCalled()
-    expect(h.emitted.some((event) => event.kind === 'authorFlag')).toBe(true)
+    h.age.enabled = false
+    expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
+    h.age.enabled = true
+    expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
   })
 
-  it('never acts on an unknown age, and says why at most once per chat and reason', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }], {
-      ok: false,
-      reason: 'unavailable'
-    })
+  it('never flags on an unknown age, and says why once per chat and reason', async () => {
+    const h = ageHarness({ ok: false, reason: 'unavailable' })
     await h.mod.onMessage('twitch:chan', fresh())
-    await h.mod.onMessage('twitch:chan', fresh({ id: 'again', name: 'other' }))
-    expect(h.run).not.toHaveBeenCalled()
-    expect(h.actions).not.toHaveBeenCalled()
+    vi.setSystemTime(NOW + 30 * 60_000)
+    await h.mod.onMessage(
+      'twitch:chan',
+      fresh({ id: 'later', name: 'other', timestamp: NOW + 30 * 60_000 })
+    )
+    expect(flags(h)).toEqual([])
     expect(
-      noticeTexts(h.emitted).filter((text) => text.includes('account-age rules'))
+      noticeTexts(h.emitted).filter((text) => text.includes('account-age flagging'))
     ).toHaveLength(1)
   })
 
+  it('says it again after a login change on that platform', async () => {
+    const h = ageHarness({ ok: false, reason: 'logged-out' })
+    await h.mod.onMessage('twitch:chan', fresh())
+    h.mod.resetPermanentFailures('twitch')
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'again' }))
+    expect(
+      noticeTexts(h.emitted).filter((text) => text.includes('sign in to Twitch'))
+    ).toHaveLength(2)
+  })
+
   it('leaves out staff, moderators, the broadcaster, history and the YouTube snapshot', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }])
+    const h = ageHarness()
     const roles = { broadcaster: false, moderator: false }
     const author = { id: '4242', name: 'n', displayName: 'n', badges: [] }
     for (const m of [
@@ -507,14 +496,16 @@ describe('AutoMod — account-age rules', () => {
     expect(h.lookup).not.toHaveBeenCalled()
   })
 
-  it('ignores a line more than two minutes old (a replay after a reconnect)', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }])
-    await h.mod.onMessage('twitch:chan', { ...fresh(), timestamp: NOW - 121_000 })
-    expect(h.lookup).not.toHaveBeenCalled()
+  it('ignores a line well behind the newest one in that chat, whatever the local clock says', async () => {
+    const h = ageHarness()
+    vi.setSystemTime(NOW + 10 * DAY) // a wildly wrong local clock changes nothing
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'now', name: 'someone' }))
+    await h.mod.onMessage('twitch:chan', { ...fresh({ id: 'replayed' }), timestamp: NOW - 121_000 })
+    expect(h.lookup).toHaveBeenCalledTimes(1)
   })
 
   it('lets a matching name rule decide, without looking up the age', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'highlight' } }])
+    const h = ageHarness()
     h.preban.enabled = true
     h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
     await h.mod.onMessage('twitch:chan', fresh())
@@ -522,9 +513,9 @@ describe('AutoMod — account-age rules', () => {
     expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
   })
 
-  it('decides on the settings and chat as they are when the lookup returns', async () => {
+  it('a pending age lookup never blocks a name rule', async () => {
     let answer: ((lookup: AgeLookup) => void) | undefined
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }])
+    const h = ageHarness()
     h.lookup.mockImplementation(
       () =>
         new Promise<AgeLookup>((resolve) => {
@@ -532,31 +523,49 @@ describe('AutoMod — account-age rules', () => {
         })
     )
     const pending = h.mod.onMessage('twitch:chan', fresh())
-    h.age.enabled = false
-    answer?.({ ok: true, created: { earliestMs: NOW - HOUR, latestMs: NOW - HOUR } })
+    h.preban.enabled = true
+    h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
+    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
+    answer?.(YOUNG)
     await pending
-    expect(h.run).not.toHaveBeenCalled()
+  })
+
+  it('decides on the settings and chat as they are when the lookup returns', async () => {
+    let answer: ((lookup: AgeLookup) => void) | undefined
+    const h = ageHarness()
+    h.lookup.mockImplementation(
+      () =>
+        new Promise<AgeLookup>((resolve) => {
+          answer = resolve
+        })
+    )
+    const first = h.mod.onMessage('twitch:chan', fresh())
+    h.age.enabled = false
+    answer?.(YOUNG)
+    await first
+    expect(flags(h)).toEqual([])
 
     h.age.enabled = true
     const second = h.mod.onMessage('twitch:chan', fresh({ id: 'x' }))
     h.open.delete('twitch:chan')
-    answer?.({ ok: true, created: { earliestMs: NOW - HOUR, latestMs: NOW - HOUR } })
+    answer?.(YOUNG)
     await second
-    expect(h.run).not.toHaveBeenCalled()
+    expect(flags(h)).toEqual([])
   })
 
   it('looks an author up once while a lookup is in flight', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }])
+    const h = ageHarness()
     await Promise.all([
       h.mod.onMessage('twitch:chan', fresh()),
       h.mod.onMessage('twitch:chan', fresh({ id: 'burst' }))
     ])
     expect(h.lookup).toHaveBeenCalledTimes(1)
-    expect(h.run).toHaveBeenCalledTimes(1)
+    expect(flags(h)).toHaveLength(1)
   })
 
-  it('does nothing while the setting is off', async () => {
-    const h = ageHarness([{ underDays: 1, action: { kind: 'ban' } }], undefined, { enabled: false })
+  it('does nothing while switched off', async () => {
+    const h = ageHarness(YOUNG, { enabled: false })
     await h.mod.onMessage('twitch:chan', fresh())
     expect(h.lookup).not.toHaveBeenCalled()
   })

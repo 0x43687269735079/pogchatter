@@ -3,7 +3,7 @@ import { emoteRetryBus } from '@renderer/emoteRetry'
 import { ModalShell } from '@renderer/components/ModalShell'
 import {
   type AppSettings,
-  type AccountAgeRule,
+  type AccountAgeSettings as AccountAgeConfig,
   type BanRule,
   BUFFER_SIZE_OPTIONS,
   type ChatLogSettings,
@@ -123,8 +123,7 @@ interface SettingsModalProps {
   /** Apply a pre-ban rules edit against the latest rules. */
   onPrebanChange: (apply: (rules: BanRule[]) => BanRule[]) => void
   onPrebanToggle: (patch: { enabled?: boolean; dryRun?: boolean }) => void
-  onAccountAgeChange: (apply: (rules: AccountAgeRule[]) => AccountAgeRule[]) => void
-  onAccountAgeToggle: (patch: { enabled?: boolean; dryRun?: boolean }) => void
+  onAccountAgeChange: (patch: Partial<AccountAgeConfig>) => void
   onClose: () => void
 }
 
@@ -143,7 +142,6 @@ export function SettingsModal({
   onPrebanChange,
   onPrebanToggle,
   onAccountAgeChange,
-  onAccountAgeToggle,
   onClose
 }: SettingsModalProps): ReactElement {
   const log = settings.chatLog
@@ -547,11 +545,7 @@ export function SettingsModal({
 
         <div className="pc-setting-group">
           <div className="pc-setting-group-title">New accounts</div>
-          <AccountAgeSettings
-            settings={settings.accountAge}
-            onRulesChange={onAccountAgeChange}
-            onToggle={onAccountAgeToggle}
-          />
+          <AccountAgeSettings settings={settings.accountAge} onChange={onAccountAgeChange} />
         </div>
 
         <div className="pc-setting-group">

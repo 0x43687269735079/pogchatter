@@ -1,5 +1,4 @@
 import type {
-  AccountAgeRule,
   AccountAgeSettings,
   BanRule,
   ChatAction,
@@ -10,7 +9,7 @@ import type {
 } from '@shared/model'
 import { matchesExactName, matchesPattern } from '@shared/patternMatch'
 import type { AccountAgeResolver, AgeUnknownReason } from '@main/accountAge/AccountAgeResolver'
-import { matchAgeRule } from '@main/accountAge/ageEvidence'
+import { ageVerdict, type CreationWindow } from '@main/accountAge/ageEvidence'
 
 /**
  * Auto-actions (real or dry-run) allowed per rolling window. The cap exists so a bad rule (e.g. a
@@ -20,39 +19,63 @@ import { matchAgeRule } from '@main/accountAge/ageEvidence'
 const RATE_CAP = 5
 const RATE_WINDOW_MS = 60_000
 /**
- * Account-age rules act only on messages at most this old (by the platform's timestamp): a reload
- * or reconnect can replay earlier lines, and those predate the author's arrival being noticed.
+ * Account-age flagging looks only at lines at most this much older than the newest line seen in
+ * the same chat: a reconnect can replay earlier lines, and those were there before the author's
+ * arrival was noticed. Measured against the chat's own timestamps, so the local clock never matters.
  */
 const AGE_FRESH_MS = 120_000
-/** "Couldn't tell this account's age" is said at most once per chat and reason in this window. */
-const AGE_NOTICE_INTERVAL_MS = 10 * 60_000
-/** Authors remembered for account-age decisions (flags, timeouts, dry-run verdicts), oldest first out. */
+/** Authors remembered as flagged, per chat, oldest dropped first. */
 const AGE_MEMORY_CAP = 10_000
-const DAY_MS = 86_400_000
 
 export interface AutoModDeps {
   /** The current pre-ban settings (read per message — edits apply immediately). */
   settings(): PrebanSettings
   /** The right-click actions available to the signed-in account for a message (role-gated). */
   getMessageActions(channelId: string, menuToken: string): Promise<ChatAction[]>
-  /**
-   * Run one of those actions; a timeout takes one of the durations it offers. Throws a user-facing
-   * Error on failure.
-   */
-  runMessageAction(
-    channelId: string,
-    menuToken: string,
-    actionId: string,
-    timeoutSeconds?: number
-  ): Promise<void>
+  /** Run one of those actions. Throws a user-facing Error on failure. */
+  runMessageAction(channelId: string, menuToken: string, actionId: string): Promise<void>
   /** Sink for the audit trail: system notices flow to the column and the chat log like any event. */
   emit(event: ChatEvent): void
-  /** The current account-age settings (read per message); absent = no account-age rules. */
+  /** The current account-age settings (read per message); absent = no account-age flagging. */
   accountAge?: () => AccountAgeSettings
-  /** Where account creation times come from; absent = no account-age rules. */
+  /** Where account creation times come from; absent = no account-age flagging. */
   ages?: Pick<AccountAgeResolver, 'lookup'>
   /** Whether a column is still open (an age lookup can outlast it). Absent = always. */
   hasChannel?: (channelId: string) => boolean
+}
+
+/**
+ * Whether a message may trigger any automatic action or flag. Never staff (the platform's or the
+ * channel's), our own messages, system lines, history (Twitch recent-messages backlog, YouTube's
+ * opening snapshot and replays: they predate this session — the same author's next live message
+ * still counts, but history must not re-trigger anything on every connect), or messages without an
+ * action menu.
+ */
+function eligible(message: ChatMessage): boolean {
+  const roles = message.author.roles
+  return !(
+    message.system === true ||
+    message.self === true ||
+    message.backlog === true ||
+    message.snapshot === true ||
+    roles.broadcaster ||
+    roles.moderator ||
+    roles.staff === true ||
+    message.menuToken === undefined
+  )
+}
+
+/** "1 day", "7 days". */
+function days(count: number): string {
+  return `${count} ${count === 1 ? 'day' : 'days'}`
+}
+
+/** What the chat is told, once, when an account's age can't be checked there. */
+const UNKNOWN_AGE_NOTICE: Partial<Record<AgeUnknownReason, string>> = {
+  'logged-out': 'sign in to Twitch so account ages can be checked',
+  unavailable: 'account ages can only be read where this account moderates the live chat',
+  unrecognized: 'YouTube worded an account’s join date in a way that isn’t understood',
+  overloaded: 'too many new chatters to check at once; some were skipped'
 }
 
 /**
@@ -102,65 +125,6 @@ export function banAction(actions: ChatAction[]): ChatAction | undefined {
 }
 
 /**
- * Whether a message may trigger any automatic action. Never staff (the platform's or the channel's),
- * our own messages, system lines, history (Twitch recent-messages backlog, YouTube's opening
- * snapshot: they predate this session — the same author's next live message still counts, but
- * history must not re-trigger actions on every connect), or messages without an action menu.
- */
-function eligible(message: ChatMessage): boolean {
-  const roles = message.author.roles
-  return !(
-    message.system === true ||
-    message.self === true ||
-    message.backlog === true ||
-    message.snapshot === true ||
-    roles.broadcaster ||
-    roles.moderator ||
-    roles.staff === true ||
-    message.menuToken === undefined
-  )
-}
-
-/** The timeout action from a message's action menu (the one offering durations), if any. */
-export function timeoutAction(actions: ChatAction[]): ChatAction | undefined {
-  return actions.find(
-    (action) => action.timeoutDurations !== undefined && action.timeoutDurations.length > 0
-  )
-}
-
-/** "1 day", "7 days": a rule's threshold for audit lines and flag reasons. */
-function days(count: number): string {
-  return `${count} ${count === 1 ? 'day' : 'days'}`
-}
-
-/** "10s", "10m", "24h": a timeout length for audit lines. */
-function duration(seconds: number): string {
-  if (seconds % 3600 === 0) {
-    return `${seconds / 3600}h`
-  }
-  return seconds % 60 === 0 ? `${seconds / 60}m` : `${seconds}s`
-}
-
-/** What an automatic action needs to know beyond the message: see {@link AutoMod}'s `#act`. */
-interface ActionPlan {
-  /** Why, for the audit line: the rule. */
-  why: string
-  /** "ban" / "time out for 10m", and its past tense. */
-  verb: string
-  done: string
-  /** The action to run from the menu, with its duration for a timeout; undefined if not offered. */
-  pick(actions: ChatAction[]): { action: ChatAction; seconds?: number } | undefined
-  /** Why the menu can't do it although the account moderates here (audited; no action). */
-  refusal?(actions: ChatAction[]): string | undefined
-  /** Whether this rule family is in dry-run now (read at action time). */
-  dryRun(): boolean
-  /** Record a dry-run verdict, so it isn't repeated per message. */
-  onDryRun(): void
-  /** Record that the action ran. */
-  onDone(): void
-}
-
-/**
  * Pre-ban auto-moderation: bans a known-bad author on their first message in any chat the
  * signed-in account moderates (see {@link PrebanSettings} for the safety posture). Runs in the
  * main process on the normalized message stream, so it works with the renderer busy or hidden.
@@ -168,6 +132,11 @@ interface ActionPlan {
  * Every decision is auditable: real bans, dry-run verdicts, missing permissions, and rate-cap
  * skips all emit a system line into the column (which also lands in the chat log when enabled)
  * plus a `[auto-mod]` console line.
+ *
+ * It also flags new accounts (see {@link AccountAgeSettings}): a message no name rule matched has
+ * its author's account age looked up, and an account certainly younger than the threshold has its
+ * messages in that chat flagged for review. Flags never act on the platform; the flag itself (row,
+ * moderation panel) is the record.
  */
 export class AutoMod {
   readonly #deps: AutoModDeps
@@ -191,14 +160,16 @@ export class AutoMod {
   #actionTimes: number[] = []
   #capNoticed = false
   #noticeCount = 0
-  /** Authors an account-age highlight flagged, `channelId|authorId` → reason. */
-  readonly #ageFlags = new Map<string, string>()
-  /** Account-age decisions already taken, `channelId|authorId` → until when (ms) they stand. */
-  readonly #ageDone = new Map<string, number>()
-  /** When each "couldn't tell an account's age" notice (`channelId|reason`) was last given. */
-  readonly #ageNoticeAt = new Map<string, number>()
-  /** The account-age settings the remembered decisions were taken under (JSON). */
-  #ageSettingsSeen = ''
+  /** Authors flagged as new accounts, `channelId|authorId` → their creation window. */
+  readonly #ageFlags = new Map<string, CreationWindow>()
+  /** Age lookups in flight, `channelId|authorId` (separate from pre-ban's #pending). */
+  readonly #ageLookups = new Set<string>()
+  /** "Couldn't check" notices already given, `channelId|reason`; cleared on settings or login change. */
+  readonly #ageNoticed = new Set<string>()
+  /** The newest message timestamp seen per chat, the freshness reference for age flagging. */
+  readonly #newest = new Map<string, number>()
+  /** Whether age flagging was on at the last look, so switching it off forgets the flags. */
+  #ageWasOn = false
 
   constructor(deps: AutoModDeps) {
     this.#deps = deps
@@ -220,6 +191,11 @@ export class AutoMod {
         this.#noPermsNoticed.delete(channelId)
       }
     }
+    for (const notice of this.#ageNoticed) {
+      if (notice.startsWith(`${platform}:`)) {
+        this.#ageNoticed.delete(notice)
+      }
+    }
   }
 
   /**
@@ -227,10 +203,10 @@ export class AutoMod {
    * event path fire-and-forget it.
    */
   onMessage(channelId: string, message: ChatMessage): Promise<void> {
-    const settings = this.#deps.settings()
     if (!eligible(message)) {
       return Promise.resolve()
     }
+    const settings = this.#deps.settings()
     const rule = settings.enabled ? matchBanRule(message, settings.rules) : undefined
     if (rule === undefined) {
       return this.#onAge(channelId, message)
@@ -252,38 +228,17 @@ export class AutoMod {
     }
     this.#capNoticed = false
     this.#pending.add(key)
-    return this.#act(channelId, message, key, {
-      why: `rule "${rule.pattern}"${rule.note !== undefined ? ` — ${rule.note}` : ''}`,
-      verb: 'ban',
-      done: 'banned',
-      pick: (actions) => {
-        const action = banAction(actions)
-        return action === undefined ? undefined : { action }
-      },
-      dryRun: () => this.#deps.settings().dryRun,
-      onDryRun: () => this.#dryRunVerdicts.add(key),
-      onDone: () => this.#actioned.add(key)
-    })
+    return this.#act(channelId, message, rule, key)
   }
 
-  async #act(
-    channelId: string,
-    message: ChatMessage,
-    key: string,
-    plan: ActionPlan
-  ): Promise<void> {
+  async #act(channelId: string, message: ChatMessage, rule: BanRule, key: string): Promise<void> {
     const menuToken = message.menuToken
     const who = `"${message.author.displayName}" (${message.author.name})`
-    const why = plan.why
+    const why = `rule "${rule.pattern}"${rule.note !== undefined ? ` — ${rule.note}` : ''}`
     try {
       const actions = await this.#deps.getMessageActions(channelId, menuToken ?? '')
-      const refusal = plan.refusal?.(actions)
-      if (refusal !== undefined) {
-        this.#audit(channelId, message, `matched ${who} (${why}) but ${refusal} — no action taken`)
-        return
-      }
-      const picked = plan.pick(actions)
-      if (picked === undefined) {
+      const action = banAction(actions)
+      if (action === undefined) {
         // Role-gated empty/viewer menu: we can't moderate here. Say so once per channel. No rate
         // slot is consumed and the author isn't marked, so gaining mod later re-actions them.
         if (!this.#noPermsNoticed.has(channelId)) {
@@ -303,23 +258,14 @@ export class AutoMod {
         return
       }
       this.#actionTimes.push(Date.now())
-      if (plan.dryRun()) {
-        plan.onDryRun()
-        this.#audit(channelId, message, `DRY RUN — would ${plan.verb} ${who} (${why})`)
+      if (this.#deps.settings().dryRun) {
+        this.#dryRunVerdicts.add(key)
+        this.#audit(channelId, message, `DRY RUN — would ban ${who} (${why})`)
         return
       }
-      if (picked.seconds === undefined) {
-        await this.#deps.runMessageAction(channelId, menuToken ?? '', picked.action.id)
-      } else {
-        await this.#deps.runMessageAction(
-          channelId,
-          menuToken ?? '',
-          picked.action.id,
-          picked.seconds
-        )
-      }
-      plan.onDone()
-      this.#audit(channelId, message, `${plan.done} ${who} (${why})`)
+      await this.#deps.runMessageAction(channelId, menuToken ?? '', action.id)
+      this.#actioned.add(key)
+      this.#audit(channelId, message, `banned ${who} (${why})`)
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       const statusCode = (error as { statusCode?: unknown }).statusCode
@@ -330,70 +276,68 @@ export class AutoMod {
         this.#audit(
           channelId,
           message,
-          `failed to ${plan.verb} ${who} (${why}): ${detail} — auto-mod is paused for this channel until re-login or restart`
+          `failed to ban ${who} (${why}): ${detail} — auto-mod is paused for this channel until re-login or restart`
         )
         return
       }
       // Not marked actioned: a transient failure retries on the author's next message.
-      this.#audit(channelId, message, `failed to ${plan.verb} ${who} (${why}): ${detail}`)
+      this.#audit(channelId, message, `failed to ban ${who} (${why}): ${detail}`)
     } finally {
       this.#pending.delete(key)
     }
   }
 
   /**
-   * The reason an account-age highlight flagged this author in this chat, while the rule set that
-   * flagged them is still the current one; undefined otherwise. Read for each new message, so an
-   * author's later lines arrive already flagged.
+   * Why this author's messages in this chat are flagged as a new account, while flagging is on and
+   * their creation window is still certainly under the current threshold (so the flag ends as the
+   * account ages, and follows a changed threshold); undefined otherwise. Read for each new message,
+   * so an author's later lines arrive already flagged.
    */
   flagReasonFor(channelId: string, authorId: string): string | undefined {
-    this.#syncAgeSettings()
-    return this.#ageFlags.get(`${channelId}|${authorId}`)
+    const settings = this.#syncAge()
+    const key = `${channelId}|${authorId}`
+    const created = this.#ageFlags.get(key)
+    if (settings === undefined || created === undefined) {
+      return undefined
+    }
+    if (ageVerdict(created, settings.underDays, Date.now()) !== 'younger') {
+      this.#ageFlags.delete(key)
+      return undefined
+    }
+    return `account under ${days(settings.underDays)} old`
   }
 
-  /** Forget account-age decisions taken under other settings (a changed rule set starts afresh). */
-  #syncAgeSettings(): AccountAgeSettings | undefined {
+  /** The current age settings when flagging is on; switching it off forgets every flag and notice. */
+  #syncAge(): AccountAgeSettings | undefined {
     const settings = this.#deps.accountAge?.()
-    const seen = JSON.stringify(settings ?? null)
-    if (seen !== this.#ageSettingsSeen) {
-      this.#ageSettingsSeen = seen
+    const on = settings?.enabled === true && this.#deps.ages !== undefined
+    if (!on && this.#ageWasOn) {
       this.#ageFlags.clear()
-      this.#ageDone.clear()
+      this.#ageNoticed.clear()
     }
-    return settings
+    this.#ageWasOn = on
+    return on ? settings : undefined
   }
 
   /**
-   * Account-age rules for a message no name rule matched: look up when the author's account was
-   * created (without holding the message: delivery has already happened) and apply the strictest
-   * rule it is certainly younger than. Only fresh live lines count, each author once per chat per
-   * rule set (a timeout again after it ends). Unknown age never acts.
+   * Account-age flagging for a message no name rule matched: look up when the author's account was
+   * created (without holding the message: delivery has already happened) and, when it is certainly
+   * younger than the threshold, flag the author in this chat. Each author is looked up once at a
+   * time per chat; an unknown age never flags.
    */
   #onAge(channelId: string, message: ChatMessage): Promise<void> {
-    const settings = this.#syncAgeSettings()
+    const newest = Math.max(this.#newest.get(channelId) ?? message.timestamp, message.timestamp)
+    this.#newest.set(channelId, newest)
+    const settings = this.#syncAge()
     const ages = this.#deps.ages
-    if (
-      settings === undefined ||
-      !settings.enabled ||
-      settings.rules.length === 0 ||
-      ages === undefined
-    ) {
-      return Promise.resolve()
-    }
-    if (message.timestamp < Date.now() - AGE_FRESH_MS) {
+    if (settings === undefined || ages === undefined || message.timestamp < newest - AGE_FRESH_MS) {
       return Promise.resolve()
     }
     const key = `${channelId}|${message.author.id}`
-    const until = this.#ageDone.get(key)
-    if (
-      this.#actioned.has(key) ||
-      this.#pending.has(key) ||
-      this.#permanentFailures.has(channelId) ||
-      (until !== undefined && until > Date.now())
-    ) {
+    if (this.#ageFlags.has(key) || this.#ageLookups.has(key)) {
       return Promise.resolve()
     }
-    this.#pending.add(key)
+    this.#ageLookups.add(key)
     return this.#ageLookup(channelId, message, key, ages)
   }
 
@@ -403,129 +347,43 @@ export class AutoMod {
     key: string,
     ages: Pick<AccountAgeResolver, 'lookup'>
   ): Promise<void> {
-    let rule: AccountAgeRule | undefined
     try {
       const lookup = await ages.lookup(message.platform, channelId, message.author.id)
-      // Settings, the chat, or a pre-ban may have changed while the lookup ran: decide on now.
-      const settings = this.#syncAgeSettings()
-      if (
-        settings === undefined ||
-        !settings.enabled ||
-        this.#deps.hasChannel?.(channelId) === false ||
-        this.#actioned.has(key)
-      ) {
+      // Settings or the chat may have changed while the lookup ran: decide on how things are now.
+      const settings = this.#syncAge()
+      if (settings === undefined || this.#deps.hasChannel?.(channelId) === false) {
         return
       }
       if (!lookup.ok) {
         this.#noticeUnknownAge(channelId, message, lookup.reason)
         return
       }
-      const match = matchAgeRule(lookup.created, settings.rules, Date.now())
-      if (match.kind !== 'match') {
+      if (ageVerdict(lookup.created, settings.underDays, Date.now()) !== 'younger') {
         return
       }
-      rule = match.rule
-    } finally {
-      this.#pending.delete(key)
-    }
-    await this.#applyAgeRule(channelId, message, key, rule)
-  }
-
-  async #applyAgeRule(
-    channelId: string,
-    message: ChatMessage,
-    key: string,
-    rule: AccountAgeRule
-  ): Promise<void> {
-    const reason = `account under ${days(rule.underDays)} old`
-    const action = rule.action
-    if (action.kind === 'highlight') {
-      this.#remember(this.#ageDone, key, Number.POSITIVE_INFINITY)
-      this.#remember(this.#ageFlags, key, reason)
-      this.#deps.emit({ kind: 'authorFlag', channelId, authorId: message.author.id, reason })
-      const who = `"${message.author.displayName}" (${message.author.name})`
-      this.#audit(channelId, message, `flagged ${who} for review (${reason})`)
-      return
-    }
-    if (this.#rateLimited()) {
-      this.#noticeCapOnce(channelId, message)
-      return
-    }
-    this.#capNoticed = false
-    this.#pending.add(key)
-    const dryRun = (): boolean => this.#deps.accountAge?.().dryRun !== false
-    // A dry-run verdict or a refusal stands for this rule set; a timeout until it ends.
-    const settle = (ms: number): void => {
-      this.#remember(this.#ageDone, key, Date.now() + ms)
-    }
-    if (action.kind === 'ban') {
-      await this.#act(channelId, message, key, {
-        why: reason,
-        verb: 'ban',
-        done: 'banned',
-        pick: (actions) => {
-          const ban = banAction(actions)
-          return ban === undefined ? undefined : { action: ban }
-        },
-        dryRun,
-        onDryRun: () => settle(Number.POSITIVE_INFINITY),
-        onDone: () => this.#actioned.add(key)
-      })
-      return
-    }
-    const seconds = action.seconds
-    await this.#act(channelId, message, key, {
-      why: reason,
-      verb: `time out for ${duration(seconds)}`,
-      done: `timed out for ${duration(seconds)}`,
-      pick: (actions) => {
-        const timeout = timeoutAction(actions)
-        return timeout?.timeoutDurations?.includes(seconds) === true
-          ? { action: timeout, seconds }
-          : undefined
-      },
-      refusal: (actions) => {
-        const timeout = timeoutAction(actions)
-        if (timeout === undefined || timeout.timeoutDurations?.includes(seconds) === true) {
-          return undefined
+      this.#ageFlags.set(key, lookup.created)
+      if (this.#ageFlags.size > AGE_MEMORY_CAP) {
+        const oldest = this.#ageFlags.keys().next().value
+        if (oldest !== undefined) {
+          this.#ageFlags.delete(oldest)
         }
-        settle(DAY_MS)
-        return `a ${duration(seconds)} timeout isn't offered here`
-      },
-      dryRun,
-      onDryRun: () => settle(Number.POSITIVE_INFINITY),
-      onDone: () => settle(seconds * 1000)
-    })
+      }
+      const reason = `account under ${days(settings.underDays)} old`
+      this.#deps.emit({ kind: 'authorFlag', channelId, authorId: message.author.id, reason })
+    } finally {
+      this.#ageLookups.delete(key)
+    }
   }
 
-  /** Tell the chat, at most once per reason per 10 minutes, that an age couldn't be checked. */
+  /** Tell the chat, once per reason until the settings or the login change, that an age couldn't be checked. */
   #noticeUnknownAge(channelId: string, message: ChatMessage, reason: AgeUnknownReason): void {
-    const text: Partial<Record<AgeUnknownReason, string>> = {
-      'logged-out': 'sign in to Twitch so account ages can be checked',
-      unavailable: 'account ages can only be read where this account moderates the live chat',
-      unrecognized: 'YouTube worded an account’s join date in a way that isn’t understood',
-      overloaded: 'too many new chatters to check at once; some were skipped'
-    }
-    const line = text[reason]
-    const noticeKey = `${channelId}|${reason}`
-    const last = this.#ageNoticeAt.get(noticeKey)
-    if (line === undefined || (last !== undefined && Date.now() - last < AGE_NOTICE_INTERVAL_MS)) {
+    const line = UNKNOWN_AGE_NOTICE[reason]
+    const notice = `${channelId}|${reason}`
+    if (line === undefined || this.#ageNoticed.has(notice)) {
       return
     }
-    this.#remember(this.#ageNoticeAt, noticeKey, Date.now())
-    this.#audit(channelId, message, `account-age rules: ${line} — no action taken`)
-  }
-
-  /** Set a bounded map entry, dropping the oldest past {@link AGE_MEMORY_CAP}. */
-  #remember<V>(map: Map<string, V>, key: string, value: V): void {
-    map.delete(key)
-    map.set(key, value)
-    if (map.size > AGE_MEMORY_CAP) {
-      const oldest = map.keys().next().value
-      if (oldest !== undefined) {
-        map.delete(oldest)
-      }
-    }
+    this.#ageNoticed.add(notice)
+    this.#audit(channelId, message, `account-age flagging: ${line}`)
   }
 
   #rateLimited(): boolean {

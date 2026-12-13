@@ -1,5 +1,3 @@
-import type { AccountAgeRule } from '@shared/model'
-
 /** When an account was created: somewhere in `[earliestMs, latestMs]` (equal when exact). */
 export interface CreationWindow {
   earliestMs: number
@@ -85,39 +83,28 @@ export function extractChannelCreateTime(panel: unknown): string | undefined {
   return undefined
 }
 
-export type AgeMatch =
-  | { kind: 'match'; rule: AccountAgeRule }
-  | { kind: 'none' }
-  /** The account may be young enough for a rule but isn't certainly: no rule applies. */
-  | { kind: 'ambiguous' }
-
 /**
- * The strictest rule an account is certainly younger than: the smallest `underDays` its whole
- * creation window is under. A stricter rule the window only straddles is skipped (the account
- * might not qualify), so "Joined 1 day ago" with rules "under 1 day: ban" and "under 7 days:
- * highlight" gets the highlight. Order of `rules` doesn't matter.
+ * Whether an account is certainly younger than `underDays` days: `younger` when its whole creation
+ * window is under the threshold, `older` when the whole window is at or over it, `unsure` when the
+ * window straddles it (an uncertain age never flags). A window that isn't one — reversed, or
+ * created in the future — is `unsure` too.
  *
  * Args:
  *   created: When the account was created.
- *   rules: The account-age rules.
+ *   underDays: The threshold in days (exclusive: exactly one day old is not under one day).
  *   nowMs: The time to measure the age at.
  */
-export function matchAgeRule(
+export function ageVerdict(
   created: CreationWindow,
-  rules: readonly AccountAgeRule[],
+  underDays: number,
   nowMs: number
-): AgeMatch {
-  const youngest = nowMs - created.latestMs
-  const oldest = nowMs - created.earliestMs
-  let straddled = false
-  for (const rule of [...rules].sort((a, b) => a.underDays - b.underDays)) {
-    const threshold = rule.underDays * DAY
-    if (oldest < threshold) {
-      return { kind: 'match', rule }
-    }
-    if (youngest < threshold) {
-      straddled = true
-    }
+): 'younger' | 'older' | 'unsure' {
+  if (created.earliestMs > created.latestMs || created.latestMs > nowMs) {
+    return 'unsure'
   }
-  return straddled ? { kind: 'ambiguous' } : { kind: 'none' }
+  const threshold = underDays * DAY
+  if (nowMs - created.earliestMs < threshold) {
+    return 'younger'
+  }
+  return nowMs - created.latestMs >= threshold ? 'older' : 'unsure'
 }

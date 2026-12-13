@@ -365,3 +365,20 @@ describe('processEvents — account-age flags', () => {
     expect(result.notify).toBeUndefined()
   })
 })
+
+describe('processEvents — YouTube history', () => {
+  it('tags a snapshot message but never alerts on it or counts it as live', () => {
+    const event = messageEvent({ snapshot: true })
+    const result = processEvents(
+      [event],
+      settings({
+        moderation: { rules: [{ pattern: 'hello', isRegex: false }], sound: true, notify: true }
+      })
+    )
+    expect(event.message.flagged).toBe(true)
+    expect(result.added).toBe(0)
+    expect(result.flashed.size).toBe(0)
+    expect(result.sound).toBe(false)
+    expect(result.notify).toBeUndefined()
+  })
+})

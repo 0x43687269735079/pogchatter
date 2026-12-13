@@ -220,8 +220,13 @@ export class LiveChatReader {
   readonly #handlers: LiveChatHandlers
   #continuation: string | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
-  /** Set while the pre-fetched page snapshot given to start() is being handled. */
-  #initial = false
+  /**
+   * The next response carries history (messages sent before this reader connected): the first one a
+   * reader handles (the page snapshot, or the first poll), and the reload right after a view switch,
+   * which YouTube fills with the chat's recent messages again. Cleared once a later response has
+   * been dispatched; a replay reader's messages are all history.
+   */
+  #historyPending = true
   #running = false
   #failures = 0
   /** Consecutive 200 responses with no readable continuation (see {@link END_CONFIRM_POLLS}). */
@@ -297,9 +302,7 @@ export class LiveChatReader {
       // poll to its continuation (below) so the held-for-review queue keeps arriving, not just the
       // one-time snapshot.
       this.#moderationContinuation = findModerationActivityContinuation(initialResponse)
-      this.#initial = true
       const delay = this.#handleResponse(initialResponse as RawLiveChatResponse, false)
-      this.#initial = false
       // A confirmed end (undefined) stops the reader; otherwise schedule polling from the
       // continuation the snapshot advanced us to (0 when it triggered the Top→Live switch).
       if (delay !== undefined) {
@@ -449,13 +452,17 @@ export class LiveChatReader {
     if (switchTo !== undefined) {
       const snapshot = live.actions ?? []
       this.#dispatch(snapshot, true)
+      // The reload on the new continuation replays the recent messages: history too.
+      this.#historyPending = true
       this.#unreadable = 0
       this.#switchedToLive = true
       this.#continuation = switchTo.continuation
       this.#logSwitch(snapshot.length, switchTo.kind)
       return 0
     }
-    const hadMessages = this.#dispatch(live.actions ?? [], this.#initial) > 0
+    const hadMessages =
+      this.#dispatch(live.actions ?? [], this.#isReplay || this.#historyPending) > 0
+    this.#historyPending = false
     const cont = live.continuations?.[0]
     this.#logMode(cont)
     const next =
@@ -633,8 +640,8 @@ export class LiveChatReader {
   /** Normalize and emit the batch; returns the number of chat messages produced. */
   /**
    * Normalize and hand on one response's actions; returns how many messages it held. `snapshot`
-   * marks messages from the chat's opening snapshot (the page's initial data, or the snapshot taken
-   * before switching views): they were sent before this reader connected.
+   * marks history (see {@link #historyPending}): messages sent before this reader connected, which
+   * must never be auto-moderated or alerted on.
    */
   #dispatch(actions: RawAction[], snapshot = false): number {
     const messages: ChatMessage[] = []

@@ -118,7 +118,8 @@ export function processEvents(events: ChatEvent[], settings: AppSettings): Proce
       // Fetched history (Twitch recent-messages backlog) is tagged so highlights render and watchlist
       // hits reach the Flagged view, but it must not sound/flash/notify or inflate the msg/s rate —
       // otherwise a rule matching one of 100 replayed lines would alert on every connect.
-      const live = event.message.backlog !== true
+      // YouTube's opening snapshot (and a replay) is history in the same way.
+      const live = event.message.backlog !== true && event.message.snapshot !== true
       if (live) {
         added += 1
       }

@@ -73,7 +73,9 @@ describe('get_live_chat fixture: capture 10-live-chat-update-response', () => {
             { type: 'text', text: '🇬🇧' },
             { type: 'text', text: ' ' }
           ],
-          menuToken: 'menu-params-10'
+          menuToken: 'menu-params-10',
+          // The capture is this reader's first response, which a reader treats as history.
+          snapshot: true
         }
       ])
       expect(handler.onClears).not.toHaveBeenCalled()
@@ -125,7 +127,9 @@ describe('get_live_chat fixture: capture 12-second-live-chat-update-response', (
               animated: false
             }
           ],
-          menuToken: 'menu-params-12a'
+          menuToken: 'menu-params-12a',
+          // The capture is this reader's first response, which a reader treats as history.
+          snapshot: true
         },
         {
           id: 'ChwKGkNOYXN4cnFLNXBRREZRdmV3Z1FkY2tRdE13',
@@ -142,7 +146,9 @@ describe('get_live_chat fixture: capture 12-second-live-chat-update-response', (
               'https://yt4.ggpht.com/Sn0Kd_QVKt4u9_Fp61PqVzzu4ve7O-JkYE0_RJdBhf2JxMkAmnLQuhIa3IeboVmOiClJyoTfIg=s64-c-k-c0x00ffffff-no-rj'
           },
           fragments: [{ type: 'text', text: 'gud wbu' }],
-          menuToken: 'menu-params-12b'
+          menuToken: 'menu-params-12b',
+          // The capture is this reader's first response, which a reader treats as history.
+          snapshot: true
         }
       ])
       expect(handler.onClears).not.toHaveBeenCalled()

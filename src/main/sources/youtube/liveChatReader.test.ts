@@ -891,13 +891,16 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
     }
   })
 
-  it('marks the snapshot’s messages as such, and the live ones after the switch not', async () => {
+  it('marks the switch snapshot and the reload after it as history, then live polls not', async () => {
     vi.useFakeTimers()
     try {
+      // YouTube's reload on the Live continuation repeats the chat's recent messages (captures):
+      // both responses are history; only what arrives after them is live.
       const execute = vi
         .fn()
         .mockResolvedValueOnce(withViewSelector([textAction]))
-        .mockResolvedValue(liveResponse([textAction], 'next', 5000))
+        .mockResolvedValueOnce(liveResponse([textAction], 'next', 5000))
+        .mockResolvedValue(liveResponse([textAction], 'after', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
         { execute } as never,
@@ -908,10 +911,58 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       )
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // the Top-chat snapshot, then the switch
-      await vi.advanceTimersByTimeAsync(0) // the first Live-chat poll
+      await vi.advanceTimersByTimeAsync(0) // the reload on the Live continuation
+      await vi.advanceTimersByTimeAsync(6000) // the first live poll
+      const batches = onMessages.mock.calls.map((call) => call[0] as Array<{ snapshot?: boolean }>)
+      expect(batches[0]?.[0]?.snapshot).toBe(true)
+      expect(batches[1]?.[0]?.snapshot).toBe(true)
+      expect(batches[2]?.[0]).not.toHaveProperty('snapshot')
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('marks the first poll as history when there is no page snapshot or view switch', async () => {
+    vi.useFakeTimers()
+    try {
+      const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 5000))
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers({ onMessages })
+      )
+      reader.start()
+      await vi.advanceTimersByTimeAsync(6000)
       const batches = onMessages.mock.calls.map((call) => call[0] as Array<{ snapshot?: boolean }>)
       expect(batches[0]?.[0]?.snapshot).toBe(true)
       expect(batches[1]?.[0]).not.toHaveProperty('snapshot')
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('marks every message of a replay as history', async () => {
+    vi.useFakeTimers()
+    try {
+      const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 5000))
+      const onMessages = vi.fn()
+      const reader = new LiveChatReader(
+        { execute } as never,
+        'youtube:x',
+        'c0',
+        true,
+        handlers({ onMessages })
+      )
+      reader.start()
+      await vi.advanceTimersByTimeAsync(20_000)
+      const batches = onMessages.mock.calls.map((call) => call[0] as Array<{ snapshot?: boolean }>)
+      expect(batches.length).toBeGreaterThan(1)
+      expect(batches.every((batch) => batch.every((m) => m.snapshot === true))).toBe(true)
       reader.stop()
     } finally {
       vi.useRealTimers()

@@ -3,6 +3,7 @@ import type { ChatterStatsResult, ChatterSummary } from '@shared/chatterStats'
 import { CHATTER_ROW_LIMIT, type ChatterSort, viewChatters } from '@renderer/chatterStatsView'
 import { monthYear } from '@renderer/format'
 import { ModalShell } from '@renderer/components/ModalShell'
+import { TabContextMenu } from '@renderer/components/TabContextMenu'
 
 interface ChatterStatsModalProps {
   /** The YouTube column whose creator's stats to show. */
@@ -10,7 +11,15 @@ interface ChatterStatsModalProps {
   label: string
   /** Whether recording is switched on — off, the view explains why it stays empty. */
   recording: boolean
+  /** Open a chatter's user card (from a row's right-click menu); the stats stay open beneath it. */
+  onOpenUser: (chatter: ChatterSummary) => void
   onClose: () => void
+}
+
+interface RowMenu {
+  chatter: ChatterSummary
+  x: number
+  y: number
 }
 
 const SORTS: Array<{ id: ChatterSort; label: string }> = [
@@ -48,14 +57,19 @@ function useChatterStats(channelId: string): ChatterStatsResult | undefined {
   return result
 }
 
-/** One row per chatter; the channel id is the name's tooltip, since names change. */
+/**
+ * One row per chatter; the channel id is the name's tooltip, since names change. Right-clicking a
+ * row opens its menu.
+ */
 function ChatterTable({
   rows,
-  streams
+  streams,
+  onRowMenu
 }: {
   rows: readonly ChatterSummary[]
   /** Streams tracked in total, so attendance reads as "3/5". */
   streams: number
+  onRowMenu: (chatter: ChatterSummary, x: number, y: number) => void
 }): ReactElement {
   return (
     <div className="pc-cs-scroll">
@@ -71,7 +85,13 @@ function ChatterTable({
         </thead>
         <tbody>
           {rows.map((chatter) => (
-            <tr key={chatter.id}>
+            <tr
+              key={chatter.id}
+              onContextMenu={(event) => {
+                event.preventDefault()
+                onRowMenu(chatter, event.clientX, event.clientY)
+              }}
+            >
               <td title={chatter.id}>{chatter.name}</td>
               <td>
                 {chatter.streams}/{streams}
@@ -95,11 +115,13 @@ export function ChatterStatsModal({
   channelId,
   label,
   recording,
+  onOpenUser,
   onClose
 }: ChatterStatsModalProps): ReactElement {
   const result = useChatterStats(channelId)
   const [sort, setSort] = useState<ChatterSort>('streams')
   const [filter, setFilter] = useState('')
+  const [menu, setMenu] = useState<RowMenu | undefined>(undefined)
   const summary = result?.ok === true ? result.summary : undefined
   const rows = useMemo(
     () => (summary === undefined ? [] : viewChatters(summary.chatters, sort, filter)),
@@ -154,7 +176,13 @@ export function ChatterStatsModal({
             {rows.length === 0 ? (
               <div className="pc-empty">no chatters recorded yet</div>
             ) : (
-              <ChatterTable rows={rows} streams={summary.streams} />
+              <ChatterTable
+                rows={rows}
+                streams={summary.streams}
+                onRowMenu={(chatter, x, y) => {
+                  setMenu({ chatter, x, y })
+                }}
+              />
             )}
             {summary.chatters.length > CHATTER_ROW_LIMIT && filter.trim() === '' ? (
               <div className="pc-cs-note">
@@ -169,6 +197,23 @@ export function ChatterStatsModal({
           close
         </button>
       </div>
+      {menu !== undefined ? (
+        <TabContextMenu
+          anchor={{ x: menu.x, y: menu.y }}
+          items={[
+            {
+              label: 'Open user card',
+              onSelect: () => {
+                setMenu(undefined)
+                onOpenUser(menu.chatter)
+              }
+            }
+          ]}
+          onClose={() => {
+            setMenu(undefined)
+          }}
+        />
+      ) : null}
     </ModalShell>
   )
 }

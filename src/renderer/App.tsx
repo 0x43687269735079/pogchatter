@@ -28,6 +28,7 @@ import { ChannelColumn } from '@renderer/components/ChannelColumn'
 import { CombinedColumn } from '@renderer/components/CombinedColumn'
 import { TabContextMenu, type TabContextMenuItem } from '@renderer/components/TabContextMenu'
 import { ChatterStatsModal } from '@renderer/components/ChatterStatsModal'
+import { statsAuthor } from '@renderer/chatterStatsView'
 import { DonationThreadModal } from '@renderer/components/DonationThreadModal'
 import { DonationsPanel } from '@renderer/components/DonationsPanel'
 import {
@@ -1218,6 +1219,15 @@ export function App(): ReactElement {
             channelId={chatterStatsFor.channelId}
             label={chatterStatsFor.label}
             recording={settings.chatterStats}
+            onOpenUser={(chatter) => {
+              // Opened above the stats, which keep their filter, sort and scroll beneath the card.
+              const channelId = chatterStatsFor.channelId
+              setUserActivity({
+                channelId,
+                platform: 'youtube',
+                author: statsAuthor(chatter, messages[channelId] ?? [])
+              })
+            }}
             onClose={() => {
               setChatterStatsFor(undefined)
             }}
@@ -1249,6 +1259,8 @@ export function App(): ReactElement {
             onJump={(channelId, messageId) => {
               jumpToChannel(channelId, messageId)
               setUserActivity(undefined)
+              // A card opened from the stats sits on them; the chat must be visible after the jump.
+              setChatterStatsFor(undefined)
             }}
             onClose={() => {
               setUserActivity(undefined)

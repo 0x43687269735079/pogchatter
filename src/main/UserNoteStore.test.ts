@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
 import { MAX_USER_NOTE_LENGTH, MAX_USER_NOTES } from '@shared/model'
 import { type NoteFiles, sanitizeUserNote, UserNoteStore } from '@main/UserNoteStore'
 
@@ -11,6 +14,7 @@ const YT_ID = 'UCaaaaaaaaaaaaaaaaaaaaaa'
 class MemoryFiles implements NoteFiles {
   readonly data = new Map<string, string>()
   failWrites = false
+  failRename = false
   failCopy = false
 
   read(path: string): string {
@@ -32,7 +36,14 @@ class MemoryFiles implements NoteFiles {
     this.data.set(path, contents)
   }
 
+  remove(path: string): void {
+    this.data.delete(path)
+  }
+
   rename(from: string, to: string): void {
+    if (this.failRename) {
+      throw new Error('EXDEV: rename failed')
+    }
     const contents = this.read(from)
     this.data.delete(from)
     this.data.set(to, contents)
@@ -184,5 +195,86 @@ describe('sanitizeUserNote', () => {
     expect(note?.text).toHaveLength(MAX_USER_NOTE_LENGTH)
     expect(note?.handle).toHaveLength(128)
     expect(note?.updatedAt).toBe(0)
+  })
+})
+
+describe('UserNoteStore — hardening', () => {
+  it('removes the temp file when the rename fails', () => {
+    const files = new MemoryFiles()
+    const notes = store(files)
+    files.failRename = true
+    expect(notes.set('twitch', TWITCH_ID, 'secret').ok).toBe(false)
+    expect([...files.data.keys()]).not.toContain(`${FILE}.tmp`)
+  })
+
+  it('keeps a document of another version or shape aside instead of overwriting it', () => {
+    for (const contents of ['{"version":2,"items":[]}', '{"notes":{}}', '[]', '"text"']) {
+      const files = new MemoryFiles()
+      files.data.set(FILE, contents)
+      const notes = store(files)
+      expect(notes.list()).toEqual([])
+      expect(files.data.get(`${FILE}.bad`)).toBe(contents)
+    }
+  })
+
+  it('never logs note text from an unreadable file', () => {
+    const errors: unknown[][] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args)
+    })
+    try {
+      const files = new MemoryFiles()
+      // V8 quotes the text around an unexpected token in its parse error.
+      files.data.set(FILE, '{"notes": very private remark}')
+      store(files)
+      const logged = errors
+        .flat()
+        .map((arg) => (arg instanceof Error ? `${arg.name} ${arg.message}` : String(arg)))
+        .join(' ')
+      // V8 quotes a fragment ("very priva"…), not the whole word.
+      expect(logged).not.toContain('very priv')
+      expect(errors).toHaveLength(1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('refuses placeholder ids that are not accounts', () => {
+    const notes = store(new MemoryFiles())
+    for (const id of ['Unknown', 'auto-mod', 'youtube']) {
+      expect(notes.set('youtube', id, 'x').ok).toBe(false)
+      expect(notes.set('twitch', id, 'x').ok).toBe(false)
+    }
+  })
+
+  it('at the cap, a newer copy of a loaded account still replaces the older one', () => {
+    const files = new MemoryFiles()
+    const many = Array.from({ length: MAX_USER_NOTES }, (_, i) => ({
+      platform: 'twitch',
+      userId: String(i + 1),
+      text: 'old',
+      updatedAt: 1
+    }))
+    many.push({ platform: 'twitch', userId: '1', text: 'newer', updatedAt: 2 })
+    files.data.set(FILE, JSON.stringify({ version: 1, notes: many }))
+    expect(
+      store(files)
+        .list()
+        .find((note) => note.userId === '1')?.text
+    ).toBe('newer')
+  })
+
+  it('creates the notes file readable by the user only', () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'pogchatter-notes-'))
+    try {
+      const notes = new UserNoteStore({ dir })
+      expect(notes.set('twitch', TWITCH_ID, 'private').ok).toBe(true)
+      expect(statSync(join(dir, 'user-notes.json')).mode & 0o777).toBe(0o600)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

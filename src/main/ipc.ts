@@ -32,6 +32,7 @@ import type { EmoteEngine } from '@main/emotes/EmoteEngine'
 import { isTrustedRendererUrl } from '@main/net/origin'
 import { isPlatform } from '@main/sources/channelId'
 import { parseHistoryScope } from '@main/chatLog/historyScope'
+import { isAccountId } from '@shared/accountId'
 import type { TwitchAuthManager } from '@main/sources/twitch/TwitchAuthManager'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 
@@ -162,12 +163,16 @@ export function registerIpc(deps: IpcDeps): void {
   handle(
     'chat:searchUserHistory',
     (_event, platform, userId, requestId, scope): Promise<UserHistoryResult> => {
-      // An account id is short (Twitch: digits, YouTube: UC + 22); anything else is refused unseen.
-      const validUser = typeof userId === 'string' && /^[\w-]{1,64}$/u.test(userId)
+      // Only a real account id (Twitch digits, YouTube UC + 22) is searched; anything else is
+      // refused unseen, answering under the caller's request id when that much is valid.
       const validId = Number.isSafeInteger(requestId) && (requestId as number) > 0
-      const validScope = isPlatform(platform) ? parseHistoryScope(platform, scope) : undefined
-      if (!isPlatform(platform) || !validUser || !validId || validScope === undefined) {
-        return Promise.resolve({ ok: false, requestId: 0, error: 'Invalid request' })
+      const answerId = validId ? (requestId as number) : 0
+      if (!isPlatform(platform) || !validId) {
+        return Promise.resolve({ ok: false, requestId: answerId, error: 'Invalid request' })
+      }
+      const validScope = parseHistoryScope(platform, scope)
+      if (!isAccountId(platform, userId) || validScope === undefined) {
+        return Promise.resolve({ ok: false, requestId: answerId, error: 'Invalid request' })
       }
       return deps.searchUserHistory(platform, userId, requestId as number, validScope)
     }

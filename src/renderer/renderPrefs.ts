@@ -14,10 +14,15 @@ export interface RenderPrefs {
   theme: ThemeKey
   /** Moderator notes by account: a row marks an author who has one. Changes only when one is saved. */
   notes: NoteMap
+  /** Whether the stored notes have been loaded (editing waits for it). */
+  notesStatus: NotesStatus
 }
+
+export type NotesStatus = 'loading' | 'ready' | 'failed'
 
 export const RenderPrefsContext = createContext<RenderPrefs>({
   embedGifs: true,
   theme: 'ice',
-  notes: new Map()
+  notes: new Map(),
+  notesStatus: 'ready'
 })

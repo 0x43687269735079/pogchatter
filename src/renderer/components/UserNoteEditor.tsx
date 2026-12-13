@@ -1,6 +1,7 @@
 import { type ReactElement, useContext, useEffect, useRef, useState } from 'react'
 import { MAX_USER_NOTE_LENGTH, type Platform } from '@shared/model'
-import { RenderPrefsContext } from '@renderer/renderPrefs'
+import { isAccountId } from '@shared/accountId'
+import { type NotesStatus, RenderPrefsContext } from '@renderer/renderPrefs'
 import { noteKey } from '@renderer/userNotes'
 
 interface UserNoteEditorProps {
@@ -9,6 +10,34 @@ interface UserNoteEditorProps {
   userId: string
   /** The account's current name, stored with the note for a human reading the file. */
   handle: string
+  /**
+   * Whether the account id comes from a trusted source. A Twitch author seen only in third-party
+   * history (recent-messages) whose id no profile lookup has confirmed is not: a note must not be
+   * pinned to an id nobody has vouched for.
+   */
+  verified: boolean
+}
+
+/** Why the note can't be edited right now, or undefined when it can. */
+export function noteBlockedReason(input: {
+  platform: Platform
+  userId: string
+  verified: boolean
+  notesStatus: NotesStatus
+}): string | undefined {
+  if (!isAccountId(input.platform, input.userId)) {
+    return 'This chatter has no account id, so a note can’t be kept for them.'
+  }
+  if (!input.verified) {
+    return 'Seen only in chat history from a third party — wait for a live message to add a note.'
+  }
+  if (input.notesStatus === 'loading') {
+    return 'Loading notes…'
+  }
+  if (input.notesStatus === 'failed') {
+    return 'Notes couldn’t be loaded, so editing is off to avoid overwriting one.'
+  }
+  return undefined
 }
 
 /**
@@ -17,8 +46,14 @@ interface UserNoteEditorProps {
  * after that, a change saved elsewhere doesn't overwrite what they're writing. A failed save keeps
  * the draft and shows why.
  */
-export function UserNoteEditor({ platform, userId, handle }: UserNoteEditorProps): ReactElement {
-  const { notes } = useContext(RenderPrefsContext)
+export function UserNoteEditor({
+  platform,
+  userId,
+  handle,
+  verified
+}: UserNoteEditorProps): ReactElement {
+  const { notes, notesStatus } = useContext(RenderPrefsContext)
+  const blocked = noteBlockedReason({ platform, userId, verified, notesStatus })
   const saved = notes.get(noteKey(platform, userId))?.text ?? ''
   const [draft, setDraft] = useState(saved)
   const [busy, setBusy] = useState(false)
@@ -63,7 +98,7 @@ export function UserNoteEditor({ platform, userId, handle }: UserNoteEditorProps
         placeholder="Moderator note — why this user is being watched (kept on this computer only)"
         value={draft}
         rows={2}
-        disabled={busy}
+        disabled={busy || blocked !== undefined}
         onChange={(event) => {
           dirtyRef.current = true
           setDraft(event.target.value)
@@ -73,7 +108,7 @@ export function UserNoteEditor({ platform, userId, handle }: UserNoteEditorProps
         <button
           type="button"
           className="pc-mbtn pri"
-          disabled={busy || !changed || tooLong}
+          disabled={busy || !changed || tooLong || blocked !== undefined}
           onClick={() => void save(draft)}
         >
           save note
@@ -82,13 +117,14 @@ export function UserNoteEditor({ platform, userId, handle }: UserNoteEditorProps
           <button
             type="button"
             className="pc-mbtn"
-            disabled={busy}
+            disabled={busy || blocked !== undefined}
             title="Delete this note"
             onClick={() => void save('')}
           >
             delete
           </button>
         ) : null}
+        {blocked !== undefined ? <span className="pc-ua-logstatus">{blocked}</span> : null}
         {tooLong ? (
           <span className="pc-ua-logstatus err">
             {draft.trim().length} / {MAX_USER_NOTE_LENGTH} characters

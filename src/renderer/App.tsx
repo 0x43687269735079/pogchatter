@@ -22,7 +22,7 @@ import {
   type Platform,
   type SendResult
 } from '@shared/model'
-import { type RenderPrefs, RenderPrefsContext } from '@renderer/renderPrefs'
+import { type NotesStatus, type RenderPrefs, RenderPrefsContext } from '@renderer/renderPrefs'
 import { AddChannelModal } from '@renderer/components/AddChannelModal'
 import { AddColumn } from '@renderer/components/AddColumn'
 import { ChannelColumn } from '@renderer/components/ChannelColumn'
@@ -165,7 +165,10 @@ export function App(): ReactElement {
   // Moderator notes by account; `notesTouchedRef` holds the keys events changed before the initial
   // load returned, so that load can't undo a newer save.
   const [notes, setNotes] = useState<NoteMap>(new Map())
-  const notesTouchedRef = useRef(new Set<string>())
+  // Released once the initial load has been merged: only that load can be overtaken by events.
+  const notesTouchedRef = useRef<Set<string> | undefined>(new Set<string>())
+  // The note editor stays read-only until the notes are known, so it can't save over one unseen.
+  const [notesStatus, setNotesStatus] = useState<NotesStatus>('loading')
   const [chatterStatsFor, setChatterStatsFor] = useState<
     { channelId: string; label: string } | undefined
   >(undefined)
@@ -312,11 +315,17 @@ export function App(): ReactElement {
       .getUserNotes()
       .then((loaded) => {
         if (active) {
-          setNotes((prev) => mergeLoadedNotes(prev, loaded, notesTouchedRef.current))
+          const touched = notesTouchedRef.current ?? new Set<string>()
+          notesTouchedRef.current = undefined
+          setNotes((prev) => mergeLoadedNotes(prev, loaded, touched))
+          setNotesStatus('ready')
         }
       })
       .catch(() => {
-        // No note markers until the next save; the card still loads a user's note on its own.
+        // Without the stored notes, saving could overwrite one unseen: the editor stays read-only.
+        if (active) {
+          setNotesStatus('failed')
+        }
       })
     void window.chat
       .getDonations()
@@ -427,8 +436,8 @@ export function App(): ReactElement {
   // Every open chat feeds the flagged view; memoized so its merge isn't recomputed on every render.
   const allChannelIds = useMemo(() => channels.map((channel) => channel.id), [channels])
   const renderPrefs = useMemo<RenderPrefs>(
-    () => ({ embedGifs: settings.embedGifs, theme: settings.theme, notes }),
-    [settings.embedGifs, settings.theme, notes]
+    () => ({ embedGifs: settings.embedGifs, theme: settings.theme, notes, notesStatus }),
+    [settings.embedGifs, settings.theme, notes, notesStatus]
   )
 
   const monitorIds = useMemo(
@@ -1270,6 +1279,8 @@ export function App(): ReactElement {
         ) : null}
         {userActivity !== undefined ? (
           <UserActivityModal
+            // A different account is a different card: nothing of the last one's state carries over.
+            key={`${userActivity.platform}:${userActivity.channelId}:${userActivity.author.id}`}
             author={userActivity.author}
             platform={userActivity.platform}
             loggingEnabled={settings.chatLog.enabled}

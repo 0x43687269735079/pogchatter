@@ -1,29 +1,48 @@
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { join } from 'node:path'
 import { MAX_USER_NOTE_LENGTH, MAX_USER_NOTES, type Platform, type UserNote } from '@shared/model'
+import { isAccountId } from '@shared/accountId'
 import { isPlatform } from '@main/sources/channelId'
 
-/** An account id as the platforms issue them (Twitch digits, YouTube `UC…`), never a name. */
-const ACCOUNT_ID = /^[\w-]{1,64}$/u
 const MAX_HANDLE_LENGTH = 128
+/** The notes document's format version; another version is kept aside, never overwritten. */
+const NOTES_VERSION = 1
 
-/** File operations the store uses, replaceable in tests to make a write fail. */
+/**
+ * File operations the store uses, replaceable in tests to make a write fail. Every file it creates
+ * (the notes, the temp file, a backup) is readable by the user only: notes are private.
+ */
 export interface NoteFiles {
   read(path: string): string
   exists(path: string): boolean
   write(path: string, contents: string): void
   rename(from: string, to: string): void
   copy(from: string, to: string): void
+  remove(path: string): void
 }
 
 const NODE_FILES: NoteFiles = {
   read: (path) => readFileSync(path, 'utf8'),
   exists: existsSync,
   write: (path, contents) => {
-    writeFileSync(path, contents)
+    writeFileSync(path, contents, { mode: 0o600 })
   },
   rename: renameSync,
-  copy: copyFileSync
+  copy: (from, to) => {
+    copyFileSync(from, to)
+    chmodSync(to, 0o600)
+  },
+  remove: (path) => {
+    rmSync(path, { force: true })
+  }
 }
 
 export interface UserNoteStoreDeps {
@@ -46,7 +65,7 @@ export function sanitizeUserNote(value: unknown): UserNote | undefined {
   }
   const input = value as Record<string, unknown>
   const { platform, userId, text, updatedAt, handle } = input
-  if (!isPlatform(platform) || typeof userId !== 'string' || !ACCOUNT_ID.test(userId)) {
+  if (!isPlatform(platform) || !isAccountId(platform, userId)) {
     return undefined
   }
   if (typeof text !== 'string' || text.trim() === '') {
@@ -109,7 +128,7 @@ export class UserNoteStore {
     if (this.#blocked !== undefined) {
       return { ok: false, error: this.#blocked }
     }
-    if (!ACCOUNT_ID.test(userId)) {
+    if (!isAccountId(platform, userId)) {
       return { ok: false, error: 'Not an account id' }
     }
     const trimmed = text.trim()
@@ -151,16 +170,30 @@ export class UserNoteStore {
       this.#backUpUnreadable(error)
       return notes
     }
-    const list = (parsed as { notes?: unknown } | null)?.notes
-    for (const entry of Array.isArray(list) ? list : []) {
+    const document = parsed as { version?: unknown; notes?: unknown } | null
+    if (
+      typeof document !== 'object' ||
+      document === null ||
+      Array.isArray(document) ||
+      !Array.isArray(document.notes) ||
+      (document.version !== undefined && document.version !== NOTES_VERSION)
+    ) {
+      // Valid JSON, but not a notes document this version understands (another version, a broken
+      // hand edit): keep it aside like an unreadable one rather than treat it as empty.
+      this.#backUpUnreadable(new Error('not a version 1 notes document'))
+      return notes
+    }
+    for (const entry of document.notes) {
       const note = sanitizeUserNote(entry)
-      if (note === undefined || notes.size >= MAX_USER_NOTES) {
+      if (note === undefined) {
         continue
       }
       // A hand-edited file may repeat an account: the most recently saved note wins.
       const key = noteKey(note.platform, note.userId)
       const existing = notes.get(key)
-      if (existing === undefined || note.updatedAt > existing.updatedAt) {
+      if (
+        existing === undefined ? notes.size < MAX_USER_NOTES : note.updatedAt > existing.updatedAt
+      ) {
         notes.set(key, note)
       }
     }
@@ -168,11 +201,14 @@ export class UserNoteStore {
   }
 
   #backUpUnreadable(error: unknown): void {
-    console.error('Could not read the user notes; keeping a copy in user-notes.json.bad:', error)
+    // The error's name only: a JSON parse error quotes the text it choked on, which is a note.
+    const name = error instanceof Error ? error.name : typeof error
+    console.error(`Could not read the user notes (${name}); keeping a copy in user-notes.json.bad`)
     try {
       this.#files.copy(this.#path, `${this.#path}.bad`)
     } catch (copyError) {
-      console.error('Could not back up the unreadable user notes:', copyError)
+      const name = copyError instanceof Error ? copyError.name : typeof copyError
+      console.error(`Could not back up the unreadable user notes (${name})`)
       this.#blocked =
         'The notes file could not be read or backed up; notes are not saved until it is fixed ' +
         '(user-notes.json in the app data folder)'
@@ -181,12 +217,19 @@ export class UserNoteStore {
 
   /** Write the notes; the error text when it failed, undefined when it is on disk. */
   #write(notes: Map<string, UserNote>): string | undefined {
-    const contents = JSON.stringify({ version: 1, notes: [...notes.values()] }, null, 2)
+    const contents = JSON.stringify({ version: NOTES_VERSION, notes: [...notes.values()] }, null, 2)
+    const temp = `${this.#path}.tmp`
     try {
-      this.#files.write(`${this.#path}.tmp`, contents)
-      this.#files.rename(`${this.#path}.tmp`, this.#path)
+      this.#files.write(temp, contents)
+      this.#files.rename(temp, this.#path)
       return undefined
     } catch (error) {
+      // Never leave a stray copy of the notes behind.
+      try {
+        this.#files.remove(temp)
+      } catch {
+        // Nothing more to do: the write already failed and is reported below.
+      }
       return error instanceof Error ? error.message : String(error)
     }
   }

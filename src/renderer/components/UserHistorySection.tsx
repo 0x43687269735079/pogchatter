@@ -32,11 +32,14 @@ const SCOPE_TITLE: Record<HistoryScopeKind, string> = {
  */
 export function UserHistoryControls({
   history,
-  status
+  status,
+  disabledReason
 }: {
   history: UserHistory
   /** The finished search's summary line (see `historyStatus`). */
   status: string | undefined
+  /** Why the logs can't be searched for this chatter (the buttons are off); undefined when they can. */
+  disabledReason?: string | undefined
 }): ReactElement {
   const { state } = history
   const scope = state.status === 'idle' ? undefined : state.scope
@@ -53,6 +56,7 @@ export function UserHistoryControls({
         key={kind}
         type="button"
         className={kind === 'channel' ? 'pc-mbtn pri' : 'pc-mbtn'}
+        disabled={disabledReason !== undefined}
         title={running ? 'Stop the search' : SCOPE_TITLE[kind]}
         onClick={() => {
           if (running) {
@@ -70,6 +74,9 @@ export function UserHistoryControls({
     <div className="pc-ua-logs">
       {button('channel')}
       {button('all')}
+      {disabledReason !== undefined ? (
+        <span className="pc-ua-logstatus">{disabledReason}</span>
+      ) : null}
       {state.status === 'loading' ? (
         <span className="pc-ua-logstatus">
           searching {SCOPE_LABEL[state.scope]}

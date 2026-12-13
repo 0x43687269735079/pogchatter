@@ -6,6 +6,7 @@ import type {
   UserModerationActivity,
   UserProfile
 } from '@shared/model'
+import { isAccountId } from '@shared/accountId'
 import { atName, monthYear } from '@renderer/format'
 import { Avatar } from '@renderer/components/Avatar'
 import { MessageContextMenu } from '@renderer/components/MessageContextMenu'
@@ -38,6 +39,26 @@ interface UserActivityModalProps {
   /** Jump to a message in the source chat's column (also closes this view). */
   onJump: (channelId: string, messageId?: string) => void
   onClose: () => void
+}
+
+/**
+ * Whether the card's account id can be trusted for something kept about it (a note). Twitch ids
+ * seen only in third-party history (recent-messages) are unvouched for, until a live message from
+ * the account arrives or the platform profile, looked up by that id, carries the same login.
+ */
+export function identityVerified(
+  platform: Platform,
+  author: Pick<Author, 'name'>,
+  messages: readonly ChatMessage[],
+  profile: Pick<UserProfile, 'handle'> | undefined
+): boolean {
+  if (platform !== 'twitch' || messages.length === 0) {
+    return true
+  }
+  if (messages.some((message) => message.backlog !== true)) {
+    return true
+  }
+  return profile?.handle?.toLowerCase() === author.name.toLowerCase()
 }
 
 interface ContextMenuState {
@@ -198,7 +219,12 @@ export function UserActivityModal({
           {monitored ? '👁 stop monitoring' : '👁 monitor'}
         </button>
       </div>
-      <UserNoteEditor platform={platform} userId={author.id} handle={author.name} />
+      <UserNoteEditor
+        platform={platform}
+        userId={author.id}
+        handle={author.name}
+        verified={identityVerified(platform, author, messages, profile)}
+      />
       {modActivity !== undefined && modActivity.counts.length > 0 ? (
         <div className="pc-ua-modcounts">
           <span className="pc-ua-modic" aria-hidden="true">
@@ -216,6 +242,11 @@ export function UserActivityModal({
       ) : null}
       <UserHistoryControls
         history={history}
+        disabledReason={
+          isAccountId(platform, author.id)
+            ? undefined
+            : 'This chatter has no account id, so their logged messages can’t be looked up.'
+        }
         status={
           found === undefined || history.state.status === 'idle'
             ? undefined

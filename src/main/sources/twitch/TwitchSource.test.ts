@@ -294,12 +294,20 @@ function subNotice(login: string, tags: Record<string, string> = {}): Record<str
 
 /** Connect a source against the fake IRC client and return that client. */
 /** A live stream as twurple's HelixStream exposes it (the getters TwitchSource reads). */
-function liveStream(): { id: string; viewers: number; startDate: Date; title: string } {
+/** A Helix stream as Twurple's HelixStream exposes it (the fields the source reads). */
+function liveStream(): {
+  id: string
+  viewers: number
+  startDate: Date
+  title: string
+  gameName: string
+} {
   return {
     id: '40001234567',
     viewers: 7,
     startDate: new Date('2026-11-01T18:30:12Z'),
-    title: 'Late night chat'
+    title: 'Late night chat',
+    gameName: 'Just Chatting'
   }
 }
 
@@ -977,7 +985,13 @@ describe('TwitchSource stream-live poll', () => {
 
     helix.getStreamByUserName.mockResolvedValueOnce({ ...liveStream(), viewers: 123 })
     await vi.advanceTimersByTimeAsync(65_000)
-    expect(source.status()).toEqual({ state: 'live', viewers: 123 })
+    expect(source.status()).toEqual({
+      state: 'live',
+      viewers: 123,
+      title: 'Late night chat',
+      category: 'Just Chatting',
+      startedAt: Date.parse('2026-11-01T18:30:12Z')
+    })
 
     // Unchanged viewers emit no duplicate status event.
     helix.getStreamByUserName.mockResolvedValueOnce({ ...liveStream(), viewers: 123 })
@@ -985,10 +999,21 @@ describe('TwitchSource stream-live poll', () => {
     await vi.advanceTimersByTimeAsync(65_000)
     expect(statuses.length).toBe(emitted)
 
+    // A changed title alone does, at the same viewer count.
+    helix.getStreamByUserName.mockResolvedValueOnce({ ...liveStream(), viewers: 123, title: 'New' })
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(source.status()).toMatchObject({ state: 'live', viewers: 123, title: 'New' })
+
     // Changed viewers do.
     helix.getStreamByUserName.mockResolvedValueOnce({ ...liveStream(), viewers: 200 })
     await vi.advanceTimersByTimeAsync(65_000)
-    expect(source.status()).toEqual({ state: 'live', viewers: 200 })
+    expect(source.status()).toEqual({
+      state: 'live',
+      viewers: 200,
+      title: 'Late night chat',
+      category: 'Just Chatting',
+      startedAt: Date.parse('2026-11-01T18:30:12Z')
+    })
 
     await vi.advanceTimersByTimeAsync(65_000) // default mock: stream over
     expect(source.status()).toEqual({ state: 'connected' })

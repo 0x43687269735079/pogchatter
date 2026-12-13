@@ -260,7 +260,20 @@ export type SourceStatus =
   /** Chat connected. Used by Twitch, whose room is joinable regardless of stream-live status. */
   | { state: 'connected' }
   | { state: 'waiting'; scheduledStart?: number; degraded?: boolean }
-  | { state: 'live'; viewers?: number; degraded?: boolean }
+  /**
+   * Live, with what the platform says about the broadcast, each field only when known: concurrent
+   * viewers, title, category (Twitch), when it started (epoch ms; the renderer derives uptime) and
+   * likes (YouTube).
+   */
+  | {
+      state: 'live'
+      viewers?: number
+      title?: string
+      category?: string
+      startedAt?: number
+      likes?: number
+      degraded?: boolean
+    }
   | { state: 'ended' }
   | { state: 'replay' }
   | { state: 'error'; message: string }

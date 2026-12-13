@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Fragment } from '@shared/model'
-import { atName, clockHM, plainText } from '@renderer/format'
+import { atName, clockHM, formatUptime, plainText } from '@renderer/format'
 
 describe('atName', () => {
   it('adds @ to a bare name (Twitch display names)', () => {
@@ -36,5 +36,22 @@ describe('clockHM', () => {
   it('prefixes the date for a message from another day', () => {
     expect(clockHM(new Date(2026, 5, 7, 18, 39).getTime(), now)).toBe('7 Jun 18:39')
     expect(clockHM(new Date(2026, 0, 2, 10, 52).getTime(), now)).toBe('2 Jan 10:52')
+  })
+})
+
+describe('formatUptime', () => {
+  const MIN = 60_000
+  it('reads minutes, then hours and minutes, then days and hours', () => {
+    expect(formatUptime(30_000)).toBe('<1m')
+    expect(formatUptime(4 * MIN)).toBe('4m')
+    expect(formatUptime(59 * MIN + 59_000)).toBe('59m')
+    expect(formatUptime(60 * MIN)).toBe('1h 00m')
+    expect(formatUptime(125 * MIN)).toBe('2h 05m')
+    expect(formatUptime(24 * 60 * MIN)).toBe('1d 0h')
+    expect(formatUptime(27 * 60 * MIN + 30 * MIN)).toBe('1d 3h')
+  })
+
+  it('never shows a negative uptime', () => {
+    expect(formatUptime(-5 * MIN)).toBe('0m')
   })
 })

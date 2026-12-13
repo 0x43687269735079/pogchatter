@@ -26,6 +26,7 @@ import type { HelixFetch, TwitchAuthManager } from '@main/sources/twitch/TwitchA
 import type { TwitchBadgeProvider } from '@main/sources/twitch/TwitchBadgeProvider'
 import type { TwitchCheermoteProvider } from '@main/sources/twitch/TwitchCheermoteProvider'
 import type { TwitchEmoteProvider } from '@main/sources/twitch/TwitchEmoteProvider'
+import { buildLiveStatus, type LiveStatus } from '@main/sources/liveStatus'
 
 interface Unbindable {
   unbind(): void
@@ -141,6 +142,16 @@ function actionError(error: unknown, label: string): Error {
   )
 }
 
+/** The broadcast Helix last reported live. */
+interface LiveBroadcast {
+  viewers: number
+  streamId: string
+  startedAt: number
+  title: string
+  /** Helix `game_name`: the category, `''` when none is set. */
+  category: string
+}
+
 /**
  * Reads a Twitch channel's chat over IRC. Connects anonymously (read-only) when
  * logged out, or authenticated (read + send) once {@link TwitchAuthManager} has
@@ -191,7 +202,7 @@ export class TwitchSource extends BaseChatSource {
   // Bounded so a very long session can't grow it unboundedly.
   readonly #announcedCommunityGifts = new Set<string>()
   // Latest Helix stream-live poll result; undefined = not live (or never polled / logged out).
-  #live: { viewers: number; streamId: string; startedAt: number; title: string } | undefined
+  #live: LiveBroadcast | undefined
   #liveTimer: NodeJS.Timeout | undefined
   // Bumped on every connect/disconnect so a stale poll chain (or in-flight call) stops itself.
   #pollGeneration = 0
@@ -897,8 +908,18 @@ export class TwitchSource extends BaseChatSource {
     if (this.#live === undefined) {
       this.setStatus({ state: 'connected' })
     } else {
-      this.setStatus({ state: 'live', viewers: this.#live.viewers })
+      this.setStatus(this.#liveStatus(this.#live))
     }
+  }
+
+  /** The live status for a Helix broadcast: viewers, title, category and start time. */
+  #liveStatus(live: LiveBroadcast): LiveStatus {
+    return buildLiveStatus({
+      viewers: live.viewers,
+      title: live.title,
+      category: live.category,
+      startedAt: live.startedAt
+    })
   }
 
   /**
@@ -920,7 +941,8 @@ export class TwitchSource extends BaseChatSource {
                 viewers: stream.viewers,
                 streamId: stream.id,
                 startedAt: stream.startDate.getTime(),
-                title: stream.title
+                title: stream.title,
+                category: stream.gameName
               }
         this.#applyLiveStatus()
       }
@@ -943,13 +965,12 @@ export class TwitchSource extends BaseChatSource {
   #applyLiveStatus(): void {
     const status = this.currentStatus
     if (status.state === 'connected' && this.#live !== undefined) {
-      this.setStatus({ state: 'live', viewers: this.#live.viewers })
+      this.setStatus(this.#liveStatus(this.#live))
     } else if (status.state === 'live') {
-      if (this.#live === undefined) {
-        this.setStatus({ state: 'connected' })
-      } else if (status.viewers !== this.#live.viewers) {
-        this.setStatus({ state: 'live', viewers: this.#live.viewers })
-      }
+      // setStatus drops an unchanged status, so a title or category change alone is still sent.
+      this.setStatus(
+        this.#live === undefined ? { state: 'connected' } : this.#liveStatus(this.#live)
+      )
     }
   }
 

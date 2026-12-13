@@ -66,3 +66,25 @@ export function formatCountdown(ms: number): string {
   }
   return `live in ${seconds}s`
 }
+
+/**
+ * How long a stream has been live, from milliseconds since it started: `4m`, `2h 05m`, `1d 3h`.
+ * Under a minute reads `<1m`; a negative span (clock skew) reads `0m`.
+ */
+export function formatUptime(elapsedMs: number): string {
+  if (elapsedMs < 0) {
+    return '0m'
+  }
+  const minutes = Math.floor(elapsedMs / 60_000)
+  if (minutes < 1) {
+    return '<1m'
+  }
+  const hours = Math.floor(minutes / 60)
+  if (hours === 0) {
+    return `${minutes}m`
+  }
+  if (hours < 24) {
+    return `${hours}h ${String(minutes % 60).padStart(2, '0')}m`
+  }
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`
+}

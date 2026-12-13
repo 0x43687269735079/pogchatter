@@ -882,16 +882,21 @@ describe('YouTubeSource degraded-chat surfacing', () => {
         basic_info: { is_live: true, channel_id: 'UC1' },
         livechat: { continuation: 'c0', is_replay: false }
       }
+      const chatPolls = vi
+        .fn()
+        .mockResolvedValueOnce(unhealthy)
+        .mockResolvedValueOnce(unhealthy)
+        .mockResolvedValueOnce(unhealthy)
+        .mockResolvedValue(chat([textAction]))
       const yt = {
         getInfo: vi.fn().mockResolvedValue(info),
         getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
         actions: {
-          execute: vi
-            .fn()
-            .mockResolvedValueOnce(unhealthy)
-            .mockResolvedValueOnce(unhealthy)
-            .mockResolvedValueOnce(unhealthy)
-            .mockResolvedValue(chat([textAction]))
+          // InnerTube answers per endpoint: the live-metadata poll gets its own (empty) response
+          // and must not consume the chat polls queued below.
+          execute: vi.fn((endpoint: string) =>
+            endpoint === '/updated_metadata' ? Promise.resolve({ data: {} }) : chatPolls()
+          )
         }
       }
       const source = new YouTubeSource(
@@ -1315,5 +1320,123 @@ describe('YouTubeSource channel URL resolution', () => {
     expect(source.status()).toEqual({ state: 'offline' })
 
     await source.disconnect()
+  })
+})
+
+describe('YouTubeSource live metadata', () => {
+  /** A `/updated_metadata` response in the captured shape (synthetic values). */
+  function metadata(viewers: string, likes: string, continuation = 'm1'): unknown {
+    return {
+      data: {
+        continuation: { timedContinuationData: { timeoutMs: 5000, continuation } },
+        actions: [
+          {
+            updateViewershipAction: {
+              viewCount: { videoViewCountRenderer: { originalViewCount: viewers, isLive: true } }
+            }
+          }
+        ],
+        frameworkUpdates: {
+          entityBatchUpdate: {
+            mutations: [{ payload: { likeCountEntity: { likeCountIfIndifferentNumber: likes } } }]
+          }
+        }
+      }
+    }
+  }
+
+  function liveSource(metadataResponses: () => Promise<unknown>): {
+    source: YouTubeSource
+    execute: ReturnType<typeof vi.fn>
+  } {
+    const execute = vi.fn((endpoint: string) =>
+      endpoint === '/updated_metadata' ? metadataResponses() : Promise.resolve(emptyChatResponse())
+    )
+    const yt = {
+      getInfo: vi.fn().mockResolvedValue(liveInfo()),
+      getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+      actions: { execute }
+    }
+    const source = new YouTubeSource(
+      'aaaaaaaaaaa',
+      () => Promise.resolve(yt as never),
+      idleFetch,
+      emotes,
+      auth
+    )
+    return { source, execute }
+  }
+
+  function metadataCalls(execute: ReturnType<typeof vi.fn>): unknown[] {
+    return execute.mock.calls.filter(([endpoint]) => endpoint === '/updated_metadata')
+  }
+
+  it('shows viewers and likes on the live status, then follows the continuation', async () => {
+    vi.useFakeTimers()
+    try {
+      const responses = vi
+        .fn()
+        .mockResolvedValueOnce(metadata('1500', '42', 'm1'))
+        .mockResolvedValue(metadata('1600', '45', 'm2'))
+      const { source, execute } = liveSource(responses)
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(source.status()).toEqual({ state: 'live', viewers: 1500, likes: 42 })
+      expect(metadataCalls(execute)[0]).toEqual([
+        '/updated_metadata',
+        { videoId: 'aaaaaaaaaaa', parse: false }
+      ])
+
+      await vi.advanceTimersByTimeAsync(34_000) // the 30s floor + at most 3s jitter
+      expect(source.status()).toEqual({ state: 'live', viewers: 1600, likes: 45 })
+      expect(metadataCalls(execute)[1]).toEqual([
+        '/updated_metadata',
+        { continuation: 'm1', parse: false }
+      ])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the last values and the live state when a poll fails, and starts over from the video', async () => {
+    vi.useFakeTimers()
+    try {
+      const responses = vi
+        .fn()
+        .mockResolvedValueOnce(metadata('1500', '42', 'm1'))
+        .mockRejectedValueOnce(new Error('HTTP 500'))
+        .mockResolvedValue(metadata('1700', '50', 'm3'))
+      const { source, execute } = liveSource(responses)
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(34_000) // second poll fails
+      expect(source.status()).toEqual({ state: 'live', viewers: 1500, likes: 42 })
+
+      await vi.advanceTimersByTimeAsync(60_000) // retry after the failure delay
+      expect(metadataCalls(execute)[2]).toEqual([
+        '/updated_metadata',
+        { videoId: 'aaaaaaaaaaa', parse: false }
+      ])
+      expect(source.status()).toEqual({ state: 'live', viewers: 1700, likes: 50 })
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops polling once disconnected', async () => {
+    vi.useFakeTimers()
+    try {
+      const { source, execute } = liveSource(() => Promise.resolve(metadata('10', '1')))
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      await source.disconnect()
+      const calls = metadataCalls(execute).length
+      await vi.advanceTimersByTimeAsync(300_000)
+      expect(metadataCalls(execute).length).toBe(calls)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -19,6 +19,8 @@ import { liveUrl } from '@main/sources/youtube/urls'
 import { emojiSendMap, toResolvedEmotes } from '@main/sources/youtube/youtubeEmoji'
 import { YouTubeSignaler } from '@main/sources/youtube/YouTubeSignaler'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
+import { parseUpdatedMetadata } from '@main/sources/youtube/updatedMetadata'
+import { buildLiveStatus } from '@main/sources/liveStatus'
 
 // The reverse-engineered push "signaler" drives a live chat's updates in real time, with
 // adaptive polling as the fallback. On by default; it's best-effort, so any failure just leaves the
@@ -42,9 +44,24 @@ const STATUS_FAILURE_THRESHOLD = 3
 // Consecutive status-poll failures double the next delay up to this cap, so a deleted or
 // unreachable video isn't hammered at the waiting-room cadence indefinitely.
 const STATUS_BACKOFF_MAX_MS = 60_000
+// Live viewers and likes (`/updated_metadata`): the watch page asks every ~5s, but one request per
+// live column every 30s (+ up to 3s jitter) is plenty for a status chip and keeps many columns
+// light; after a failure the next try waits a minute.
+const METADATA_POLL_MS = 30_000
+const METADATA_JITTER_MS = 3_000
+const METADATA_RETRY_MS = 60_000
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
 /** Longest description kept on a user-card profile; channel descriptions can run to pages. */
 const PROFILE_DESCRIPTION_MAX = 300
+
+/** What `/updated_metadata` said about one live video. */
+interface LiveMeta {
+  videoId: string
+  /** The token for the next request; absent to start again from the video id. */
+  continuation?: string
+  viewers?: number
+  likes?: number
+}
 
 /**
  * Reads a YouTube channel's (or a specific video's) live chat, wrapped in a
@@ -91,6 +108,9 @@ export class YouTubeSource extends BaseChatSource {
   #emojiSendMap = new Map<string, string>()
   #resolveTimer: ReturnType<typeof setTimeout> | undefined
   #statusTimer: ReturnType<typeof setTimeout> | undefined
+  #metadataTimer: ReturnType<typeof setTimeout> | undefined
+  /** The live broadcast's viewers and likes, for the video they were read for (see #pollMetadata). */
+  #liveMeta: LiveMeta | undefined
   #generation = 0
   /** Last stream-state, shown again once any stall clears. */
   #streamStatus: SourceStatus = { state: 'offline' }
@@ -339,6 +359,9 @@ export class YouTubeSource extends BaseChatSource {
     this.#streamStatus = status
     this.#statusStalled = false
     this.#refreshStatus()
+    if (status.state === 'live') {
+      this.#scheduleMetadata(this.#generation, 0)
+    }
   }
 
   /**
@@ -352,8 +375,17 @@ export class YouTubeSource extends BaseChatSource {
     } else if (this.#statusStalled) {
       this.setStatus({ state: 'error', message: 'Lost connection to YouTube — retrying' })
     } else {
-      this.setStatus(this.#withDegraded(this.#streamStatus))
+      this.setStatus(this.#withDegraded(this.#withLiveMeta(this.#streamStatus)))
     }
+  }
+
+  /** A live status with the current video's viewers and likes, when known. */
+  #withLiveMeta(status: SourceStatus): SourceStatus {
+    const meta = this.#liveMeta
+    if (status.state !== 'live' || meta === undefined || meta.videoId !== this.#videoId) {
+      return status
+    }
+    return buildLiveStatus({ viewers: meta.viewers, likes: meta.likes })
   }
 
   /**
@@ -905,6 +937,78 @@ export class YouTubeSource extends BaseChatSource {
     if (this.#statusTimer !== undefined) {
       clearTimeout(this.#statusTimer)
       this.#statusTimer = undefined
+    }
+    if (this.#metadataTimer !== undefined) {
+      clearTimeout(this.#metadataTimer)
+      this.#metadataTimer = undefined
+    }
+  }
+
+  #scheduleMetadata(generation: number, delay: number): void {
+    if (this.#isStale(generation) || this.#metadataTimer !== undefined) {
+      return
+    }
+    this.#metadataTimer = setTimeout(() => {
+      this.#metadataTimer = undefined
+      void this.#pollMetadata(generation)
+    }, delay)
+  }
+
+  /**
+   * Read the live broadcast's viewers, likes and title edits from `/updated_metadata` (see
+   * `updatedMetadata.ts`), through the same client the chat is read with, and reschedule. Runs only
+   * while the stream is live, one request at a time per source. The values belong to the video they
+   * were read for, so a new video starts empty. A failure keeps the last values, drops the
+   * continuation (the next request starts again from the video id) and waits longer; it never
+   * changes the stream state, the stall reporting or the end detection.
+   */
+  async #pollMetadata(generation: number): Promise<void> {
+    const videoId = this.#videoId
+    const yt = this.#yt
+    if (
+      this.#isStale(generation) ||
+      this.#streamStatus.state !== 'live' ||
+      videoId === undefined ||
+      yt === undefined
+    ) {
+      return
+    }
+    const meta: LiveMeta = this.#liveMeta?.videoId === videoId ? this.#liveMeta : { videoId }
+    const request =
+      meta.continuation === undefined ? { videoId } : { continuation: meta.continuation }
+    let delay = METADATA_RETRY_MS
+    try {
+      const response = await yt.actions.execute('/updated_metadata', { ...request, parse: false })
+      if (this.#isStale(generation) || this.#videoId !== videoId) {
+        return
+      }
+      const update = parseUpdatedMetadata(response.data)
+      // A response that leaves a value out keeps the last one read for this video.
+      const next: LiveMeta = { videoId }
+      const viewers = update.viewers ?? meta.viewers
+      const likes = update.likes ?? meta.likes
+      if (update.continuation !== undefined) {
+        next.continuation = update.continuation
+      }
+      if (viewers !== undefined) {
+        next.viewers = viewers
+      }
+      if (likes !== undefined) {
+        next.likes = likes
+      }
+      this.#liveMeta = next
+      this.#updateTitle(update.title)
+      this.#refreshStatus()
+      delay = Math.max(update.timeoutMs ?? 0, METADATA_POLL_MS) + Math.random() * METADATA_JITTER_MS
+    } catch {
+      if (this.#isStale(generation)) {
+        return
+      }
+      const { continuation: _dropped, ...kept } = meta
+      this.#liveMeta = kept
+    }
+    if (this.#streamStatus.state === 'live') {
+      this.#scheduleMetadata(generation, delay)
     }
   }
 }

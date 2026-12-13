@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react'
 import { MessageRow } from '@renderer/components/MessageRow'
 import type { HistoryGroup } from '@renderer/userHistoryView'
-import type { UserHistory } from '@renderer/useUserHistory'
+import type { HistoryScopeKind, UserHistory } from '@renderer/useUserHistory'
 
 /** "May 3, 2026" — a logged stream's day, in the reader's locale. */
 function streamDay(group: HistoryGroup): string {
@@ -15,9 +15,20 @@ function streamDay(group: HistoryGroup): string {
       })
 }
 
+const SCOPE_LABEL: Record<HistoryScopeKind, string> = {
+  channel: 'this chat',
+  all: 'all chats'
+}
+
+const SCOPE_TITLE: Record<HistoryScopeKind, string> = {
+  channel: 'Search the chat logs on this computer for this account’s messages in this chat',
+  all: 'Search the chat logs on this computer for this account’s messages in every logged chat'
+}
+
 /**
- * The user card's control for the chat-log search: a button that loads (or reloads, or cancels)
- * it, the progress while it runs, and one line on what it found or why it failed.
+ * The user card's controls for the chat-log search: one button per scope — this chat (the default)
+ * or every logged chat of the platform — that loads or reloads it, a cancel while one runs, the
+ * progress, and one line on what it found (named by scope) or why it failed.
  */
 export function UserHistoryControls({
   history,
@@ -28,28 +39,41 @@ export function UserHistoryControls({
   status: string | undefined
 }): ReactElement {
   const { state } = history
+  const scope = state.status === 'idle' ? undefined : state.scope
   const progress = state.status === 'loading' ? state.progress : undefined
   const percent =
     progress !== undefined && progress.bytesTotal > 0
       ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
       : undefined
+  const button = (kind: HistoryScopeKind): ReactElement => {
+    const running = state.status === 'loading' && scope === kind
+    const shown = state.status === 'done' && scope === kind
+    return (
+      <button
+        key={kind}
+        type="button"
+        className={kind === 'channel' ? 'pc-mbtn pri' : 'pc-mbtn'}
+        title={running ? 'Stop the search' : SCOPE_TITLE[kind]}
+        onClick={() => {
+          if (running) {
+            history.cancel()
+          } else {
+            history.load(kind)
+          }
+        }}
+      >
+        {running ? 'cancel' : `${shown ? '⟳ reload' : '🗎 load'} ${SCOPE_LABEL[kind]}`}
+      </button>
+    )
+  }
   return (
     <div className="pc-ua-logs">
-      <button
-        type="button"
-        className="pc-mbtn"
-        title="Search the chat logs on this computer for every message from this account"
-        onClick={state.status === 'loading' ? history.cancel : history.load}
-      >
-        {state.status === 'loading'
-          ? 'cancel'
-          : state.status === 'done'
-            ? '⟳ reload logged history'
-            : '🗎 load logged history'}
-      </button>
+      {button('channel')}
+      {button('all')}
       {state.status === 'loading' ? (
         <span className="pc-ua-logstatus">
-          searching logs{percent !== undefined ? ` · ${percent}%` : '…'}
+          searching {SCOPE_LABEL[state.scope]}
+          {percent !== undefined ? ` · ${percent}%` : '…'}
           {progress !== undefined
             ? ` · ${progress.filesDone.toLocaleString()} of ${progress.filesTotal.toLocaleString()} files`
             : ''}
@@ -58,7 +82,11 @@ export function UserHistoryControls({
       {state.status === 'error' ? (
         <span className="pc-ua-logstatus err">could not search the logs: {state.error}</span>
       ) : null}
-      {status !== undefined ? <span className="pc-ua-logstatus">{status}</span> : null}
+      {status !== undefined && scope !== undefined ? (
+        <span className="pc-ua-logstatus">
+          <b>{SCOPE_LABEL[scope]}</b> · {status}
+        </span>
+      ) : null}
     </div>
   )
 }
@@ -79,11 +107,14 @@ export function UserHistoryRows({
   if (groups.length === 0) {
     return null
   }
+  // Streams from several chats (an all-chats search) say whose chat each one was.
+  const showOwner = new Set(groups.map((group) => group.stream.owner)).size > 1
   return (
     <>
       {groups.map((group) => (
         <div key={group.stream.id} className="pc-ua-loggroup">
           <div className="pc-ua-modhead" title={group.stream.id}>
+            {showOwner ? `${group.stream.owner} · ` : ''}
             {group.stream.title ?? group.stream.streamKey} · {streamDay(group)}
           </div>
           {group.rows.map((message) => (

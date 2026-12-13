@@ -57,6 +57,8 @@ export interface ScanOptions {
   userId: string
   /** Rows to return at most: the newest. */
   cap: number
+  /** Only these owner directories (one chat's streams); every owner when absent. */
+  owners?: ReadonlySet<string>
   onProgress: (progress: ScanProgress) => void
   /** Polled between chunks; true stops the scan with a `cancelled` result. */
   cancelled: () => boolean
@@ -77,16 +79,25 @@ export type ScanResult =
  * that can't be listed or measured (one rotated or deleted meanwhile) is reported in `failures`
  * and the rest still listed.
  *
+ * With `only`, owner directories are kept by exact name from that listing, so a name never becomes
+ * part of a path unless the directory exists, and one that doesn't is simply not there (no
+ * failure): a chat that has logged nothing yet has an empty history.
+ *
  * Args:
  *   dir: The chat-log directory.
  *   platform: The platform whose subtree to list.
+ *   only: The owner directory names to keep; every owner when absent.
  */
-export async function listLogFiles(dir: string, platform: Platform): Promise<LogListing> {
+export async function listLogFiles(
+  dir: string,
+  platform: Platform,
+  only?: ReadonlySet<string>
+): Promise<LogListing> {
   const root = join(dir, platform)
   let owners: string[]
   try {
     owners = (await readdir(root, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() && (only === undefined || only.has(entry.name)))
       .map((entry) => entry.name)
   } catch (error) {
     if (isCode(error, 'ENOENT')) {
@@ -129,7 +140,8 @@ async function listOwner(
 }
 
 /**
- * Find one account's messages in the logs of its platform, across every streamer and stream.
+ * Find one account's messages in the logs of its platform: across every streamer and stream, or
+ * only the owner directories in `options.owners` (one chat's streams).
  *
  * Runs off the main process (see `userHistoryWorker.ts`). Each file is read in chunks; a line is
  * parsed only when its bytes contain the account's `"uid":"<id>"` or a line kind, so the cost of
@@ -143,7 +155,7 @@ async function listOwner(
 export async function scanUserHistory(options: ScanOptions): Promise<ScanResult> {
   let listing: LogListing
   try {
-    listing = await listLogFiles(options.dir, options.platform)
+    listing = await listLogFiles(options.dir, options.platform, options.owners)
   } catch (error) {
     return { ok: false, error: `Could not list the chat logs: ${errorText(error)}` }
   }

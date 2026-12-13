@@ -27,6 +27,7 @@ import { AutoMod } from '@main/AutoMod'
 import { EventBatcher } from '@main/Batcher'
 import { StreamLogger } from '@main/chatLog/StreamLogger'
 import { UserHistorySearch } from '@main/chatLog/UserHistorySearch'
+import { historyOwners } from '@main/chatLog/historyScope'
 // `?modulePath` resolves to the built worker bundle's path string (declared in assets.d.ts), not
 // to the module's own exports, which the import rule inspects.
 // oxlint-disable-next-line import/default
@@ -865,8 +866,19 @@ void app
       broadcastAuth,
       backlogSnapshot: () => backlog.snapshot(),
       chatterStats: chatterStatsFor,
-      searchUserHistory: (platform, userId, requestId) =>
-        userHistory.search(effectiveLogDir(), platform, userId, requestId),
+      searchUserHistory: (platform, userId, requestId, scope) =>
+        userHistory.search(
+          effectiveLogDir(),
+          platform,
+          userId,
+          requestId,
+          scope.kind === 'all'
+            ? undefined
+            : historyOwners(platform, scope.channelId, {
+                creatorIdOf: (channelId) => sourceManager.creatorIdOf(channelId),
+                channels: () => configStore?.channels() ?? []
+              })
+        ),
       cancelUserHistory: () => {
         userHistory.cancel()
       },

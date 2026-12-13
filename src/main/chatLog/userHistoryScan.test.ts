@@ -185,6 +185,35 @@ describe('scanUserHistory', () => {
     expect(result.filesScanned).toBe(2)
   })
 
+  it("scoped to one chat's owners, reads only that creator's streams", async () => {
+    await writeSession()
+    const result = ok(await scanUserHistory(options({ owners: new Set([CREATOR_A]) })))
+    expect(result.rows.map((row) => row.message.id)).toEqual(['a1-1', 'a1-2', 'held-1', 'a1-emote'])
+    expect(result.streams.map((stream) => stream.owner)).toEqual([CREATOR_A])
+    expect(result.filesScanned).toBe(1)
+    expect(result.failures).toEqual([])
+  })
+
+  it('scoped to an owner that has logged nothing, finds nothing and reports no failure', async () => {
+    await writeSession()
+    const result = ok(await scanUserHistory(options({ owners: new Set(['@nobodyyet']) })))
+    expect(result.rows).toEqual([])
+    expect(result.total).toBe(0)
+    expect(result.filesScanned).toBe(0)
+    expect(result.failures).toEqual([])
+  })
+
+  it('lists only the named owner directories, never a path built from a name', async () => {
+    await writeSession()
+    const scoped = await listLogFiles(dir, 'youtube', new Set([CREATOR_B, '..', '../youtube']))
+    expect(scoped.files.map((file) => file.relative.split('/')[1])).toEqual([CREATOR_B])
+    expect(scoped.failures).toEqual([])
+    const all = await listLogFiles(dir, 'youtube')
+    expect(new Set(all.files.map((file) => file.relative.split('/')[1]))).toEqual(
+      new Set([CREATOR_A, CREATOR_B])
+    )
+  })
+
   it('names each stream from its header, and links every row to one', async () => {
     await writeSession()
     const result = ok(await scanUserHistory(options()))

@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import { type DonationsSnapshot, DONATION_RETENTION } from '@shared/donations'
 import type { ChatterStatsResult } from '@shared/chatterStats'
-import type { UserHistoryResult } from '@shared/userHistory'
+import type { UserHistoryResult, UserHistoryScope } from '@shared/userHistory'
 import {
   type AddStreamsResult,
   type AppSettings,
@@ -29,6 +29,7 @@ import type { AuthStore } from '@main/auth/AuthStore'
 import type { EmoteEngine } from '@main/emotes/EmoteEngine'
 import { isTrustedRendererUrl } from '@main/net/origin'
 import { isPlatform } from '@main/sources/channelId'
+import { parseHistoryScope } from '@main/chatLog/historyScope'
 import type { TwitchAuthManager } from '@main/sources/twitch/TwitchAuthManager'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 
@@ -68,7 +69,8 @@ export interface IpcDeps {
   searchUserHistory(
     platform: Platform,
     userId: string,
-    requestId: number
+    requestId: number,
+    scope: UserHistoryScope
   ): Promise<UserHistoryResult>
   /** Stop the user-history search in flight, if any. */
   cancelUserHistory(): void
@@ -139,14 +141,15 @@ export function registerIpc(deps: IpcDeps): void {
   })
   handle(
     'chat:searchUserHistory',
-    (_event, platform, userId, requestId): Promise<UserHistoryResult> => {
+    (_event, platform, userId, requestId, scope): Promise<UserHistoryResult> => {
       // An account id is short (Twitch: digits, YouTube: UC + 22); anything else is refused unseen.
       const validUser = typeof userId === 'string' && /^[\w-]{1,64}$/u.test(userId)
       const validId = Number.isSafeInteger(requestId) && (requestId as number) > 0
-      if (!isPlatform(platform) || !validUser || !validId) {
+      const validScope = isPlatform(platform) ? parseHistoryScope(platform, scope) : undefined
+      if (!isPlatform(platform) || !validUser || !validId || validScope === undefined) {
         return Promise.resolve({ ok: false, requestId: 0, error: 'Invalid request' })
       }
-      return deps.searchUserHistory(platform, userId, requestId as number)
+      return deps.searchUserHistory(platform, userId, requestId as number, validScope)
     }
   )
   handle('chat:cancelUserHistory', () => {

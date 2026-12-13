@@ -25,7 +25,7 @@ import type {
 } from '@shared/model'
 import type { DonationsSnapshot } from '@shared/donations'
 import type { ChatterStatsResult } from '@shared/chatterStats'
-import type { UserHistoryProgress, UserHistoryResult } from '@shared/userHistory'
+import type { UserHistoryProgress, UserHistoryResult, UserHistoryScope } from '@shared/userHistory'
 import { createEventBuffer } from '@preload/eventBuffer'
 
 // Listen from preload time, not first subscription: main starts pushing batches the moment its
@@ -52,13 +52,15 @@ const api: ChatApi = {
   searchUserHistory(
     platform: Platform,
     userId: string,
-    requestId: number
+    requestId: number,
+    scope: UserHistoryScope
   ): Promise<UserHistoryResult> {
     return ipcRenderer.invoke(
       'chat:searchUserHistory',
       platform,
       userId,
-      requestId
+      requestId,
+      scope
     ) as Promise<UserHistoryResult>
   },
   cancelUserHistory(): Promise<void> {

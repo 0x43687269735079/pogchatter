@@ -114,6 +114,15 @@ describe('historyStatus', () => {
     )
   })
 
+  it('says a chat has no logs yet when only that chat was searched', () => {
+    expect(historyStatus(found([], { filesScanned: 0 }), true, 'channel')).toBe(
+      'No chat logs of this chat yet'
+    )
+    expect(historyStatus(found([], { filesScanned: 0 }), false, 'channel')).toContain(
+      'Chat logging is off'
+    )
+  })
+
   it('says how many files were searched when the user never appears', () => {
     expect(historyStatus(found([], { filesScanned: 12 }), true)).toBe(
       'No logged messages in 12 log files'

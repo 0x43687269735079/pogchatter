@@ -1,5 +1,11 @@
 import type { ChatMessage, Platform } from '@shared/model'
 
+/**
+ * Which logs a user-history search reads: the streams of one chat (`channelId`, a column id), or
+ * every logged chat of the account's platform.
+ */
+export type UserHistoryScope = { kind: 'channel'; channelId: string } | { kind: 'all' }
+
 /** At most this many of a user's logged messages are returned: the newest ones. */
 export const USER_HISTORY_CAP = 2000
 

@@ -8,7 +8,7 @@
 // compile time and never exists at runtime.
 import type { Donation, DonationsSnapshot, RateTable } from '@shared/donations'
 import type { ChatterStatsResult } from '@shared/chatterStats'
-import type { UserHistoryProgress, UserHistoryResult } from '@shared/userHistory'
+import type { UserHistoryProgress, UserHistoryResult, UserHistoryScope } from '@shared/userHistory'
 
 export type Platform = 'twitch' | 'youtube'
 
@@ -784,14 +784,16 @@ export interface ChatApi {
   /** Chatter statistics for the YouTube creator a column belongs to (see `ChatterStats`). */
   getChatterStats(channelId: string): Promise<ChatterStatsResult>
   /**
-   * Search the local chat logs for one account's messages, across every logged stream of its
-   * platform. Cancels any search already running (it resolves as cancelled). Never rejects.
-   * `requestId` (a positive integer the caller picks, new per search) tags its progress and result.
+   * Search the local chat logs for one account's messages: in one chat's streams, or across every
+   * logged stream of its platform (`scope`). Cancels any search already running (it resolves as
+   * cancelled). Never rejects. `requestId` (a positive integer the caller picks, new per search)
+   * tags its progress and result.
    */
   searchUserHistory(
     platform: Platform,
     userId: string,
-    requestId: number
+    requestId: number,
+    scope: UserHistoryScope
   ): Promise<UserHistoryResult>
   /** Stop the running user-history search, if any. */
   cancelUserHistory(): Promise<void>

@@ -9,6 +9,8 @@ export interface UserHistoryRequest {
   platform: Platform
   userId: string
   cap: number
+  /** Owner directories to search (one chat's streams); every owner when absent. */
+  owners?: readonly string[]
 }
 
 /**
@@ -16,12 +18,13 @@ export interface UserHistoryRequest {
  * chat on the main process. One request per worker; the thread is terminated to cancel it.
  */
 parentPort?.once('message', (request: UserHistoryRequest) => {
-  const { requestId, dir, platform, userId, cap } = request
+  const { requestId, dir, platform, userId, cap, owners } = request
   void scanUserHistory({
     dir,
     platform,
     userId,
     cap,
+    ...(owners === undefined ? {} : { owners: new Set(owners) }),
     onProgress: (progress) => {
       parentPort?.postMessage({ kind: 'progress', progress: { requestId, ...progress } })
     },

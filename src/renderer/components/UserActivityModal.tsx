@@ -73,8 +73,8 @@ export function UserActivityModal({
   const [menu, setMenu] = useState<ContextMenuState | undefined>(undefined)
   const [profile, setProfile] = useState<UserProfile | undefined>(undefined)
   const [modActivity, setModActivity] = useState<UserModerationActivity | undefined>(undefined)
-  // The chat-log search, run only when the button asks (it reads every log of the platform).
-  const history = useUserHistory(platform, author.id)
+  // The chat-log search, run only when a button asks: this chat's logs, or every chat's.
+  const history = useUserHistory(platform, author.id, channelId)
   const found = shownResult(history.state)
 
   // Show the latest activity on open, and keep following it as new lines arrive while pinned. Also
@@ -214,7 +214,11 @@ export function UserActivityModal({
       ) : null}
       <UserHistoryControls
         history={history}
-        status={found === undefined ? undefined : historyStatus(found, loggingEnabled)}
+        status={
+          found === undefined || history.state.status === 'idle'
+            ? undefined
+            : historyStatus(found, loggingEnabled, history.state.scope)
+        }
       />
       {/* One scroll for potentially years of history: the logged, server and session lists share the
           body, so its content-visibility keeps a long list cheap and no list is boxed in. */}

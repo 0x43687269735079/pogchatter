@@ -177,14 +177,6 @@ interface MessageRowProps {
 }
 
 /**
- * A YouTube automod "held for review" message: a compact card with the review header, the message,
- * and YouTube's Show / keep-Hidden review buttons. Both decisions are reversible, so they run on a
- * single click. Per-author moderation (remove/timeout/hide) isn't repeated here — right-click (or the
- * ⋮ menu) opens the standard moderation menu for the author. Manages its own busy/error state, so
- * it's a component rather than an inline branch of MessageRow (which can't hold hooks past its early
- * returns).
- */
-/**
  * The markers a moderator reviews by, shown on every kind of row with an author: a moderator note
  * on the author (✎), and a flag for review (⚑) with why — a watchlist term or a new account.
  */
@@ -219,6 +211,14 @@ function flagTitle(message: ChatMessage): string {
   return reasons.length === 0 ? 'Flagged for review' : `Flagged for review: ${reasons.join('; ')}`
 }
 
+/**
+ * A YouTube automod "held for review" message: a compact card with the review header, the message,
+ * and YouTube's Show / keep-Hidden review buttons. Both decisions are reversible, so they run on a
+ * single click. Per-author moderation (remove/timeout/hide) isn't repeated here — right-click (or the
+ * ⋮ menu) opens the standard moderation menu for the author. Manages its own busy/error state, so
+ * it's a component rather than an inline branch of MessageRow (which can't hold hooks past its early
+ * returns).
+ */
 function HeldCard({
   message,
   palette,

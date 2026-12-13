@@ -94,12 +94,12 @@ function ChatterTable({
                 onRowMenu(chatter, event.clientX, event.clientY)
               }}
             >
-              <td title={chatter.id}>
+              <td>
                 {/* A button, so the card opens from the keyboard too (Tab, Enter). */}
                 <button
                   type="button"
                   className="pc-cs-name"
-                  title={`Open ${chatter.name}'s user card`}
+                  title={`Open ${chatter.name}'s user card (${chatter.id})`}
                   onClick={() => {
                     onOpen(chatter)
                   }}

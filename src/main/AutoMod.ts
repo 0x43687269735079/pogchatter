@@ -39,7 +39,7 @@ export interface AutoModDeps {
   /** The current account-age settings (read per message); absent = no account-age flagging. */
   accountAge?: () => AccountAgeSettings
   /** Where account creation times come from; absent = no account-age flagging. */
-  ages?: Pick<AccountAgeResolver, 'lookup'>
+  ages?: Pick<AccountAgeResolver, 'lookup' | 'cancelQueued'>
   /** Whether a column is still open (an age lookup can outlast it). Absent = always. */
   hasChannel?: (channelId: string) => boolean
 }
@@ -63,6 +63,15 @@ function eligible(message: ChatMessage): boolean {
     roles.staff === true ||
     message.menuToken === undefined
   )
+}
+
+/** Delete every entry of `map` whose key matches. */
+function deleteWhere(map: Map<string, unknown>, matches: (key: string) => boolean): void {
+  for (const key of map.keys()) {
+    if (matches(key)) {
+      map.delete(key)
+    }
+  }
 }
 
 /** "1 day", "7 days". */
@@ -163,11 +172,21 @@ export class AutoMod {
   #actionTimes: number[] = []
   #capNoticed = false
   #noticeCount = 0
-  /** Authors flagged as new accounts, `channelId|authorId` → their creation window. */
+  /**
+   * Authors flagged as new accounts, `channelId|authorId` → their creation window. Least recently
+   * read first, so the cap drops the authors who stopped chatting, not the ones still talking.
+   */
   readonly #ageFlags = new Map<string, CreationWindow>()
-  /** Age lookups in flight, `channelId|authorId` (separate from pre-ban's #pending). */
-  readonly #ageLookups = new Set<string>()
-  /** "Couldn't check" notices already given, `channelId|reason`; cleared on settings or login change. */
+  /**
+   * Age lookups in flight, `channelId|authorId` → the lookup's own token (separate from pre-ban's
+   * #pending). Revoking the entry (column closed, login changed, flagging switched off) frees the
+   * author for a fresh lookup and makes the old one's answer count for nothing.
+   */
+  readonly #ageLookups = new Map<string, object>()
+  /**
+   * "Couldn't check" notices already given, `channelId|reason`; cleared when flagging is switched
+   * off, the platform's login changes or the column closes.
+   */
   readonly #ageNoticed = new Set<string>()
   /** The newest message timestamp seen per chat, the freshness reference for age flagging. */
   readonly #newest = new Map<string, number>()
@@ -194,11 +213,39 @@ export class AutoMod {
         this.#noPermsNoticed.delete(channelId)
       }
     }
+    // Lookups made as the previous login answer for nothing; the author's next message asks again.
+    deleteWhere(this.#ageLookups, (key) => key.startsWith(`${platform}:`))
     for (const notice of this.#ageNoticed) {
       if (notice.startsWith(`${platform}:`)) {
         this.#ageNoticed.delete(notice)
       }
     }
+  }
+
+  /**
+   * The account-age settings were saved: switching flagging off forgets every flag, notice and
+   * pending lookup now, and drops the lookups still queued, rather than on the next message.
+   */
+  applyAccountAge(): void {
+    this.#syncAge()
+  }
+
+  /**
+   * The open columns changed: forget the age-flagging state of every column not in `open` (flags,
+   * notices, pending lookups, freshness reference), so a column reopened under the same id starts
+   * afresh and a lookup made for the closed one answers for nothing.
+   */
+  retainChannels(open: readonly string[]): void {
+    const kept = new Set(open)
+    const closed = (key: string): boolean => !kept.has(key.slice(0, key.indexOf('|')))
+    deleteWhere(this.#ageFlags, closed)
+    deleteWhere(this.#ageLookups, closed)
+    for (const notice of this.#ageNoticed) {
+      if (closed(notice)) {
+        this.#ageNoticed.delete(notice)
+      }
+    }
+    deleteWhere(this.#newest, (channelId) => !kept.has(channelId))
   }
 
   /**
@@ -303,20 +350,26 @@ export class AutoMod {
     if (settings === undefined || created === undefined) {
       return undefined
     }
+    this.#ageFlags.delete(key)
     if (ageVerdict(created, settings.underDays, Date.now()) !== 'younger') {
-      this.#ageFlags.delete(key)
       return undefined
     }
+    this.#ageFlags.set(key, created)
     return `account under ${days(settings.underDays)} old`
   }
 
-  /** The current age settings when flagging is on; switching it off forgets every flag and notice. */
+  /**
+   * The current age settings when flagging is on. Switching it off forgets every flag, notice and
+   * pending lookup, and drops the resolver's queued lookups.
+   */
   #syncAge(): AccountAgeSettings | undefined {
     const settings = this.#deps.accountAge?.()
     const on = settings?.enabled === true && this.#deps.ages !== undefined
     if (!on && this.#ageWasOn) {
       this.#ageFlags.clear()
       this.#ageNoticed.clear()
+      this.#ageLookups.clear()
+      this.#deps.ages?.cancelQueued()
     }
     this.#ageWasOn = on
     return on ? settings : undefined
@@ -340,21 +393,28 @@ export class AutoMod {
     if (this.#ageFlags.has(key) || this.#ageLookups.has(key)) {
       return Promise.resolve()
     }
-    this.#ageLookups.add(key)
-    return this.#ageLookup(channelId, message, key, ages)
+    const token = {}
+    this.#ageLookups.set(key, token)
+    return this.#ageLookup(channelId, message, { key, token }, ages)
   }
 
   async #ageLookup(
     channelId: string,
     message: ChatMessage,
-    key: string,
+    { key, token }: { key: string; token: object },
     ages: Pick<AccountAgeResolver, 'lookup'>
   ): Promise<void> {
     try {
       const lookup = await ages.lookup(message.platform, channelId, message.author.id)
-      // Settings or the chat may have changed while the lookup ran: decide on how things are now.
+      // Settings, the login or the chat may have changed while the lookup ran (each of which
+      // revokes its token), or pre-ban may have acted on the author: decide on how things are now.
       const settings = this.#syncAge()
-      if (settings === undefined || this.#deps.hasChannel?.(channelId) === false) {
+      if (
+        settings === undefined ||
+        this.#ageLookups.get(key) !== token ||
+        this.#deps.hasChannel?.(channelId) === false ||
+        this.#actioned.has(key)
+      ) {
         return
       }
       if (!lookup.ok) {
@@ -380,7 +440,9 @@ export class AutoMod {
         message: { ...message, flagged: true, flagReason: reason }
       })
     } finally {
-      this.#ageLookups.delete(key)
+      if (this.#ageLookups.get(key) === token) {
+        this.#ageLookups.delete(key)
+      }
     }
   }
 

@@ -102,6 +102,8 @@ export interface IpcDeps {
   applyChatLog(settings: ChatLogSettings): void
   /** Hold or release the macOS keep-awake power assertion per the setting. */
   applyKeepAwake(enabled: boolean): void
+  /** Act on saved account-age settings now (switching flagging off drops its state and queue). */
+  applyAccountAge(): void
   /** Apply the spelling setting to the app's default session's spell-checker. */
   applySpelling(value: AppSettings['spelling']): void
   /** (Re)open or close the raw wire-level log from settings. */
@@ -442,6 +444,9 @@ export function registerIpc(deps: IpcDeps): void {
     const merged = configStore.setSettings(patch as Partial<AppSettings>)
     deps.applyChatLog(merged.chatLog)
     deps.applyKeepAwake(merged.keepAwake)
+    if ('accountAge' in patch) {
+      deps.applyAccountAge()
+    }
     if ('emoteProviders' in patch) {
       // Drop/re-fetch third-party emotes and stop/restart the 7TV socket to match the toggles.
       void deps.getEmoteEngine()?.applyProviderSettings()

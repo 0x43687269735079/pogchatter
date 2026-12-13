@@ -818,6 +818,9 @@ void app
         if (event.kind === 'message') {
           void autoMod?.onMessage(event.channelId, event.message)
         }
+        if (event.kind === 'channels') {
+          autoMod?.retainChannels(event.channels.map((channel) => channel.id))
+        }
       },
       // A following column (e.g. a @handle) rolled onto a video that's also open as a standalone
       // column; drop the standalone one (view + persisted config) so the chat isn't duplicated.
@@ -960,6 +963,7 @@ void app
       twitchLoginResult: () => twitchLoginCompletion,
       applyChatLog,
       applyKeepAwake,
+      applyAccountAge: () => autoMod?.applyAccountAge(),
       applySpelling: applySpellingSetting,
       applyRawLog,
       defaultLogDir,

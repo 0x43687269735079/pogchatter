@@ -350,6 +350,7 @@ describe('AutoMod — account-age flagging', () => {
     age: AccountAgeSettings
     preban: PrebanSettings
     lookup: ReturnType<typeof vi.fn>
+    cancelQueued: ReturnType<typeof vi.fn>
     actions: ReturnType<typeof vi.fn>
     run: ReturnType<typeof vi.fn>
     emitted: ChatEvent[]
@@ -363,7 +364,8 @@ describe('AutoMod — account-age flagging', () => {
   ): AgeHarness {
     const age: AccountAgeSettings = { enabled: true, underDays: 7, ...over }
     const preban: PrebanSettings = { enabled: false, dryRun: false, rules: [] }
-    const lookup = vi.fn(async () => answer)
+    const lookup = vi.fn(async (): Promise<AgeLookup> => answer)
+    const cancelQueued = vi.fn()
     const actions = vi.fn().mockResolvedValue([BAN])
     const run = vi.fn().mockResolvedValue(undefined)
     const emitted: ChatEvent[] = []
@@ -371,13 +373,13 @@ describe('AutoMod — account-age flagging', () => {
     const mod = new AutoMod({
       settings: () => preban,
       accountAge: () => age,
-      ages: { lookup },
+      ages: { lookup, cancelQueued },
       hasChannel: (channelId) => open.has(channelId),
       getMessageActions: actions,
       runMessageAction: run,
       emit: (event) => emitted.push(event)
     })
-    return { mod, age, preban, lookup, actions, run, emitted, open }
+    return { mod, age, preban, lookup, cancelQueued, actions, run, emitted, open }
   }
 
   function fresh(over: Parameters<typeof message>[0] = {}): ChatMessage {
@@ -444,6 +446,121 @@ describe('AutoMod — account-age flagging', () => {
     expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBe('account under 1 day old')
     vi.setSystemTime(NOW + 2 * DAY)
     expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
+  })
+
+  /** Makes the next lookup wait until the returned function is called with its answer. */
+  function holdNextLookup(h: AgeHarness): (answer: AgeLookup) => void {
+    let release: (answer: AgeLookup) => void = () => {}
+    h.lookup.mockImplementationOnce(
+      () =>
+        new Promise<AgeLookup>((resolve) => {
+          release = resolve
+        })
+    )
+    return (answer) => release(answer)
+  }
+
+  it('forgets flags and drops queued lookups as soon as it is switched off', async () => {
+    const h = ageHarness()
+    await h.mod.onMessage('twitch:chan', fresh())
+    // Off and on again with no chat in between: the off transition must still be seen.
+    h.age.enabled = false
+    h.mod.applyAccountAge()
+    h.age.enabled = true
+    h.mod.applyAccountAge()
+    expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
+    expect(h.cancelQueued).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a lookup that finishes after it was switched off', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const pending = h.mod.onMessage('twitch:chan', fresh())
+    h.age.enabled = false
+    h.mod.applyAccountAge()
+    h.age.enabled = true
+    h.mod.applyAccountAge()
+    release(YOUNG)
+    await pending
+    expect(flags(h)).toEqual([])
+  })
+
+  it('gives a reopened column a fresh lookup, and ignores the closed one’s', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const old = h.mod.onMessage('twitch:chan', fresh())
+    h.mod.retainChannels([])
+    h.mod.retainChannels(['twitch:chan'])
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'after-reopen' }))
+    expect(h.lookup).toHaveBeenCalledTimes(2)
+    release(YOUNG)
+    await old
+    // One flag, from the reopened column's own lookup.
+    expect(flags(h)).toHaveLength(1)
+    expect(flags(h)[0]).toMatchObject({ message: { id: 'after-reopen' } })
+  })
+
+  it('measures a reopened column’s freshness from its own messages', async () => {
+    const h = ageHarness({ ok: false, reason: 'not-found' })
+    await h.mod.onMessage('twitch:chan', {
+      ...fresh({ id: 'ahead' }),
+      timestamp: NOW + 10 * 60_000
+    })
+    h.mod.retainChannels([])
+    h.mod.retainChannels(['twitch:chan'])
+    await h.mod.onMessage(
+      'twitch:chan',
+      fresh({ id: 'now', author: { ...fresh().author, id: '77' } })
+    )
+    expect(h.lookup).toHaveBeenCalledWith('twitch', 'twitch:chan', '77')
+  })
+
+  it('looks an author up afresh after a login change on that platform', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const old = h.mod.onMessage('twitch:chan', fresh())
+    h.mod.resetPermanentFailures('twitch')
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'after-login' }))
+    expect(h.lookup).toHaveBeenCalledTimes(2)
+    release(YOUNG)
+    await old
+    expect(flags(h)).toHaveLength(1)
+    expect(flags(h)[0]).toMatchObject({ message: { id: 'after-login' } })
+  })
+
+  it('does not flag an author that pre-ban acted on while the lookup ran', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const pending = h.mod.onMessage('twitch:chan', fresh())
+    h.preban.enabled = true
+    h.preban.rules = [{ pattern: 'baduser', isRegex: false }]
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'banned-line' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+    release(YOUNG)
+    await pending
+    expect(flags(h)).toEqual([])
+  })
+
+  it('keeps an author who is still chatting when the flag memory is full', async () => {
+    const h = ageHarness()
+    await h.mod.onMessage('twitch:chan', fresh())
+    const others = (from: number, count: number): Promise<void[]> =>
+      Promise.all(
+        Array.from({ length: count }, (_, i) =>
+          h.mod.onMessage(
+            'twitch:chan',
+            fresh({ id: `o${from + i}`, author: { ...fresh().author, id: `o${from + i}` } })
+          )
+        )
+      )
+    await others(0, 9_999)
+    // The author speaks again: their flag is read for the new line.
+    expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBe('account under 7 days old')
+    await others(9_999, 1)
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'still-here' }))
+    expect(
+      flags(h).filter((event) => event.kind === 'authorFlag' && event.authorId === '4242')
+    ).toHaveLength(1)
   })
 
   it('forgets flags when switched off', async () => {

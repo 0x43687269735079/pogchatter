@@ -479,6 +479,19 @@ describe('AutoMod — account-age flagging', () => {
     ).toHaveLength(2)
   })
 
+  it('asks to sign in to the platform the chat is on', async () => {
+    const h = ageHarness({ ok: false, reason: 'logged-out' })
+    h.open.add('youtube:chan')
+    await h.mod.onMessage(
+      'youtube:chan',
+      fresh({ platform: 'youtube', author: { ...fresh().author, id: 'UCaaaaaaaaaaaaaaaaaaaaaa' } })
+    )
+    const texts = noticeTexts(h.emitted).filter((text) => text.includes('account-age flagging'))
+    expect(texts).toHaveLength(1)
+    expect(texts[0]).toContain('sign in to YouTube')
+    expect(texts[0]).not.toContain('moderates')
+  })
+
   it('leaves out staff, moderators, the broadcaster, history and the YouTube snapshot', async () => {
     const h = ageHarness()
     const roles = { broadcaster: false, moderator: false }

@@ -282,6 +282,21 @@ function applySetCookies(jar: Map<string, string>, setCookies: string[]): string
   return changed
 }
 
+/** How a channel-activity panel read ended; see {@link YouTubeAuthManager.readChannelActivity}. */
+export type ChannelActivityRead =
+  | { kind: 'logged-out' }
+  | { kind: 'refused' }
+  | { kind: 'failed' }
+  | { kind: 'panel'; data: unknown }
+
+/** A session rebuild was overtaken by a login, logout or channel switch, and was discarded. */
+class SessionChangedError extends Error {
+  constructor() {
+    super('The YouTube login changed while the session was being rebuilt')
+    this.name = 'SessionChangedError'
+  }
+}
+
 /**
  * Holds the YouTube login from pasted browser cookies (Google blocks embedded /
  * automated sign-in). Keeps a live cookie jar that captures `Set-Cookie` rotation
@@ -573,51 +588,45 @@ export class YouTubeAuthManager {
 
   /**
    * The raw `get_panel` "channel activity" for one user (their moderation counts + message history),
-   * as the signed-in moderator — YouTube only returns it to a mod/streamer. The `params` token is
-   * built from the broadcaster channel, the live video, and the target user's channel. Returns
-   * `undefined` when logged out or on any failure; the caller parses the raw data.
+   * for the best-effort user card: the panel's data, or `undefined` whenever
+   * {@link readChannelActivity} has no panel.
    */
   async getChannelActivity(
     broadcasterChannelId: string,
     videoId: string,
     targetChannelId: string
   ): Promise<unknown> {
-    return this.#readWithAuthRecovery<unknown>(async (yt) => {
-      const params = encodeChannelActivityParams(broadcasterChannelId, videoId, targetChannelId)
-      const response = await yt.actions.execute('get_panel', {
-        panelId: 'PAlc_channel_activity',
-        params,
-        parse: false
-      })
-      return response.data
-    }, undefined)
+    const read = await this.readChannelActivity(broadcasterChannelId, videoId, targetChannelId)
+    return read.kind === 'panel' ? read.data : undefined
   }
 
   /**
-   * The moderator channel-activity panel for one chat author, telling apart why it is missing:
-   * `logged-out` (no signed-in session), `failed` (the request failed, even after the usual auth
-   * recovery), or the raw `panel` response. {@link getChannelActivity} folds the first two into
-   * `undefined` for the best-effort user card; account-age lookups need the difference.
+   * The moderator channel-activity panel for one chat author, built from the broadcaster channel,
+   * the live video and the author's channel. YouTube answers it only to the chat's moderators and
+   * owner: every other account, signed in or not, gets HTTP 403. So an auth error here is
+   * `refused` and never starts session recovery (rotating the cookies and reconnecting every
+   * reader for a refusal would repeat on each lookup); an aged-out cookie is recovered by the
+   * live reader's own polls. `logged-out` without a session, `failed` on any other error.
    */
   async readChannelActivity(
     broadcasterChannelId: string,
     videoId: string,
     targetChannelId: string
-  ): Promise<{ kind: 'logged-out' } | { kind: 'failed' } | { kind: 'panel'; data: unknown }> {
-    if (this.#authed === undefined) {
+  ): Promise<ChannelActivityRead> {
+    const yt = this.#authed
+    if (yt === undefined) {
       return { kind: 'logged-out' }
     }
-    const failed = Symbol('failed')
-    const data = await this.#readWithAuthRecovery<unknown>(async (yt) => {
-      const params = encodeChannelActivityParams(broadcasterChannelId, videoId, targetChannelId)
+    try {
       const response = await yt.actions.execute('get_panel', {
         panelId: 'PAlc_channel_activity',
-        params,
+        params: encodeChannelActivityParams(broadcasterChannelId, videoId, targetChannelId),
         parse: false
       })
-      return response.data
-    }, failed)
-    return data === failed ? { kind: 'failed' } : { kind: 'panel', data }
+      return { kind: 'panel', data: response.data }
+    } catch (error) {
+      return isAuthError(error) ? { kind: 'refused' } : { kind: 'failed' }
+    }
   }
 
   /**
@@ -838,6 +847,9 @@ export class YouTubeAuthManager {
         this.#onChange()
         return result
       } catch (retryError) {
+        if (retryError instanceof SessionChangedError) {
+          throw new Error('Your YouTube login changed while this was retried — try again')
+        }
         if (!rebuilt || isAuthError(retryError)) {
           this.#log('recovery failed — logging out (YouTube session expired)')
           this.logout()
@@ -939,10 +951,23 @@ export class YouTubeAuthManager {
     }
   }
 
-  /** Rotate the session cookies and rebuild the authed instance from the refreshed jar. */
+  /**
+   * Rotate the session cookies and rebuild the authed instance from the refreshed jar. Throws
+   * {@link SessionChangedError}, installing nothing, when the user logged in, out or switched
+   * channel meanwhile: the rebuild was made from the session that change replaced.
+   */
   async #rotateAndRebuild(): Promise<void> {
+    const epoch = this.#epoch
     await this.#rotateCookies()
-    await this.#rebuildAuthed()
+    if (this.#epoch !== epoch) {
+      throw new SessionChangedError()
+    }
+    const onBehalfOfUser = this.#selectedId === DEFAULT_CHANNEL ? undefined : this.#selectedId
+    const rebuilt = await this.#createAuthed(this.#jar, onBehalfOfUser)
+    if (this.#epoch !== epoch) {
+      throw new SessionChangedError()
+    }
+    this.#authed = rebuilt
   }
 
   /**
@@ -1027,12 +1052,6 @@ export class YouTubeAuthManager {
           : `YouTube rejected your message: ${outcome.message}`
       )
     }
-  }
-
-  /** Re-create the authed InnerTube from the current jar so its baked-in cookie/auth is fresh. */
-  async #rebuildAuthed(): Promise<void> {
-    const onBehalfOfUser = this.#selectedId === DEFAULT_CHANNEL ? undefined : this.#selectedId
-    this.#authed = await this.#createAuthed(this.#jar, onBehalfOfUser)
   }
 
   /**

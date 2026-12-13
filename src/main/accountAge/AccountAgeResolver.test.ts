@@ -28,6 +28,7 @@ function setup(over: Partial<AccountAgeResolverDeps> = {}): {
   const resolver = new AccountAgeResolver({
     twitchUsers,
     twitchLoggedIn: () => true,
+    youtubeLoggedIn: () => true,
     youtubeJoinedText,
     onUnrecognized,
     now: () => Date.now(),
@@ -192,6 +193,33 @@ describe('AccountAgeResolver — YouTube', () => {
     await expect(healthy).resolves.toMatchObject({ ok: true })
     expect(youtubeJoinedText).toHaveBeenCalledTimes(2)
     await expect(Promise.all(notMod)).resolves.toHaveLength(10)
+  })
+
+  it('asks nothing while signed out of YouTube, and says so', async () => {
+    const { resolver, youtubeJoinedText } = setup({ youtubeLoggedIn: () => false })
+    const lookups = Array.from({ length: 40 }, (_, i) =>
+      resolver.lookup('youtube', 'youtube:c', `UC${String(i).padStart(22, 'o')}`)
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    // Every one answered at once: none queued behind the spacing, none refused as overloaded.
+    for (const lookup of lookups) {
+      await expect(lookup).resolves.toEqual({ ok: false, reason: 'logged-out' })
+    }
+    expect(youtubeJoinedText).not.toHaveBeenCalled()
+  })
+
+  it('passes on a sign-out found when the request is made, without backing the column off', async () => {
+    const { resolver, youtubeJoinedText } = setup()
+    youtubeJoinedText.mockResolvedValueOnce({ kind: 'logged-out' })
+    const first = resolver.lookup('youtube', 'youtube:c', YT_A)
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(first).resolves.toEqual({
+      ok: false,
+      reason: 'logged-out'
+    })
+    const next = resolver.lookup('youtube', 'youtube:c', YT_A)
+    await vi.advanceTimersByTimeAsync(4000)
+    await expect(next).resolves.toMatchObject({ ok: true })
   })
 
   it('keeps a failed request from backing off the column', async () => {

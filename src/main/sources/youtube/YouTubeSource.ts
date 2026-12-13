@@ -351,8 +351,10 @@ export class YouTubeSource extends BaseChatSource {
    * When an author joined YouTube, as the moderator channel-activity panel words it ("Joined 15
    * years ago"), for account-age flagging. The same signed-in request as the user card's moderation
    * history, so it is only answered where the account moderates. `transient` while the column has
-   * no live video yet or the request failed; `unavailable` when signed out or the response isn't the
-   * moderator panel; `no-text` when the panel has no join text for this author.
+   * no live video yet or the request failed; `logged-out` without a YouTube session; `unavailable`
+   * when YouTube refuses the panel (it does for every account that doesn't moderate the chat) or
+   * the response isn't the moderator panel; `no-text` when the panel has no join text for this
+   * author.
    */
   async channelJoinedText(userId: string): Promise<JoinedTextResult> {
     const videoId = this.#videoId
@@ -361,14 +363,18 @@ export class YouTubeSource extends BaseChatSource {
       return { kind: 'transient' }
     }
     const read = await this.#auth.readChannelActivity(broadcaster, videoId, userId)
-    if (read.kind === 'logged-out') {
-      return { kind: 'unavailable' }
+    switch (read.kind) {
+      case 'logged-out':
+        return { kind: 'logged-out' }
+      case 'refused':
+        return { kind: 'unavailable' }
+      case 'failed':
+        return { kind: 'transient' }
+      case 'panel': {
+        const joined = readJoinedText(read.data)
+        return joined.kind === 'no-panel' ? { kind: 'unavailable' } : joined
+      }
     }
-    if (read.kind === 'failed') {
-      return { kind: 'transient' }
-    }
-    const joined = readJoinedText(read.data)
-    return joined.kind === 'no-panel' ? { kind: 'unavailable' } : joined
   }
 
   /** Begin a new lifecycle generation; returns its token. */

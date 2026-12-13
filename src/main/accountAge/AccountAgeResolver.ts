@@ -9,9 +9,9 @@ import {
 
 /** Why an account's age is unknown; every one of them means "no flag". */
 export type AgeUnknownReason =
-  /** Twitch: not signed in, so Helix can't be asked. */
+  /** Not signed in to the platform, so it can't be asked. */
   | 'logged-out'
-  /** YouTube: the moderator panel isn't available in that column (signed out, not a moderator). */
+  /** YouTube: the moderator panel isn't answered in that column (the account doesn't moderate it). */
   | 'unavailable'
   /** YouTube: the join text is worded in a way that isn't understood. */
   | 'unrecognized'
@@ -30,6 +30,7 @@ export interface AccountAgeResolverDeps {
   /** Helix users by id (at most 100): each found account's id and creation time. Throws on failure. */
   twitchUsers(ids: string[]): Promise<Array<{ id: string; createdAt: number }>>
   twitchLoggedIn(): boolean
+  youtubeLoggedIn(): boolean
   /** The moderator channel-activity panel's join text for a YouTube author, read through a column. */
   youtubeJoinedText(channelId: string, userId: string): Promise<JoinedTextResult>
   /** Told once per distinct shape of join text that couldn't be read (letters and digits masked). */
@@ -309,6 +310,9 @@ export class AccountAgeResolver {
   }
 
   #queueYouTube(job: YouTubeJob): Promise<AgeLookup> {
+    if (!this.#deps.youtubeLoggedIn()) {
+      return Promise.resolve({ ok: false, reason: 'logged-out' })
+    }
     if (this.#backedOff(job.channelId)) {
       return Promise.resolve({ ok: false, reason: 'unavailable' })
     }
@@ -379,6 +383,11 @@ export class AccountAgeResolver {
     }
     if (answer.kind === 'transient') {
       this.#settle('youtube', job, { ok: false, reason: 'transient' }, TRANSIENT_TTL_MS)
+      return
+    }
+    if (answer.kind === 'logged-out') {
+      // Signed out since the job was queued: nothing about the account or the column to remember.
+      this.#settle('youtube', job, { ok: false, reason: 'logged-out' })
       return
     }
     if (answer.kind === 'unavailable') {

@@ -1498,9 +1498,12 @@ describe('YouTubeSource channelJoinedText', () => {
     await source.disconnect()
   })
 
-  it('tells signed out, failed, not a panel and no text apart', async () => {
+  it('tells signed out, refused, failed, not a panel and no text apart', async () => {
     for (const [read, expected] of [
-      [{ kind: 'logged-out' }, { kind: 'unavailable' }],
+      // Signed out is not "this account doesn't moderate here": it gets its own notice.
+      [{ kind: 'logged-out' }, { kind: 'logged-out' }],
+      // YouTube answers 403 to every account that doesn't moderate the chat.
+      [{ kind: 'refused' }, { kind: 'unavailable' }],
       [{ kind: 'failed' }, { kind: 'transient' }],
       [{ kind: 'panel', data: { error: 'not allowed' } }, { kind: 'unavailable' }],
       [{ kind: 'panel', data: panel([]) }, { kind: 'no-text' }]

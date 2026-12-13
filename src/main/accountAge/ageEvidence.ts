@@ -57,12 +57,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * The outcome of asking a column for an author's join text: the text; no text for that author
- * (`no-text`); the panel isn't available in that column (`unavailable`: signed out, or not a
- * moderator there); or the request failed or the column isn't ready (`transient`).
+ * (`no-text`); not signed in to YouTube (`logged-out`); the panel isn't answered in that column
+ * (`unavailable`: the account doesn't moderate there); or the request failed or the column isn't
+ * ready (`transient`).
  */
 export type JoinedTextResult =
   | { kind: 'text'; text: string }
   | { kind: 'no-text' }
+  | { kind: 'logged-out' }
   | { kind: 'unavailable' }
   | { kind: 'transient' }
 

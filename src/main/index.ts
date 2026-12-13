@@ -861,6 +861,7 @@ void app
     accountAges = new AccountAgeResolver({
       twitchUsers: (ids) => twitchCreatedAt((url) => twitchAuth.helixFetch(url), ids),
       twitchLoggedIn: () => twitchAuth.isLoggedIn,
+      youtubeLoggedIn: () => youtubeAuth?.isLoggedIn ?? false,
       youtubeJoinedText: (channelId, userId) => sourceManager.channelJoinedText(channelId, userId),
       onUnrecognized: (shape) => {
         debugLog('accountAge', 'unrecognized join text', { shape })

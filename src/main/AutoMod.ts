@@ -70,12 +70,15 @@ function days(count: number): string {
   return `${count} ${count === 1 ? 'day' : 'days'}`
 }
 
+const PLATFORM_NAME: Record<Platform, string> = { twitch: 'Twitch', youtube: 'YouTube' }
+
 /** What the chat is told, once, when an account's age can't be checked there. */
-const UNKNOWN_AGE_NOTICE: Partial<Record<AgeUnknownReason, string>> = {
-  'logged-out': 'sign in to Twitch so account ages can be checked',
-  unavailable: 'account ages can only be read where this account moderates the live chat',
-  unrecognized: 'YouTube worded an account’s join date in a way that isn’t understood',
-  overloaded: 'too many new chatters to check at once; some were skipped'
+const UNKNOWN_AGE_NOTICE: Partial<Record<AgeUnknownReason, (platform: Platform) => string>> = {
+  'logged-out': (platform) =>
+    `sign in to ${PLATFORM_NAME[platform]} so account ages can be checked`,
+  unavailable: () => 'account ages can only be read where this account moderates the live chat',
+  unrecognized: () => 'YouTube worded an account’s join date in a way that isn’t understood',
+  overloaded: () => 'too many new chatters to check at once; some were skipped'
 }
 
 /**
@@ -389,7 +392,7 @@ export class AutoMod {
       return
     }
     this.#ageNoticed.add(notice)
-    this.#audit(channelId, message, `account-age flagging: ${line}`)
+    this.#audit(channelId, message, `account-age flagging: ${line(message.platform)}`)
   }
 
   #rateLimited(): boolean {

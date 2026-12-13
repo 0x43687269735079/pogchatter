@@ -977,6 +977,12 @@ body,
   color: var(--ok);
   margin-right: 5px;
 }
+/* The author has a moderator note (read it on their user card). */
+.pc-note-tag {
+  font-size: 10px;
+  color: var(--warn);
+  margin-right: 5px;
+}
 .pc-mod-alerts {
   display: flex;
   gap: 14px;
@@ -2169,6 +2175,32 @@ body,
   margin-top: 4px;
 }
 /* The chat-log search: its button, then progress or what it found. */
+.pc-ua-note {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--rule);
+}
+.pc-ua-note-text {
+  resize: vertical;
+  min-height: 36px;
+  max-height: 160px;
+  padding: 4px 6px;
+  color: var(--fg);
+  background: var(--bgInput);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: var(--fs-small);
+}
+.pc-ua-note-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
 .pc-ua-logs {
   flex: 0 0 auto;
   display: flex;

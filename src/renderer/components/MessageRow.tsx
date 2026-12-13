@@ -16,6 +16,7 @@ import { atName, clockHM } from '@renderer/format'
 import { contrastText, darken } from '@renderer/color'
 import { RenderPrefsContext } from '@renderer/renderPrefs'
 import { authorNameColor } from '@renderer/theme'
+import { noteKey } from '@renderer/userNotes'
 
 const PROVIDER_DOT: Record<string, string | undefined> = {
   '7tv': '#1bb8c4',
@@ -287,7 +288,7 @@ export const MessageRow = memo(function MessageRow({
   inThread,
   threadReplyCount
 }: MessageRowProps): ReactElement {
-  const { theme } = useContext(RenderPrefsContext)
+  const { theme, notes } = useContext(RenderPrefsContext)
   const handleContextMenu =
     onContextMenu !== undefined
       ? (event: React.MouseEvent): void => {
@@ -440,6 +441,7 @@ export const MessageRow = memo(function MessageRow({
 
   const isFirst = highlight?.kind === 'first_message'
   const monitored = monitoredKeys?.has(`${message.platform}:${message.author.id}`) === true
+  const hasNote = notes.has(noteKey(message.platform, message.author.id))
   const color =
     message.self === true ? 'var(--accent)' : authorNameColor(message.author, name, theme, palette)
   const classes = ['pc-msg']
@@ -511,6 +513,14 @@ export const MessageRow = memo(function MessageRow({
           {monitored ? (
             <span className="pc-mon-tag" title="Monitored user">
               👁
+            </span>
+          ) : null}
+          {hasNote ? (
+            <span
+              className="pc-note-tag"
+              title="Has a moderator note — open the user card to read it"
+            >
+              ✎
             </span>
           ) : null}
           {message.flagged === true ? (

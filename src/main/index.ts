@@ -27,6 +27,7 @@ import { AutoMod } from '@main/AutoMod'
 import { EventBatcher } from '@main/Batcher'
 import { StreamLogger } from '@main/chatLog/StreamLogger'
 import { UserHistorySearch } from '@main/chatLog/UserHistorySearch'
+import { UserNoteStore } from '@main/UserNoteStore'
 import { historyOwners } from '@main/chatLog/historyScope'
 // `?modulePath` resolves to the built worker bundle's path string (declared in assets.d.ts), not
 // to the module's own exports, which the import rule inspects.
@@ -259,6 +260,7 @@ let batcher: EventBatcher | undefined
 let chatLogger: StreamLogger | undefined
 let donationStore: DonationStore | undefined
 let chatterStats: ChatterStats | undefined
+let userNotes: UserNoteStore | undefined
 let rateService: RateService | undefined
 /** App-start time: the donations panel's totals cover this session only (spec FR-20). */
 const sessionStartedAt = Date.now()
@@ -613,6 +615,10 @@ function debugLogChatEvent(event: ChatEvent): void {
     // Local bookkeeping; nothing diagnostic to record.
     return
   }
+  if (event.kind === 'userNote') {
+    // A moderator's private note: never written to the debug log, not even its length.
+    return
+  }
   // Login state, not credentials: booleans, ids, and the storage mode only.
   debugLog('auth', 'state', {
     twitchLoggedIn: event.auth.twitch.loggedIn,
@@ -866,6 +872,18 @@ void app
       broadcastAuth,
       backlogSnapshot: () => backlog.snapshot(),
       chatterStats: chatterStatsFor,
+      userNotes: () => userNotes?.list() ?? [],
+      setUserNote: (platform, userId, text, handle) => {
+        const saved = userNotes?.set(platform, userId, text, handle) ?? {
+          ok: false,
+          error: 'Notes are not available yet'
+        }
+        if (!saved.ok) {
+          return saved
+        }
+        batcher?.push({ kind: 'userNote', platform, userId, note: saved.note })
+        return { ok: true }
+      },
       searchUserHistory: (platform, userId, requestId, scope) =>
         userHistory.search(
           effectiveLogDir(),
@@ -966,6 +984,7 @@ void app
     const userDataDir = app.getPath('userData')
     donationStore = new DonationStore({ dir: userDataDir })
     chatterStats = new ChatterStats({ dir: join(userDataDir, 'chatter-stats') })
+    userNotes = new UserNoteStore({ dir: userDataDir })
     rateService = new RateService({
       dir: userDataDir,
       // Any table/source change (a committed fetch, a coverage recovery, or a failure that marked the

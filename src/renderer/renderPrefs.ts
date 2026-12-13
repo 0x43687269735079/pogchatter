@@ -1,5 +1,6 @@
 import { createContext } from 'react'
 import type { ThemeKey } from '@renderer/theme'
+import type { NoteMap } from '@renderer/userNotes'
 
 /**
  * Settings that change how a chat row renders, provided once at the root so a row deep in a column
@@ -11,6 +12,12 @@ export interface RenderPrefs {
   embedGifs: boolean
   /** The active theme: chatter name colours are corrected against its backgrounds. */
   theme: ThemeKey
+  /** Moderator notes by account: a row marks an author who has one. Changes only when one is saved. */
+  notes: NoteMap
 }
 
-export const RenderPrefsContext = createContext<RenderPrefs>({ embedGifs: true, theme: 'ice' })
+export const RenderPrefsContext = createContext<RenderPrefs>({
+  embedGifs: true,
+  theme: 'ice',
+  notes: new Map()
+})

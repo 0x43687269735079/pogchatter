@@ -29,6 +29,7 @@ import { CombinedColumn } from '@renderer/components/CombinedColumn'
 import { TabContextMenu, type TabContextMenuItem } from '@renderer/components/TabContextMenu'
 import { ChatterStatsModal } from '@renderer/components/ChatterStatsModal'
 import { statsAuthor } from '@renderer/chatterStatsView'
+import { applyNoteEvents, mergeLoadedNotes, type NoteMap } from '@renderer/userNotes'
 import { DonationThreadModal } from '@renderer/components/DonationThreadModal'
 import { DonationsPanel } from '@renderer/components/DonationsPanel'
 import {
@@ -160,6 +161,10 @@ export function App(): ReactElement {
     { channel: ChannelInfo; anchor: { x: number; y: number } } | undefined
   >(undefined)
   // The YouTube column whose creator's chatter stats are open, if any.
+  // Moderator notes by account; `notesTouchedRef` holds the keys events changed before the initial
+  // load returned, so that load can't undo a newer save.
+  const [notes, setNotes] = useState<NoteMap>(new Map())
+  const notesTouchedRef = useRef(new Set<string>())
   const [chatterStatsFor, setChatterStatsFor] = useState<
     { channelId: string; label: string } | undefined
   >(undefined)
@@ -262,6 +267,7 @@ export function App(): ReactElement {
       )
       setChannels((prev) => applyEventsToChannels(prev, fresh))
       setDonations((prev) => applyDonationEvents(prev, fresh))
+      setNotes((prev) => applyNoteEvents(prev, fresh, notesTouchedRef.current))
       if (batch.flashed.size > 0) {
         const now = Date.now()
         setPingedAt((prev) => {
@@ -291,6 +297,16 @@ export function App(): ReactElement {
     // firing alert side effects — these lines were alerted on first delivery, or predate this
     // renderer. Tagging still runs so highlights and the flagged review view survive a reload.
     // The donations panel opens from main's durable store, not from the chat buffers.
+    void window.chat
+      .getUserNotes()
+      .then((loaded) => {
+        if (active) {
+          setNotes((prev) => mergeLoadedNotes(prev, loaded, notesTouchedRef.current))
+        }
+      })
+      .catch(() => {
+        // No note markers until the next save; the card still loads a user's note on its own.
+      })
     void window.chat
       .getDonations()
       .then((snapshot) => {
@@ -397,8 +413,8 @@ export function App(): ReactElement {
   // Every open chat feeds the flagged view; memoized so its merge isn't recomputed on every render.
   const allChannelIds = useMemo(() => channels.map((channel) => channel.id), [channels])
   const renderPrefs = useMemo<RenderPrefs>(
-    () => ({ embedGifs: settings.embedGifs, theme: settings.theme }),
-    [settings.embedGifs, settings.theme]
+    () => ({ embedGifs: settings.embedGifs, theme: settings.theme, notes }),
+    [settings.embedGifs, settings.theme, notes]
   )
 
   const monitorIds = useMemo(

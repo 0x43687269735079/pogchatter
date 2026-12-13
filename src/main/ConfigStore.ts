@@ -194,9 +194,6 @@ function sanitizeMonitoredUser(value: unknown): MonitoredUser | undefined {
   if (typeof input['handle'] === 'string' && input['handle'] !== '') {
     entry.handle = input['handle']
   }
-  if (typeof input['note'] === 'string' && input['note'].trim() !== '') {
-    entry.note = input['note'].trim().slice(0, 500)
-  }
   return entry
 }
 

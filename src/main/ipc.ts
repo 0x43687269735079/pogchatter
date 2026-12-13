@@ -12,6 +12,7 @@ import {
   type ChatEvent,
   type ChatLogSettings,
   DEFAULT_SETTINGS,
+  MAX_USER_NOTE_LENGTH,
   type ModerationExport,
   type ModerationImport,
   type ModerationRule,
@@ -19,7 +20,8 @@ import {
   type PrebanImport,
   type RawLogStatus,
   type SendResult,
-  type TwitchLoginPrompt
+  type TwitchLoginPrompt,
+  type UserNote
 } from '@shared/model'
 import { type ConfigStore, sanitizeBanRule, sanitizeModerationRule } from '@main/ConfigStore'
 import { debugLog, debugLogEnabled } from '@main/debugLog'
@@ -65,6 +67,10 @@ export interface IpcDeps {
   donationsSnapshot(): DonationsSnapshot
   /** Chatter statistics for the creator a YouTube column belongs to. */
   chatterStats(channelId: string): ChatterStatsResult
+  /** Every moderator note on a user. */
+  userNotes(): UserNote[]
+  /** Save (or, empty, delete) one account's note; resolved once on disk. */
+  setUserNote(platform: Platform, userId: string, text: string, handle?: string): SendResult
   /** Search the chat logs for one account's messages (cancels any search in flight). */
   searchUserHistory(
     platform: Platform,
@@ -133,6 +139,20 @@ export function registerIpc(deps: IpcDeps): void {
   handle('chat:listChannels', () => activeManager.list())
   handle('chat:getBacklog', () => deps.backlogSnapshot())
   handle('chat:getDonations', () => deps.donationsSnapshot())
+  handle('chat:getUserNotes', () => deps.userNotes())
+  handle('chat:setUserNote', (_event, platform, userId, text, handle): SendResult => {
+    // The store checks the id format and the length; here only the types (untrusted renderer).
+    if (
+      !isPlatform(platform) ||
+      typeof userId !== 'string' ||
+      typeof text !== 'string' ||
+      text.length > 10 * MAX_USER_NOTE_LENGTH ||
+      (handle !== undefined && typeof handle !== 'string')
+    ) {
+      return { ok: false, error: 'Invalid note' }
+    }
+    return deps.setUserNote(platform, userId, text, handle)
+  })
   handle('chat:getChatterStats', (_event, channelId): ChatterStatsResult => {
     if (typeof channelId !== 'string' || !activeManager.has(channelId)) {
       return { ok: false, error: 'Unknown chat' }

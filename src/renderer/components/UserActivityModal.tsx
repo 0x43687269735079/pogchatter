@@ -12,6 +12,7 @@ import { MessageContextMenu } from '@renderer/components/MessageContextMenu'
 import { MessageRow } from '@renderer/components/MessageRow'
 import { ModalShell } from '@renderer/components/ModalShell'
 import { UserHistoryControls, UserHistoryRows } from '@renderer/components/UserHistorySection'
+import { UserNoteEditor } from '@renderer/components/UserNoteEditor'
 import { groupHistory, historyStatus } from '@renderer/userHistoryView'
 import { shownResult, useUserHistory } from '@renderer/useUserHistory'
 
@@ -197,6 +198,7 @@ export function UserActivityModal({
           {monitored ? '👁 stop monitoring' : '👁 monitor'}
         </button>
       </div>
+      <UserNoteEditor platform={platform} userId={author.id} handle={author.name} />
       {modActivity !== undefined && modActivity.counts.length > 0 ? (
         <div className="pc-ua-modcounts">
           <span className="pc-ua-modic" aria-hidden="true">

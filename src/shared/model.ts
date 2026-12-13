@@ -364,9 +364,28 @@ export interface MonitoredUser {
   userId: string
   /** Handle/display name at the time of adding, so the entry stays identifiable. */
   handle?: string
-  note?: string
   /** Epoch ms. */
   addedAt: number
+}
+
+/** The longest moderator note on a user, in UTF-16 code units after trimming. */
+export const MAX_USER_NOTE_LENGTH = 2000
+/** The most users with a note; past it a new note is refused (an old one is never dropped). */
+export const MAX_USER_NOTES = 10_000
+
+/**
+ * A moderator's note on one account (e.g. why they were highlighted), kept on this computer only.
+ * One per account, keyed by the immutable account id, independent of monitoring.
+ */
+export interface UserNote {
+  platform: Platform
+  /** The account id ({@link Author.id} — Twitch user id / YouTube channel id). */
+  userId: string
+  text: string
+  /** When the note was last saved (epoch ms). */
+  updatedAt: number
+  /** The account's name when the note was saved, so the notes file stays readable by hand. */
+  handle?: string
 }
 
 /** A YouTube channel the signed-in account can post as. */
@@ -756,6 +775,8 @@ export type ChatEvent =
   | { kind: 'donationsRead'; ids: string[]; read: boolean }
   /** A collected donation's message was removed from chat by a moderator. */
   | { kind: 'donationsRemoved'; ids: string[] }
+  /** A moderator note was saved (`note`) or deleted (undefined) for one account. */
+  | { kind: 'userNote'; platform: Platform; userId: string; note: UserNote | undefined }
   /**
    * Exchange rates arrived or were refreshed. `source` names the provider that supplied them, for the
    * panel's attribution line — carried on every update so a provider switch or a late first fetch keeps
@@ -783,6 +804,18 @@ export interface ChatApi {
   getDonations(): Promise<DonationsSnapshot>
   /** Chatter statistics for the YouTube creator a column belongs to (see `ChatterStats`). */
   getChatterStats(channelId: string): Promise<ChatterStatsResult>
+  /** Every moderator note on a user (kept on this computer). */
+  getUserNotes(): Promise<UserNote[]>
+  /**
+   * Save one account's note (empty deletes it). Resolves once it is on disk, or with the reason it
+   * isn't; a saved change also arrives as a `userNote` event, for every window.
+   */
+  setUserNote(
+    platform: Platform,
+    userId: string,
+    text: string,
+    handle?: string
+  ): Promise<SendResult>
   /**
    * Search the local chat logs for one account's messages: in one chat's streams, or across every
    * logged stream of its platform (`scope`). Cancels any search already running (it resolves as

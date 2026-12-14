@@ -1079,18 +1079,49 @@ describe('TwitchSource.runUnattendedBan', () => {
     return makeSource(auth)
   }
 
-  it('asks the permit only once the room lookup has answered, then bans', async () => {
+  const BAN_URL = 'https://api.twitch.tv/helix/moderation/bans'
+  const ROOM: unknown = { ok: true, json: async () => ({ data: [{ id: '500' }] }) }
+  const BANNED = {
+    ok: true,
+    status: 200,
+    text: async () => '{"data":[{"broadcaster_id":"500","moderator_id":"u1","user_id":"u9"}]}'
+  }
+
+  /** A Helix error answer in the documented shape (`error`, `status`, `message`). */
+  function helixError(status: number, message: string): unknown {
+    return {
+      ok: false,
+      status,
+      text: async () => JSON.stringify({ error: 'Error', status, message })
+    }
+  }
+
+  /**
+   * Answer Helix through the app's fetch: the room-id lookup with room 500, and the ban request
+   * with `ban`, which may also throw as a failed network call does.
+   */
+  function helixAnswers(ban: () => Promise<unknown> = async () => BANNED): void {
+    proxiedFetch.mockImplementation(async (url: string) => (url.startsWith(BAN_URL) ? ban() : ROOM))
+  }
+
+  /** Every ban request sent, as `[url, init]`. */
+  const banRequests = (): Array<[string, RequestInit]> =>
+    (proxiedFetch.mock.calls as Array<[string, RequestInit]>).filter(([url]) =>
+      url.startsWith(BAN_URL)
+    )
+
+  it('asks the permit only once the room lookup has answered, then sends one Helix ban', async () => {
     const order: string[] = []
     let answerLookup: (response: unknown) => void = () => {}
-    proxiedFetch.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          order.push('lookup asked')
-          answerLookup = resolve
-        })
-    )
-    helix.banUser.mockImplementation(async () => {
-      order.push('ban')
+    proxiedFetch.mockImplementation(async (url: string) => {
+      if (url.startsWith(BAN_URL)) {
+        order.push('ban')
+        return BANNED
+      }
+      return new Promise((resolve) => {
+        order.push('lookup asked')
+        answerLookup = resolve
+      })
     })
     const proceed = vi.fn(() => {
       order.push('permit')
@@ -1104,29 +1135,69 @@ describe('TwitchSource.runUnattendedBan', () => {
     // Long after the call started, with the lookup still out: the permit has not been asked.
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(proceed).not.toHaveBeenCalled()
-    expect(helix.banUser).not.toHaveBeenCalled()
 
-    answerLookup({ ok: true, json: async () => ({ data: [{ id: '500' }] }) })
+    answerLookup(ROOM)
     await expect(banning).resolves.toBe('sent')
     expect(order).toEqual(['lookup asked', 'permit', 'ban'])
     expect(proceed).toHaveBeenCalledTimes(1)
-    expect(helix.asUser).toHaveBeenCalledWith('u1')
-    expect(helix.banUser.mock.calls).toEqual([['500', { user: 'u9' }]])
+    expect(helix.banUser).not.toHaveBeenCalled()
+    // The request Twitch documents for Ban User, as the signed-in moderator.
+    const requests = banRequests()
+    expect(requests).toHaveLength(1)
+    const [url, init] = requests[0] ?? ['', {}]
+    expect(url).toBe(`${BAN_URL}?broadcaster_id=500&moderator_id=u1`)
+    expect(init.method).toBe('POST')
+    expect(init.headers).toEqual({
+      Authorization: 'Bearer token',
+      'Client-Id': 'client-id',
+      'Content-Type': 'application/json'
+    })
+    expect(JSON.parse(String(init.body))).toEqual({ data: { user_id: 'u9' } })
+  })
+
+  it('asks the permit only once a token refresh has finished', async () => {
+    let refreshed: (token: string) => void = () => {}
+    let refreshing = false
+    // The room lookup gets its token at once; the token asked for after it waits on a refresh.
+    const accessToken = vi.fn(() =>
+      proxiedFetch.mock.calls.length === 0
+        ? Promise.resolve('token')
+        : new Promise<string>((resolve) => {
+            refreshing = true
+            refreshed = resolve
+          })
+    )
+    helixAnswers()
+    const proceed = vi.fn(() => true)
+    const banning = moderating(makeAuth({ accessToken })).runUnattendedBan(token, proceed)
+    await vi.waitFor(() => {
+      expect(proxiedFetch).toHaveBeenCalled()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(proceed).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
+    expect(refreshing).toBe(true)
+
+    refreshed('fresh')
+    await expect(banning).resolves.toBe('sent')
+    expect(proceed).toHaveBeenCalledTimes(1)
+    expect(banRequests()[0]?.[1].headers).toMatchObject({ Authorization: 'Bearer fresh' })
   })
 
   it('sends nothing when the permit says no', async () => {
+    helixAnswers()
     const source = moderating()
     await expect(source.runUnattendedBan(token, () => false)).resolves.toBe('abandoned')
-    expect(helix.asUser).not.toHaveBeenCalled()
-    expect(helix.banUser).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
   })
 
   it('refuses, without asking the permit, when the account does not mod the channel', async () => {
     helix.getModeratedChannels.mockResolvedValue([{ id: '123' }])
+    helixAnswers()
     const proceed = vi.fn(() => true)
     await expect(makeSource(makeAuth()).runUnattendedBan(token, proceed)).resolves.toBe('refused')
     expect(proceed).not.toHaveBeenCalled()
-    expect(helix.banUser).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
   })
 
   it('refuses when logged out', async () => {
@@ -1135,7 +1206,20 @@ describe('TwitchSource.runUnattendedBan', () => {
       'refused'
     )
     expect(proceed).not.toHaveBeenCalled()
-    expect(helix.banUser).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
+  })
+
+  it('refuses when no token can be had once the ban is ready', async () => {
+    helixAnswers()
+    const proceed = vi.fn(() => true)
+    const auth = makeAuth()
+    const source = moderating(auth)
+    // The room lookup and moderator check had their token; the login is gone by the ban's turn.
+    ;(auth as unknown as { accessToken: () => Promise<undefined> }).accessToken = async () =>
+      undefined
+    await expect(source.runUnattendedBan(token, proceed)).resolves.toBe('refused')
+    expect(proceed).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
   })
 
   it('refuses when the signed-in account changes while the ban is being prepared', async () => {
@@ -1154,10 +1238,10 @@ describe('TwitchSource.runUnattendedBan', () => {
       expect(proxiedFetch).toHaveBeenCalled()
     })
     ;(auth as unknown as { userId: string }).userId = 'u2'
-    answerLookup({ ok: true, json: async () => ({ data: [{ id: '500' }] }) })
+    answerLookup(ROOM)
     await expect(banning).resolves.toBe('refused')
     expect(proceed).not.toHaveBeenCalled()
-    expect(helix.banUser).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
   })
 
   it('fails, without asking the permit, when the room id can’t be resolved', async () => {
@@ -1169,17 +1253,55 @@ describe('TwitchSource.runUnattendedBan', () => {
       'Could not resolve the Twitch id'
     )
     expect(proceed).not.toHaveBeenCalled()
-    expect(helix.banUser).not.toHaveBeenCalled()
+    expect(banRequests()).toEqual([])
   })
 
   it('reports a Helix refusal with its status, after the permit was given', async () => {
-    helix.banUser.mockRejectedValue(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+    helixAnswers(async () =>
+      helixError(403, "The user in moderator_id is not one of the broadcaster's moderators.")
+    )
     const failure = await moderating()
       .runUnattendedBan(token, () => true)
       .catch((error: unknown) => error)
     expect(failure).toMatchObject({ statusCode: 403 })
     expect((failure as Error).message).toMatch(/log out and back in to Twitch/)
   })
+
+  it('reports a ban Twitch declined with Twitch’s reason and no status', async () => {
+    helixAnswers(async () =>
+      helixError(400, 'The user specified in the user_id field is already banned.')
+    )
+    const failure = await moderating()
+      .runUnattendedBan(token, () => true)
+      .catch((error: unknown) => error)
+    expect((failure as Error).message).toBe(
+      'Twitch ban user for baduser failed: The user specified in the user_id field is already banned.'
+    )
+    expect(failure).not.toHaveProperty('statusCode')
+  })
+
+  // An answer that never arrived, or a 5xx, may have banned: it is said to be unconfirmed and is
+  // never sent again (a replay could act twice).
+  const unconfirmed: Record<string, () => Promise<unknown>> = {
+    'the network fails': async () => {
+      throw new TypeError('fetch failed')
+    },
+    'Twitch answers 503': async () => helixError(503, 'Service Unavailable')
+  }
+
+  for (const [name, answer] of Object.entries(unconfirmed)) {
+    it(`sends the ban once and says it is unconfirmed when ${name}`, async () => {
+      helixAnswers(answer)
+      const failure = await moderating()
+        .runUnattendedBan(token, () => true)
+        .catch((error: unknown) => error)
+      expect((failure as Error).message).toBe(
+        'Twitch did not confirm the ban for baduser — check the chat before trying again'
+      )
+      expect(failure).not.toHaveProperty('statusCode')
+      expect(banRequests()).toHaveLength(1)
+    })
+  }
 
   it('rejects a malformed menu token before anything else', async () => {
     const proceed = vi.fn(() => true)

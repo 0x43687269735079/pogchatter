@@ -33,6 +33,7 @@ import type { TwitchBadgeProvider } from '@main/sources/twitch/TwitchBadgeProvid
 import type { TwitchCheermoteProvider } from '@main/sources/twitch/TwitchCheermoteProvider'
 import type { TwitchEmoteProvider } from '@main/sources/twitch/TwitchEmoteProvider'
 import { buildLiveStatus, type LiveStatus } from '@main/sources/liveStatus'
+import { proxiedFetch } from '@main/net/proxy'
 
 interface Unbindable {
   unbind(): void
@@ -145,6 +146,34 @@ function actionError(error: unknown, label: string): Error {
   }
   return new Error(
     `Twitch ${label} failed: ${error instanceof Error ? error.message : String(error)}`
+  )
+}
+
+/**
+ * The reason in a Helix error answer (`{"error", "status", "message"}`), else its HTTP status.
+ * The request has been answered by then, so a body that can't be read only loses the reason.
+ */
+async function helixErrorReason(response: Response): Promise<string> {
+  try {
+    const parsed: unknown = JSON.parse(await response.text())
+    const message = (parsed as { message?: unknown } | null)?.message
+    if (typeof message === 'string' && message !== '') {
+      return message
+    }
+  } catch {
+    // Fall through to the status.
+  }
+  return `HTTP ${response.status}`
+}
+
+/**
+ * A ban that was sent but whose answer never arrived, or was a 5xx: it may have taken effect, so it
+ * is reported unconfirmed and never sent again (a replay could act twice).
+ */
+function unconfirmedBan(userLogin: string, cause: unknown): Error {
+  return new Error(
+    `Twitch did not confirm the ban for ${userLogin} — check the chat before trying again`,
+    { cause }
   )
 }
 
@@ -757,11 +786,16 @@ export class TwitchSource extends BaseChatSource {
 
   /**
    * Ban a message's author with nobody confirming it (pre-ban). Twitch has one fixed ban call, so
-   * there is no menu item to pick; what the ban needs (the moderator check, the room id) is
-   * resolved first. `proceed` is asked after all of that, immediately before the Helix ban, with
-   * nothing awaited in between, and a false answer sends nothing (`abandoned`). `refused` when
-   * the signed-in account can't ban here, or changed while this was being prepared. Throws like
-   * {@link runMessageAction}.
+   * there is no menu item to pick; what the ban needs (the moderator check, the room id, a valid
+   * token, refreshed here if it is due) is resolved first. `proceed` is asked after all of that,
+   * and the ban is one Helix request made with nothing awaited in between, so a switch to dry run
+   * or off reaches every ban not yet sent. A false answer sends nothing (`abandoned`). `refused`
+   * when the signed-in account can't ban here, or changed or logged out while this was being
+   * prepared.
+   *
+   * The request is sent once. A 401/403 throws {@link actionError}'s refusal (with its status); a
+   * network failure or a 5xx throws an unconfirmed-ban error (it may have taken effect, so it is
+   * never resent); any other answer throws Twitch's reason.
    */
   async runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
     const target = decodeTwitchMenuToken(menuToken)
@@ -773,19 +807,39 @@ export class TwitchSource extends BaseChatSource {
     if (roomId === undefined) {
       throw new Error(`Could not resolve the Twitch id for "${this.#login}" — try again`)
     }
-    const api = this.#apiClient()
-    if (api === undefined || this.#auth.userId !== userId) {
+    const accessToken = await this.#auth.accessToken()
+    const clientId = this.#auth.clientId
+    if (accessToken === undefined || clientId === undefined || this.#auth.userId !== userId) {
       return 'refused'
+    }
+    const query = new URLSearchParams({ broadcaster_id: roomId, moderator_id: userId })
+    const init: RequestInit = {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Client-Id': clientId,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ data: { user_id: target.userId } })
     }
     if (!proceed()) {
       return 'abandoned'
     }
+    let response: Response
     try {
-      await api.asUser(userId, async (ctx) => {
-        await ctx.moderation.banUser(roomId, { user: target.userId })
-      })
+      response = await proxiedFetch(`https://api.twitch.tv/helix/moderation/bans?${query}`, init)
     } catch (error) {
-      throw actionError(error, `ban user for ${target.userLogin}`)
+      throw unconfirmedBan(target.userLogin, error)
+    }
+    if (response.status >= 500) {
+      throw unconfirmedBan(target.userLogin, new Error(`HTTP ${response.status}`))
+    }
+    if (!response.ok) {
+      const reason = new Error(await helixErrorReason(response))
+      throw actionError(
+        Object.assign(reason, { statusCode: response.status }),
+        `ban user for ${target.userLogin}`
+      )
     }
     return 'sent'
   }

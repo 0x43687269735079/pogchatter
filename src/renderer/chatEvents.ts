@@ -1,6 +1,6 @@
 import { BACKLOG_MESSAGES_PER_CHANNEL } from '@shared/model'
-import type { AppSettings, AuthState, ChatEvent } from '@shared/model'
-import { matchHighlight, messageText } from '@renderer/highlights'
+import type { AppSettings, ChatEvent, ChatMessage } from '@shared/model'
+import { type HighlightHit, matchHighlight } from '@renderer/highlights'
 import { isFlagged } from '@renderer/moderation'
 
 /**
@@ -82,103 +82,32 @@ export class SeenMessageIds {
   }
 }
 
-/** What a batch of chat events asks the shell to apply: counter/state updates and alert effects. */
-export interface ProcessedEvents {
-  /** New chat messages in the batch (feeds the status-bar msgs/sec counter). */
-  added: number
-  /** Channels whose column should flash (a highlight with flash on, or any watchlist hit). */
-  flashed: Set<string>
-  /** Play the ping sound once for the batch. */
-  sound: boolean
-  /**
-   * OS-notification payload for the batch's last notifying hit: a `★` highlight (rule notify on)
-   * or a `⚑` watchlist flag (moderation notify on). A message hitting both notifies as `⚑`.
-   */
-  notify: { title: string; body: string } | undefined
-  /** The latest auth snapshot in the batch, if any auth event arrived. */
-  auth: AuthState | undefined
+/** What a message matched while {@link tagMessage} tagged it. */
+export interface MessageHits {
+  /** The highlight it matched, with that rule's alert flags; undefined when it matched none. */
+  highlight: HighlightHit | undefined
+  /** Whether it trips the moderation watchlist. */
+  watchlist: boolean
 }
 
 /**
- * The per-batch ingestion policy: tag each message with its highlight colour and watchlist flag,
- * and collect the alerts (column flashes, sound, OS notification) the batch should trigger.
+ * Tag a new message or a replacement with its highlight colour (`ping`) and its watchlist flag
+ * (`flagged`, `termMatch`), and report what it matched so `ingestChatBatch` can decide the alerts.
  *
- * Tags are written onto `event.message` in place (`ping`, `flagged`) — `applyEventsToMessages`
- * buffers that same object, so the tags render without another pass. Non-message events are passed
- * through untouched; the last `auth` event's state is surfaced for the shell to apply.
+ * The tags are written onto `message` itself, before it reaches the buffers. A new message is
+ * buffered as that same object. A replacement of a buffered row is not: the buffer keeps a merged
+ * copy (`mergeReplacement`), which takes these tags from `message` and keeps what the buffered row
+ * had already learnt. Either way the tags render without another pass.
  */
-export function processEvents(events: ChatEvent[], settings: AppSettings): ProcessedEvents {
-  let added = 0
-  let sound = false
-  let notify: { title: string; body: string } | undefined
-  let auth: AuthState | undefined
-  const flashed = new Set<string>()
-  for (const event of events) {
-    if (event.kind === 'message') {
-      // Fetched history (Twitch recent-messages backlog) is tagged so highlights render and watchlist
-      // hits reach the Flagged view, but it must not sound/flash/notify or inflate the msg/s rate —
-      // otherwise a rule matching one of 100 replayed lines would alert on every connect.
-      // YouTube's opening snapshot (and a replay) is history in the same way.
-      const live = event.message.backlog !== true && event.message.snapshot !== true
-      if (live) {
-        added += 1
-      }
-      // Tag the message with its highlight colour (so it renders highlighted) and collect alerts.
-      const hit = matchHighlight(event.message, settings.highlights)
-      if (hit !== undefined) {
-        event.message.ping = { color: hit.color }
-        if (live) {
-          if (hit.flash) {
-            flashed.add(event.channelId)
-          }
-          sound ||= hit.sound
-          if (hit.notify) {
-            notify = {
-              title: `★ ${event.message.author.displayName}`,
-              body: messageText(event.message)
-            }
-          }
-        }
-      }
-      // Flag a message that trips the moderation watchlist, and alert so a mod reviews it.
-      const moderation = settings.moderation
-      if (isFlagged(event.message, moderation.rules)) {
-        event.message.flagged = true
-        event.message.termMatch = true
-        if (live) {
-          flashed.add(event.channelId)
-          sound ||= moderation.sound
-          if (moderation.notify) {
-            notify = {
-              title: `⚑ ${event.message.author.displayName}`,
-              body: messageText(event.message)
-            }
-          }
-        }
-      }
-    } else if (event.kind === 'replace') {
-      // A replacement is a new object for a row already shown (held → approved, a back-filled
-      // reward name, re-tokenized emotes): tag it the same way so it keeps its highlight and
-      // watchlist flag, but never alert again.
-      const hit = matchHighlight(event.message, settings.highlights)
-      if (hit !== undefined) {
-        event.message.ping = { color: hit.color }
-      }
-      if (isFlagged(event.message, settings.moderation.rules)) {
-        event.message.flagged = true
-        event.message.termMatch = true
-      }
-    } else if (event.kind === 'authorFlag') {
-      // An account-age rule flagged an author (once per author and chat): alert like a watchlist
-      // hit. Their later messages arrive already flagged and don't alert again.
-      flashed.add(event.channelId)
-      sound ||= settings.moderation.sound
-      if (settings.moderation.notify) {
-        notify = { title: '⚑ New account flagged', body: event.reason }
-      }
-    } else if (event.kind === 'auth') {
-      auth = event.auth
-    }
+export function tagMessage(message: ChatMessage, settings: AppSettings): MessageHits {
+  const highlight = matchHighlight(message, settings.highlights)
+  if (highlight !== undefined) {
+    message.ping = { color: highlight.color }
   }
-  return { added, flashed, sound, notify, auth }
+  const watchlist = isFlagged(message, settings.moderation.rules)
+  if (watchlist) {
+    message.flagged = true
+    message.termMatch = true
+  }
+  return { highlight, watchlist }
 }

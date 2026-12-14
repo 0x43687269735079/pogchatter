@@ -18,6 +18,7 @@ import type {
   RawLogStatus,
   SendReply,
   SendResult,
+  SettingsSaveResult,
   TwitchLoginPrompt,
   UserModerationActivity,
   UserNotesLoad,
@@ -220,8 +221,8 @@ const api: ChatApi = {
   getSettings(): Promise<AppSettings> {
     return ipcRenderer.invoke('chat:getSettings') as Promise<AppSettings>
   },
-  setSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-    return ipcRenderer.invoke('chat:setSettings', patch) as Promise<AppSettings>
+  setSettings(patch: Partial<AppSettings>): Promise<SettingsSaveResult> {
+    return ipcRenderer.invoke('chat:setSettings', patch) as Promise<SettingsSaveResult>
   },
   rawLogStatus(): Promise<RawLogStatus> {
     return ipcRenderer.invoke('chat:rawLogStatus') as Promise<RawLogStatus>

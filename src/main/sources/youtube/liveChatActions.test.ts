@@ -3,12 +3,14 @@ import {
   decodeHeldToken,
   deepModerationParams,
   findActionEndpoint,
+  isUndoActionLabel,
   moderationParams,
   parseHeldActions,
   parseMenuActions,
   resolveConfirmDialog,
   timeoutOptions,
-  timeoutParams
+  timeoutParams,
+  unattendedHideParams
 } from '@main/sources/youtube/liveChatActions'
 
 function item(
@@ -236,7 +238,77 @@ describe('parseMenuActions', () => {
         item('DELETE', 'Remove', { moderateLiveChatEndpoint: { params: 'x' } })
       )
     )
-    expect(actions).toEqual([{ id: 'DELETE', label: 'Remove', destructive: true }])
+    // Remove runs one direct moderation call, which the action now says (`directModerate`).
+    expect(actions).toEqual([
+      { id: 'DELETE', label: 'Remove', destructive: true, directModerate: true }
+    ])
+  })
+})
+
+describe('parseMenuActions — directModerate', () => {
+  const direct = (data: unknown): Record<string, true | undefined> =>
+    Object.fromEntries(parseMenuActions(data).map((a) => [a.id, a.directModerate]))
+
+  it('marks only the items whose service endpoint is one direct moderation call', () => {
+    expect(direct(moderatorMenu)).toEqual({
+      DELETE: true,
+      HOURGLASS: undefined,
+      REMOVE_CIRCLE: true
+    })
+  })
+
+  it('marks a direct item that also carries request metadata, as the moderator menu sends it', () => {
+    const data = menu(
+      item('REMOVE_CIRCLE', 'Hide user on this channel', {
+        clickTrackingParams: 'made-up-tracking',
+        commandMetadata: {
+          webCommandMetadata: { sendPost: true, apiUrl: '/youtubei/v1/live_chat/moderate' }
+        },
+        moderateLiveChatEndpoint: { params: 'hide-token' }
+      })
+    )
+    expect(direct(data)).toEqual({ REMOVE_CIRCLE: true })
+  })
+
+  it('does not mark a signal-service item (timeout, add moderator)', () => {
+    const data = menu(
+      item('HOURGLASS', 'Put user in timeout', TIMEOUT_DIALOG),
+      item('ADD_MODERATOR', 'Add as moderator', {
+        signalServiceEndpoint: { signal: 'CLIENT_SIGNAL', actions: [] }
+      })
+    )
+    expect(direct(data)).toEqual({ HOURGLASS: undefined, ADD_MODERATOR: undefined })
+  })
+
+  it('does not mark a confirm dialog, even one whose confirm button moderates', () => {
+    const behindDialog = item('REMOVE_CIRCLE', 'Hide user on this channel', BLOCK_ENDPOINT)
+    expect(direct(menu(blockItem, behindDialog))).toEqual({
+      NOT_INTERESTED: undefined,
+      REMOVE_CIRCLE: undefined
+    })
+  })
+
+  it('does not mark a moderation call carried on a navigation endpoint', () => {
+    const data = menu({
+      menuNavigationItemRenderer: {
+        text: { runs: [{ text: 'Hide user on this channel' }] },
+        icon: { iconType: 'REMOVE_CIRCLE' },
+        navigationEndpoint: { moderateLiveChatEndpoint: { params: 'hide-token' } }
+      }
+    })
+    expect(direct(data)).toEqual({ REMOVE_CIRCLE: undefined })
+  })
+
+  it('does not mark a moderation call that comes with a second operation or has no token', () => {
+    const twoOperations = item('REMOVE_CIRCLE', 'Hide user on this channel', {
+      moderateLiveChatEndpoint: { params: 'hide-token' },
+      signalServiceEndpoint: { signal: 'CLIENT_SIGNAL', actions: [] }
+    })
+    const noToken = item('DELETE', 'Remove', { moderateLiveChatEndpoint: { params: '' } })
+    expect(direct(menu(twoOperations, noToken))).toEqual({
+      REMOVE_CIRCLE: undefined,
+      DELETE: undefined
+    })
   })
 })
 
@@ -524,5 +596,87 @@ describe('parseHeldActions', () => {
 
   it('decodeHeldToken returns undefined on a malformed token', () => {
     expect(decodeHeldToken('@@@ not valid base64 json @@@')).toBeUndefined()
+  })
+})
+
+describe('isUndoActionLabel', () => {
+  it('recognises the undo of a hide or a ban, however it is cased or hyphenated', () => {
+    for (const label of ['Unhide user on this channel', 'UNHIDE USER', 'Un-hide user', 'Unban']) {
+      expect(isUndoActionLabel(label)).toBe(true)
+    }
+  })
+
+  it('leaves the hide itself, and words that only start with "un", alone', () => {
+    for (const label of ['Hide user on this channel', 'Ban user', 'Hide unwanted user', '']) {
+      expect(isUndoActionLabel(label)).toBe(false)
+    }
+  })
+})
+
+describe('unattendedHideParams', () => {
+  const hide = (params: string, label = 'Hide user on this channel'): unknown =>
+    item('REMOVE_CIRCLE', label, { moderateLiveChatEndpoint: { params } })
+
+  it('returns the hide-user item’s own token from the moderator menu', () => {
+    expect(unattendedHideParams(moderatorMenu)).toBe('ban-token')
+  })
+
+  it('is undefined when two items qualify', () => {
+    expect(unattendedHideParams(menu(hide('first'), hide('second')))).toBeUndefined()
+  })
+
+  it('is undefined when the item is labelled as the undo', () => {
+    const data = menu(hide('unhide-token', 'Unhide user on this channel'))
+    expect(unattendedHideParams(data)).toBeUndefined()
+  })
+
+  it('takes the hide item when an undo item stands beside it', () => {
+    const data = menu(hide('unhide-token', 'Unhide user on this channel'), hide('hide-token'))
+    expect(unattendedHideParams(data)).toBe('hide-token')
+  })
+
+  it('is undefined when the item is not one direct moderation call', () => {
+    const behindDialog = item('REMOVE_CIRCLE', 'Hide user on this channel', BLOCK_ENDPOINT)
+    const onNavigation = {
+      menuNavigationItemRenderer: {
+        text: { runs: [{ text: 'Hide user on this channel' }] },
+        icon: { iconType: 'REMOVE_CIRCLE' },
+        navigationEndpoint: { moderateLiveChatEndpoint: { params: 'hide-token' } }
+      }
+    }
+    const twoOperations = item('REMOVE_CIRCLE', 'Hide user on this channel', {
+      moderateLiveChatEndpoint: { params: 'hide-token' },
+      signalServiceEndpoint: { signal: 'CLIENT_SIGNAL', actions: [] }
+    })
+    expect(unattendedHideParams(menu(behindDialog))).toBeUndefined()
+    expect(unattendedHideParams(menu(onNavigation))).toBeUndefined()
+    expect(unattendedHideParams(menu(twoOperations))).toBeUndefined()
+  })
+
+  it('never takes Remove, a timeout, Block or an unlabelled item', () => {
+    const unlabelled = {
+      menuServiceItemRenderer: {
+        icon: { iconType: 'REMOVE_CIRCLE' },
+        serviceEndpoint: { moderateLiveChatEndpoint: { params: 'hide-token' } }
+      }
+    }
+    const data = menu(
+      item('DELETE', 'Remove', { moderateLiveChatEndpoint: { params: 'del-token' } }),
+      item('HOURGLASS', 'Put user in timeout', TIMEOUT_DIALOG),
+      blockItem,
+      unlabelled
+    )
+    expect(unattendedHideParams(data)).toBeUndefined()
+  })
+
+  it('is undefined for a viewer menu and for anything that is not a menu', () => {
+    expect(unattendedHideParams(viewerMenu)).toBeUndefined()
+    expect(unattendedHideParams(undefined)).toBeUndefined()
+    expect(unattendedHideParams({})).toBeUndefined()
+    expect(unattendedHideParams(menu(null, 'text', 7, {}))).toBeUndefined()
+  })
+
+  it('skips malformed entries and still finds the one hide item', () => {
+    expect(unattendedHideParams(menu(null, {}, hide('hide-token')))).toBe('hide-token')
   })
 })

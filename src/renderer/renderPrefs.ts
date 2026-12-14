@@ -1,6 +1,6 @@
 import { createContext } from 'react'
 import type { ThemeKey } from '@renderer/theme'
-import type { NoteMap } from '@renderer/userNotes'
+import type { NoteMap, NotesStatus } from '@renderer/userNotes'
 
 /**
  * Settings that change how a chat row renders, provided once at the root so a row deep in a column
@@ -14,17 +14,18 @@ export interface RenderPrefs {
   theme: ThemeKey
   /** Moderator notes by account: a row marks an author who has one. Changes only when one is saved. */
   notes: NoteMap
-  /** Whether the stored notes have been loaded (editing waits for it). */
+  /** Where loading the stored notes stands (editing waits for `ready` or `warned`). */
   notesStatus: NotesStatus
-  /** What went wrong loading the notes file (a copy kept aside, saving off), if anything. */
+  /** What went wrong with the notes file (`warned`: a copy kept aside; `blocked`: saving off). */
   notesProblem?: string
+  /** Ask main for the notes again (the editor's Retry button). */
+  retryNotes: () => void
 }
-
-export type NotesStatus = 'loading' | 'ready' | 'failed'
 
 export const RenderPrefsContext = createContext<RenderPrefs>({
   embedGifs: true,
   theme: 'ice',
   notes: new Map(),
-  notesStatus: 'ready'
+  notesStatus: 'ready',
+  retryNotes: () => undefined
 })

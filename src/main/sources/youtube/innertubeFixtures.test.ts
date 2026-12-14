@@ -36,7 +36,8 @@ function readerWith(responses: unknown[], over: Partial<LiveChatHandlers> = {}) 
   }
   execute.mockReturnValue(new Promise(() => {}))
   const handler = handlers(over)
-  const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handler)
+  const getActions = (() => ({ execute })) as never
+  const reader = new LiveChatReader(getActions, 'youtube:x', 'c0', false, handler)
   return { reader, execute, handler }
 }
 
@@ -54,22 +55,24 @@ describe('get_live_chat fixture: capture 10-live-chat-update-response', () => {
       expect(onMessages).toHaveBeenCalledTimes(1)
       expect(onMessages.mock.calls[0]?.[0]).toEqual([
         {
-          id: 'ChwKGkNOV3A1N2lLNXBRREZjRldxd0lkZVM0ZUVB',
+          id: 'ChwKGkNOV3A1N2lLNXBRREZWTlpUalFkVFZOSE5B',
           platform: 'youtube',
           channelId: 'youtube:x',
           timestamp: 1780318287291,
+          // The capture's `timestampUsec` is YouTube's own send time, so the line is marked.
+          platformTimestamp: true,
           author: {
-            id: 'UC67EV81fvGR6NIV7jxV17pQ',
-            name: '@Suzanne_-_z8l',
-            displayName: '@Suzanne_-_z8l',
+            id: 'UCsynthAuthor0000000002Q',
+            name: '@Synth_-_v02',
+            displayName: '@Synth_-_v02',
             badges: [],
             roles: noRoles,
             avatarUrl:
-              'https://yt4.ggpht.com/LzMuVDfHAfb0uytyrzLA45MOQE3-0x-KffBoOsVgy0A41Y4vuxv29BFu-nkRmoPP3dXMwHgyyA=s64-c-k-c0x00ffffff-no-rj'
+              'https://yt4.ggpht.com/synthAvatarHash01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=s64-c-k-c0x00ffffff-no-rj'
           },
           // The 🇬🇧 run is a standard unicode emoji (noto image, no slash id) — it stays text.
           fragments: [
-            { type: 'text', text: 'UK Aani ' },
+            { type: 'text', text: 'Hi from ' },
             { type: 'text', text: '🇬🇧' },
             { type: 'text', text: ' ' }
           ],
@@ -103,25 +106,27 @@ describe('get_live_chat fixture: capture 12-second-live-chat-update-response', (
       expect(onMessages).toHaveBeenCalledTimes(1)
       expect(onMessages.mock.calls[0]?.[0]).toEqual([
         {
-          id: 'ChwKGkNLYVN3Ym1LNXBRREZmN2k1d01keVdZcDF3',
+          id: 'ChwKGkNLYVN3Ym1LNXBRREZWTlpUalVkVFZOSE5R',
           platform: 'youtube',
           channelId: 'youtube:x',
           timestamp: 1780318288762,
+          // The capture's `timestampUsec` is YouTube's own send time, so the line is marked.
+          platformTimestamp: true,
           author: {
-            id: 'UCqOMObrAq8xLnh6R9XlX22g',
-            name: '@ren-x9e',
-            displayName: '@ren-x9e',
+            id: 'UCsynthAuthor0000000003g',
+            name: '@synth-v03',
+            displayName: '@synth-v03',
             badges: [],
             roles: noRoles,
             avatarUrl:
-              'https://yt4.ggpht.com/aDyPCYUWu72I9ZExvbWVzCwEDiugQbUdCxjgZy8P7Gme2EC_hVhgt_WKnvvPQZFdOR2_J-Q0=s64-c-k-c0x00ffffff-no-rj'
+              'https://yt4.ggpht.com/synthAvatarHash02-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=s64-c-k-c0x00ffffff-no-rj'
           },
           fragments: [
-            { type: 'text', text: 'tumne doe rkha h fir v slow ho' },
+            { type: 'text', text: 'this stream is so laggy for me' },
             {
               type: 'emote',
-              code: ':eyes-purple-crying:',
-              url: 'https://yt3.ggpht.com/FrYgdeZPpvXs-6Mp305ZiimWJ0wV5bcVZctaUy80mnIdwe-P8HRGYAm0OyBtVx8EB9_Dxkc=w48-h48-c-k-nd',
+              code: ':synth-emote-one:',
+              url: 'https://yt3.ggpht.com/synthEmojiImage01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=w48-h48-c-k-nd',
               provider: 'youtube',
               zeroWidth: false,
               animated: false
@@ -132,20 +137,21 @@ describe('get_live_chat fixture: capture 12-second-live-chat-update-response', (
           snapshot: true
         },
         {
-          id: 'ChwKGkNOYXN4cnFLNXBRREZRdmV3Z1FkY2tRdE13',
+          id: 'ChwKGkNOYXN4cnFLNXBRREZWTlpUallkVFZOSE5n',
           platform: 'youtube',
           channelId: 'youtube:x',
           timestamp: 1780318290944,
+          platformTimestamp: true,
           author: {
-            id: 'UC3fDAZdoagTE_aqlAWhQY-w',
-            name: '@lily13366',
-            displayName: '@lily13366',
+            id: 'UCsynthAuthor0000000004w',
+            name: '@synthv04',
+            displayName: '@synthv04',
             badges: [],
             roles: noRoles,
             avatarUrl:
-              'https://yt4.ggpht.com/Sn0Kd_QVKt4u9_Fp61PqVzzu4ve7O-JkYE0_RJdBhf2JxMkAmnLQuhIa3IeboVmOiClJyoTfIg=s64-c-k-c0x00ffffff-no-rj'
+              'https://yt4.ggpht.com/synthAvatarHash03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=s64-c-k-c0x00ffffff-no-rj'
           },
-          fragments: [{ type: 'text', text: 'gud wbu' }],
+          fragments: [{ type: 'text', text: 'ok same' }],
           menuToken: 'menu-params-12b',
           // The capture is this reader's first response, which a reader treats as history.
           snapshot: true
@@ -188,16 +194,17 @@ describe('iframe bootstrap fixture: capture 2-response', () => {
   const bootstrapActions = liveChatBootstrap2.continuationContents.liveChatContinuation
     .actions as RawAction[]
 
-  it('surfaces the Top chat snapshot on the switch, then again from the Live reload', async () => {
+  it('surfaces the Top chat snapshot on the switch, not again from the Live reload', async () => {
     vi.useFakeTimers()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const onMessages = vi.fn()
       const onClears = vi.fn()
       // First poll returns the bootstrap snapshot (view selector → dispatch its batch, then switch);
-      // the immediate re-poll from the Live chat continuation serves the same batch and dispatches it
-      // again. The snapshot is surfaced rather than discarded because it carries the chat's pending
-      // state (e.g. the automod held-for-review backlog); the renderer dedups the overlap by id.
+      // the immediate re-poll from the Live chat continuation serves the same batch. The snapshot
+      // is surfaced rather than discarded because it carries the chat's pending state (e.g. the
+      // automod held-for-review backlog); the reader drops the reload's repeat of a message it
+      // passed on.
       const { reader, execute } = readerWith([liveChatBootstrap2, liveChatBootstrap2], {
         onMessages,
         onClears
@@ -211,15 +218,16 @@ describe('iframe bootstrap fixture: capture 2-response', () => {
         continuation: 'continuation-2-live-reload'
       })
 
-      // The same batch is delivered twice (switch snapshot + Live reload); downstream dedup collapses
-      // it. Each removeChatItemAction clears one message by id — never a whole-user clear.
+      // The same batch arrives twice (switch snapshot + Live reload). Changed on purpose: the
+      // message used to be delivered both times; a reload's copy of a message the reader already
+      // passed on is now dropped. Clears are not messages and are still passed on both times. Each
+      // removeChatItemAction clears one message by id — never a whole-user clear.
       const expectedClears = [
-        { messageId: 'ChwKGkNJM3h3cWJ2NUpRREZmSGVQd1FkcVZBSjVB' },
-        { messageId: 'ChwKGkNKcWY5S0R2NUpRREZXcnRQd1FkNTlBQS1n' }
+        { messageId: 'ChwKGkNJM3h3cWJ2NUpRREZWTlpUaklkVFZOSE1n' },
+        { messageId: 'ChwKGkNKcWY5S0R2NUpRREZWTlpUak1kVFZOSE13' }
       ]
-      expect(onMessages).toHaveBeenCalledTimes(2)
+      expect(onMessages).toHaveBeenCalledTimes(1)
       expect(onMessages.mock.calls[0]?.[0]).toHaveLength(1)
-      expect(onMessages.mock.calls[1]?.[0]).toHaveLength(1)
       expect(onClears).toHaveBeenCalledTimes(2)
       expect(onClears.mock.calls[0]?.[0]).toEqual(expectedClears)
       expect(onClears.mock.calls[1]?.[0]).toEqual(expectedClears)
@@ -240,8 +248,8 @@ describe('iframe bootstrap fixture: capture 2-response', () => {
   it('maps each removeChatItemAction to a single-message clear', () => {
     const clears = bootstrapActions.flatMap((action) => normalizeAction('src', action).clears)
     expect(clears).toEqual([
-      { messageId: 'ChwKGkNJM3h3cWJ2NUpRREZmSGVQd1FkcVZBSjVB' },
-      { messageId: 'ChwKGkNKcWY5S0R2NUpRREZXcnRQd1FkNTlBQS1n' }
+      { messageId: 'ChwKGkNJM3h3cWJ2NUpRREZWTlpUaklkVFZOSE1n' },
+      { messageId: 'ChwKGkNKcWY5S0R2NUpRREZWTlpUak1kVFZOSE13' }
     ])
   })
 

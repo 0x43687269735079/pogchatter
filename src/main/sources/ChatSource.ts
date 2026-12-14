@@ -54,6 +54,12 @@ export interface CurrentStream {
   startedAt?: number
 }
 
+/**
+ * How an unattended ban ended: `sent` — the ban went out; `abandoned` — `proceed` answered false,
+ * nothing was sent; `refused` — no single item could be proven to be the ban, nothing was sent.
+ */
+export type UnattendedBanResult = 'sent' | 'abandoned' | 'refused'
+
 export interface ChatSource {
   readonly id: string
   readonly platform: Platform
@@ -74,6 +80,12 @@ export interface ChatSource {
   getMessageActions?(menuToken: string): Promise<ChatAction[]>
   /** Run one of {@link getMessageActions}'s actions; throws on failure. `timeoutSeconds` sets a timeout's duration. */
   runMessageAction?(menuToken: string, actionId: string, timeoutSeconds?: number): Promise<void>
+  /**
+   * Ban a message's author with nobody confirming it (pre-ban). The source re-reads what it needs,
+   * picks the one item it can prove is the ban, then calls `proceed` once, immediately before
+   * sending, and sends only if it answers true. Throws on failure.
+   */
+  runUnattendedBan?(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult>
   /** Run a held-for-review message's inline action (its opaque token); throws on failure. */
   runHeldAction?(token: string): Promise<void>
   /** A Super Chat's reply thread (the donation then its replies) for the token on a reply's context. */

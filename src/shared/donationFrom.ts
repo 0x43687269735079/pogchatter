@@ -1,11 +1,11 @@
-import type { ChatMessage, Highlight } from '@shared/model'
+import { type ChatMessage, type Highlight, isHistoryMessage } from '@shared/model'
 import type { Donation, DonationKind, DonationValue } from '@shared/donations'
 import { parseAmount } from '@shared/currencyParse'
 import { parseTipAnnouncement } from '@shared/tipMessage'
 import { isCheerAmount } from '@shared/cheerFragments'
 
 /**
- * The single definition of "is this a donation" (spec FR-2). Every other part of the feature trusts
+ * The single definition of "is this a donation". Every other part of the feature trusts
  * this gate, so widening what counts happens here and nowhere else.
  *
  * Highlight kinds that represent money or support qualify; `first_message` and anything without a
@@ -36,10 +36,15 @@ export function donationFrom(
   channelId: string,
   streamerKey: string
 ): Donation | undefined {
-  // Chat history fetched from the third-party recent-messages service predates the session and was
-  // never the user's to acknowledge; the rest of the app already treats it as second-class (it never
-  // alerts, never auto-moderates, and its ids are untrusted), so it is not collected as income either.
-  if (message.backlog === true) {
+  // History (the third-party recent-messages backlog, YouTube's opening lines and replays) predates
+  // the session and was never the user's to acknowledge; the rest of the app already treats it as
+  // second-class (it never alerts, never auto-moderates), so it is not collected as income either.
+  if (isHistoryMessage(message)) {
+    return undefined
+  }
+  // An id the normalizer built from the line's content can be shared by two different lines, and a
+  // donation is kept and counted under its message id: such a line is shown, never collected.
+  if (message.syntheticId === true) {
     return undefined
   }
   // A bot's tip announcement is an ordinary chat message carrying no highlight, so it has to be
@@ -49,16 +54,8 @@ export function donationFrom(
     return tip
   }
   const highlight = message.highlight
-  if (highlight === undefined) {
-    return undefined
-  }
-  // A milestone from a long-standing member, or a gifted membership reaching its recipient: real
-  // events, but the money was either spent months ago or already counted on the gifter's purchase.
-  if (highlight.notAPurchase === true) {
-    return undefined
-  }
-  const kind = KINDS[highlight.kind]
-  if (kind === undefined) {
+  const kind = purchaseKind(highlight)
+  if (highlight === undefined || kind === undefined) {
     return undefined
   }
   const donation: Donation = {
@@ -82,6 +79,19 @@ export function donationFrom(
     donation.removed = true
   }
   return donation
+}
+
+/**
+ * The donation kind a highlight card stands for when it is a purchase, else undefined. Decided
+ * from the card alone, never from whether the line is a system line. Not a purchase: a milestone
+ * from a long-standing member, or a gifted membership reaching its recipient — real events, but
+ * the money was either spent months ago or already counted on the gifter's purchase.
+ */
+function purchaseKind(highlight: Highlight | undefined): DonationKind | undefined {
+  if (highlight === undefined || highlight.notAPurchase === true) {
+    return undefined
+  }
+  return KINDS[highlight.kind]
 }
 
 /** What the platform gave us, in its own unit — never coerced into money it didn't state. */

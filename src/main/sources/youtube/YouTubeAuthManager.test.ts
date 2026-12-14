@@ -1,14 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+// The tests queue fake clients on `create`; `Innertube.create` passes each through
+// `answeringAccountMenu` (below) on its way to the manager.
+const create = vi.hoisted(() => vi.fn())
 vi.mock('youtubei.js', () => ({
-  Innertube: { create: vi.fn() }
+  Innertube: {
+    create: async (options: unknown): Promise<unknown> =>
+      answeringAccountMenu(await create(options))
+  }
 }))
 
-import { Innertube } from 'youtubei.js'
-import type { AuthStore } from '@main/auth/AuthStore'
-import { extractYtInitialData, YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
+// Send tracing is a development-only flag: it asks electron whether the build is packaged.
+vi.mock('electron', () => ({ app: { isPackaged: false } }))
 
-const create = vi.mocked(Innertube.create)
+import type { AuthStore } from '@main/auth/AuthStore'
+import { withRequestSignal } from '@main/net/requestSignal'
+import { extractYtInitialData, YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 
 class FakeStore {
   readonly #data = new Map<string, unknown>()
@@ -68,9 +75,58 @@ function newManager(store: FakeStore): YouTubeAuthManager {
   )
 }
 
-/** A manager with an observable `onChange` (fired on login/logout/channel-switch and auth recovery). */
+/** A manager with an observable identity-change listener (login, logout, switch, expiry). */
 function newManagerWith(store: FakeStore, onChange: () => void): YouTubeAuthManager {
   return new YouTubeAuthManager(store as unknown as AuthStore, 'UA', () => undefined, onChange)
+}
+
+/** An account-menu answer for a signed-in session: it holds an `accountName` key. */
+const SIGNED_IN_MENU = {
+  data: { header: { activeAccountHeaderRenderer: { accountName: { simpleText: 'Me' } } } }
+}
+/** An account-menu answer for a session YouTube treats as a signed-out visitor. */
+const SIGNED_OUT_MENU = { data: { responseContext: {} } }
+
+const answersAccountMenu = new WeakSet<object>()
+
+/**
+ * Make a fake client answer the account menu, as the real one does: with `answers` in turn, the
+ * last one from then on (signed in when none is given). Every other call still goes to the fake's
+ * own `execute`, if it has one.
+ */
+function withAccountMenu<T>(instance: T, ...answers: unknown[]): T {
+  const client = instance as { actions?: { execute?: (...args: unknown[]) => unknown } }
+  const execute = client.actions?.execute
+  const queue = answers.length === 0 ? [SIGNED_IN_MENU] : [...answers]
+  client.actions = {
+    execute: (path: unknown, ...rest: unknown[]) =>
+      path === '/account/account_menu'
+        ? Promise.resolve(queue.length > 1 ? queue.shift() : queue[0])
+        : (execute?.(path, ...rest) ?? Promise.resolve({ data: {} }))
+  }
+  answersAccountMenu.add(instance as object)
+  return instance
+}
+
+/**
+ * A fake for a session whose cookies have gone stale: YouTube confirmed it signed in when it was
+ * logged in, and reports it signed out from then on.
+ */
+function staleSession<T>(instance: T): T {
+  return withAccountMenu(instance, SIGNED_IN_MENU, SIGNED_OUT_MENU)
+}
+
+/**
+ * What the mocked `Innertube.create` hands back: the fake the test queued, answering the account
+ * menu as a signed-in session unless the test already said how it answers. A login is accepted
+ * only for a session YouTube confirms as signed in, so every logged-in fake needs an answer.
+ */
+function answeringAccountMenu(instance: unknown): unknown {
+  const loggedIn =
+    typeof instance === 'object' &&
+    instance !== null &&
+    (instance as { session?: { logged_in?: boolean } }).session?.logged_in === true
+  return loggedIn && !answersAccountMenu.has(instance) ? withAccountMenu(instance) : instance
 }
 
 describe('YouTubeAuthManager transactional cookie updates', () => {
@@ -153,6 +209,45 @@ describe('YouTubeAuthManager transactional cookie updates', () => {
 
     expect(seen[0]?.cookie).toContain('SAPISID=abc')
     expect(seen[1]?.cookie).toBeNull()
+  })
+
+  it('sends and traces nothing for a caller whose request signal is already aborted', async () => {
+    let captured: typeof fetch | undefined
+    create.mockImplementationOnce((options) => {
+      captured = (options as { fetch: typeof fetch }).fetch
+      return Promise.resolve(session(true) as never)
+    })
+    await newManager(new FakeStore()).setCookies('SAPISID=abc; SID=xyz')
+    const wrappedFetch = captured
+    if (wrappedFetch === undefined) {
+      throw new Error('Innertube.create was not given a fetch implementation')
+    }
+    const send = (): Promise<Response> =>
+      wrappedFetch('https://www.youtube.com/youtubei/v1/live_chat/send_message', {
+        method: 'POST',
+        body: JSON.stringify({ richMessage: { textSegments: [{ text: 'hi' }] } })
+      })
+    const network = vi.fn().mockResolvedValue(new Response('', { status: 200 }))
+    vi.stubGlobal('fetch', network)
+    // Send tracing prints a line before the request goes out: with it on, "nothing happened" is
+    // observable beyond the network.
+    vi.stubEnv('POGCHATTER_SEND_DEBUG', '1')
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const gone = AbortSignal.abort(new Error('deadline passed'))
+      await expect(withRequestSignal(gone, send)).rejects.toThrow('deadline passed')
+      expect(network).not.toHaveBeenCalled()
+      expect(log).not.toHaveBeenCalled()
+
+      // The same request under a live signal goes out and is traced.
+      await withRequestSignal(new AbortController().signal, send)
+      expect(network).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+      vi.unstubAllEnvs()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('does not merge Set-Cookie when the final response host is not YouTube', async () => {
@@ -497,8 +592,8 @@ describe('YouTubeAuthManager send resilience', () => {
     create
       .mockResolvedValueOnce(sendInstance(() => Promise.reject(AUTH_401)) as never)
       .mockResolvedValueOnce(
-        sendInstance(() =>
-          Promise.resolve(rawResponse({ actions: [{ addChatItemAction: {} }] }))
+        withAccountMenu(
+          sendInstance(() => Promise.resolve(rawResponse({ actions: [{ addChatItemAction: {} }] })))
         ) as never
       )
     await manager.setCookies('SAPISID=abc; SID=xyz')
@@ -508,23 +603,25 @@ describe('YouTubeAuthManager send resilience', () => {
     expect(create).toHaveBeenCalledTimes(2)
   })
 
-  it('reconnects open readers (onChange) after a send recovers from a 401', async () => {
+  it('announces no identity change when a send recovers from a 401', async () => {
     const onChange = vi.fn()
     const manager = newManagerWith(new FakeStore(), onChange)
+    const rebuilt = withAccountMenu(
+      sendInstance(() => Promise.resolve(rawResponse({ actions: [{ addChatItemAction: {} }] })))
+    )
     create
       .mockResolvedValueOnce(sendInstance(() => Promise.reject(AUTH_401)) as never)
-      .mockResolvedValueOnce(
-        sendInstance(() =>
-          Promise.resolve(rawResponse({ actions: [{ addChatItemAction: {} }] }))
-        ) as never
-      )
+      .mockResolvedValueOnce(rebuilt as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
-    onChange.mockClear() // setCookies fired onChange once
+    const epoch = manager.identityEpoch
+    onChange.mockClear() // setCookies announced the login
 
     await manager.sendMessage('vid12345678', undefined, 'hello')
 
-    // The rebuilt instance superseded the one open readers hold, so they reconnect onto it.
-    expect(onChange).toHaveBeenCalledTimes(1)
+    // The same account is still acting: holders of the epoch get the rebuilt client from
+    // clientForEpoch instead of being told to reconnect.
+    expect(onChange).not.toHaveBeenCalled()
+    expect(manager.clientForEpoch(epoch)).toBe(rebuilt)
   })
 
   it('does not reconnect readers when a send succeeds without recovery', async () => {
@@ -543,44 +640,58 @@ describe('YouTubeAuthManager send resilience', () => {
     expect(onChange).not.toHaveBeenCalled()
   })
 
-  it('reconnects readers after a rebuild even when the retried send fails non-auth (F3-5)', async () => {
+  it('keeps the rebuilt session when the retried send is held', async () => {
     const onChange = vi.fn()
     const manager = newManagerWith(new FakeStore(), onChange)
+    // After the rebuild, the retry reaches YouTube but is held (a non-auth application failure).
+    const rebuilt = withAccountMenu(
+      sendInstance(() =>
+        Promise.resolve(rawResponse({ actions: [{ dimChatItemAction: { itemId: 'x' } }] }))
+      )
+    )
     create
       .mockResolvedValueOnce(sendInstance(() => Promise.reject(AUTH_401)) as never)
-      // After the rebuild, the retry reaches YouTube but is held (a non-auth application failure).
-      .mockResolvedValueOnce(
-        sendInstance(() =>
-          Promise.resolve(rawResponse({ actions: [{ dimChatItemAction: { itemId: 'x' } }] }))
-        ) as never
-      )
+      .mockResolvedValueOnce(rebuilt as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
     onChange.mockClear()
 
     await expect(manager.sendMessage('vid12345678', undefined, 'hello')).rejects.toThrow(
       /held your message/
     )
-    // The session was rebuilt, so readers reconnect onto it even though the retry failed non-auth.
-    expect(onChange).toHaveBeenCalledTimes(1)
+    // The rebuilt client stays in use under the same identity; nothing is announced.
+    expect(manager.readerInnertube()).toBe(rebuilt)
+    expect(onChange).not.toHaveBeenCalled()
     expect(manager.isLoggedIn).toBe(true)
   })
 
-  it('does not retry a non-auth send failure', async () => {
+  it('does not retry a send that got no answer, and reports its delivery as unknown', async () => {
     const store = new FakeStore()
     const manager = newManager(store)
-    create.mockResolvedValueOnce(sendInstance(() => Promise.reject(new Error('boom'))) as never)
+    const boom = new Error('boom')
+    const send = vi.fn(() => Promise.reject(boom))
+    create.mockResolvedValueOnce(sendInstance(send) as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    await expect(manager.sendMessage('vid12345678', undefined, 'hello')).rejects.toThrow('boom')
+    // The request may have reached YouTube, so the caller is told delivery is unknown.
+    await expect(manager.sendMessage('vid12345678', 'UCxyz', 'hello')).rejects.toMatchObject({
+      name: 'DeliveryUnknownError',
+      cause: boom
+    })
+    expect(send).toHaveBeenCalledTimes(1)
     expect(create).toHaveBeenCalledTimes(1)
   })
 
-  it('logs out when a send still fails after rebuilding (session expired)', async () => {
+  it('logs out when the rebuilt session is signed out (session expired)', async () => {
     const store = new FakeStore()
     const manager = newManager(store)
     create
       .mockResolvedValueOnce(sendInstance(() => Promise.reject(AUTH_401)) as never)
-      .mockResolvedValueOnce(sendInstance(() => Promise.reject(AUTH_401)) as never)
+      .mockResolvedValueOnce(
+        withAccountMenu(
+          sendInstance(() => Promise.reject(AUTH_401)),
+          SIGNED_OUT_MENU
+        ) as never
+      )
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     await expect(manager.sendMessage('vid12345678', undefined, 'hello')).rejects.toThrow(
@@ -590,20 +701,37 @@ describe('YouTubeAuthManager send resilience', () => {
     expect(store.get('youtube')).toBeUndefined()
   })
 
-  it('discards a restored session whose cookies no longer authenticate', async () => {
+  it('discards a restored session that YouTube reports signed out, also once rotated', async () => {
     const store = new FakeStore()
     store.set('youtube', { cookie: 'SAPISID=abc; SID=xyz' })
     const manager = newManager(store)
-    // Restore validates, fails auth, rotates once, and retries — both attempts reject.
-    create.mockResolvedValue({
-      session: { logged_in: true },
-      account: { getInfo: vi.fn().mockRejectedValue(AUTH_401) }
-    } as never)
+    // Restore validates, is told the session is signed out, rotates once, and is told so again.
+    create.mockImplementation(() =>
+      Promise.resolve(withAccountMenu(session(true), SIGNED_OUT_MENU))
+    )
 
     await manager.init()
 
     expect(manager.isLoggedIn).toBe(false)
     expect(store.get('youtube')).toBeUndefined()
+  })
+
+  it('keeps stored cookies whose channel list is refused though signed in', async () => {
+    const store = new FakeStore()
+    store.set('youtube', { cookie: 'SAPISID=abc; SID=xyz' })
+    const manager = newManager(store)
+    // Was: deleted. A refused channel list is not YouTube saying the session is signed out.
+    create.mockImplementation(() =>
+      Promise.resolve({
+        session: { logged_in: true },
+        account: { getInfo: vi.fn().mockRejectedValue(AUTH_401) }
+      })
+    )
+
+    await manager.init()
+
+    expect(manager.isLoggedIn).toBe(false)
+    expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=abc; SID=xyz' })
   })
 
   it('discards stored cookies when restore builds a session that is not logged in (S2-8)', async () => {
@@ -736,11 +864,13 @@ describe('YouTubeAuthManager.runMessageAction', () => {
         account: { getInfo: vi.fn().mockResolvedValue([]) },
         actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
       } as never)
-      .mockResolvedValueOnce({
-        session: { logged_in: true },
-        account: { getInfo: vi.fn().mockResolvedValue([]) },
-        actions: { execute: retryExecute }
-      } as never)
+      .mockResolvedValueOnce(
+        withAccountMenu({
+          session: { logged_in: true },
+          account: { getInfo: vi.fn().mockResolvedValue([]) },
+          actions: { execute: retryExecute }
+        }) as never
+      )
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     await expect(manager.runMessageAction('menu-token', 'NOT_INTERESTED')).resolves.toBeUndefined()
@@ -752,7 +882,7 @@ describe('YouTubeAuthManager.runMessageAction', () => {
     })
   })
 
-  it('logs out when a moderation action still fails auth after rebuilding', async () => {
+  it('logs out when the session rebuilt for a moderation action is signed out', async () => {
     const store = new FakeStore()
     const manager = newManager(store)
     create
@@ -761,11 +891,16 @@ describe('YouTubeAuthManager.runMessageAction', () => {
         account: { getInfo: vi.fn().mockResolvedValue([]) },
         actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
       } as never)
-      .mockResolvedValueOnce({
-        session: { logged_in: true },
-        account: { getInfo: vi.fn().mockResolvedValue([]) },
-        actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
-      } as never)
+      .mockResolvedValueOnce(
+        withAccountMenu(
+          {
+            session: { logged_in: true },
+            account: { getInfo: vi.fn().mockResolvedValue([]) },
+            actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
+          },
+          SIGNED_OUT_MENU
+        ) as never
+      )
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     await expect(manager.runMessageAction('menu-token', 'NOT_INTERESTED')).rejects.toThrow(
@@ -773,6 +908,144 @@ describe('YouTubeAuthManager.runMessageAction', () => {
     )
     expect(manager.isLoggedIn).toBe(false)
     expect(store.get('youtube')).toBeUndefined()
+  })
+})
+
+describe('YouTubeAuthManager.runUnattendedHide', () => {
+  beforeEach(() => {
+    create.mockReset()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 200 })))
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const MENU = 'live_chat/get_item_context_menu'
+  const MODERATE = 'live_chat/moderate'
+
+  function menuResponse(items: unknown[]): unknown {
+    return { data: { liveChatItemContextMenuSupportedRenderers: { menuRenderer: { items } } } }
+  }
+
+  /** A moderator-menu item carried as one direct moderation call. */
+  function directItem(iconType: string, label: string, params: string): unknown {
+    return {
+      menuServiceItemRenderer: {
+        text: { runs: [{ text: label }] },
+        icon: { iconType },
+        serviceEndpoint: { commandMetadata: {}, moderateLiveChatEndpoint: { params } }
+      }
+    }
+  }
+
+  const HIDE = directItem('REMOVE_CIRCLE', 'Hide user on this channel', 'hide-token')
+  const REMOVE = directItem('DELETE', 'Remove', 'remove-token')
+
+  /** A manager whose client answers the menu read with `items` and accepts anything else. */
+  async function managerWithMenu(
+    items: unknown[]
+  ): Promise<{ manager: YouTubeAuthManager; execute: ReturnType<typeof vi.fn> }> {
+    const execute = vi.fn(async (endpoint: string) =>
+      endpoint === MENU ? menuResponse(items) : { data: {} }
+    )
+    const manager = newManager(new FakeStore())
+    create.mockResolvedValueOnce({
+      session: { logged_in: true },
+      account: { getInfo: vi.fn().mockResolvedValue([]) },
+      actions: { execute }
+    } as never)
+    await manager.setCookies('SAPISID=abc; SID=xyz')
+    return { manager, execute }
+  }
+
+  const endpointsCalled = (execute: ReturnType<typeof vi.fn>): unknown[] =>
+    execute.mock.calls.map((call) => call[0])
+
+  it('posts only the hide-user item’s own token, after asking the permit once', async () => {
+    const { manager, execute } = await managerWithMenu([REMOVE, HIDE])
+    const proceed = vi.fn(() => true)
+
+    await expect(manager.runUnattendedHide('menu-token', proceed)).resolves.toBe('sent')
+
+    expect(proceed).toHaveBeenCalledTimes(1)
+    expect(execute.mock.calls).toEqual([
+      [MENU, { params: 'menu-token', parse: false }],
+      [MODERATE, { params: 'hide-token', parse: false }]
+    ])
+  })
+
+  const refusedMenus: Record<string, unknown[]> = {
+    'two hide-user items': [
+      HIDE,
+      directItem('REMOVE_CIRCLE', 'Hide user on this channel', 'other-token')
+    ],
+    'a hide-user item behind a confirm dialog': [
+      {
+        menuServiceItemRenderer: {
+          text: { runs: [{ text: 'Hide user on this channel' }] },
+          icon: { iconType: 'REMOVE_CIRCLE' },
+          serviceEndpoint: {
+            confirmDialogEndpoint: {
+              content: {
+                confirmDialogRenderer: {
+                  confirmButton: {
+                    buttonRenderer: {
+                      serviceEndpoint: { moderateLiveChatEndpoint: { params: 'hide-token' } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    ],
+    'an item labelled as the undo': [
+      directItem('REMOVE_CIRCLE', 'Unhide user on this channel', 'unhide-token')
+    ],
+    'only Remove': [REMOVE],
+    'an empty menu': []
+  }
+
+  for (const [name, items] of Object.entries(refusedMenus)) {
+    it(`sends nothing on ${name}, and does not ask the permit`, async () => {
+      const { manager, execute } = await managerWithMenu(items)
+      const proceed = vi.fn(() => true)
+
+      await expect(manager.runUnattendedHide('menu-token', proceed)).resolves.toBe('refused')
+
+      expect(proceed).not.toHaveBeenCalled()
+      expect(endpointsCalled(execute)).toEqual([MENU])
+    })
+  }
+
+  it('sends nothing when the permit is withdrawn while the menu is read again', async () => {
+    let answerMenu: (response: unknown) => void = () => {}
+    const { manager, execute } = await managerWithMenu([HIDE])
+    execute.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answerMenu = resolve
+        })
+    )
+    let wanted = true
+    const running = manager.runUnattendedHide('menu-token', () => wanted)
+    await vi.waitFor(() => expect(endpointsCalled(execute)).toEqual([MENU]))
+
+    wanted = false
+    answerMenu(menuResponse([HIDE]))
+
+    await expect(running).resolves.toBe('abandoned')
+    expect(endpointsCalled(execute)).toEqual([MENU])
+  })
+
+  it('refuses when logged out, without asking the permit', async () => {
+    const manager = newManager(new FakeStore())
+    const proceed = vi.fn(() => true)
+    await expect(manager.runUnattendedHide('menu-token', proceed)).rejects.toThrow(
+      /Log in to YouTube/
+    )
+    expect(proceed).not.toHaveBeenCalled()
   })
 })
 
@@ -806,10 +1079,15 @@ describe('YouTubeAuthManager.getMessageActions', () => {
 
   it('recovers from a stale-session 401 on the menu fetch and returns the parsed actions', async () => {
     const manager = newManager(new FakeStore())
+    // The refused session is one YouTube reports signed out; the rebuilt one is signed in.
     create
-      .mockResolvedValueOnce(instanceExecuting(vi.fn().mockRejectedValue(AUTH_401)) as never)
       .mockResolvedValueOnce(
-        instanceExecuting(vi.fn().mockResolvedValue(menuResponse([removeItem]))) as never
+        staleSession(instanceExecuting(vi.fn().mockRejectedValue(AUTH_401))) as never
+      )
+      .mockResolvedValueOnce(
+        withAccountMenu(
+          instanceExecuting(vi.fn().mockResolvedValue(menuResponse([removeItem])))
+        ) as never
       )
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
@@ -832,70 +1110,25 @@ describe('YouTubeAuthManager.getMessageActions', () => {
     await expect(newManager(new FakeStore()).getMessageActions('menu-token')).resolves.toEqual([])
   })
 
-  it('reconnects open readers after the menu recovery rebuilds the session', async () => {
+  it('makes the rebuilt client current without announcing an identity change', async () => {
     const onChange = vi.fn()
     const manager = newManagerWith(new FakeStore(), onChange)
+    const rebuilt = withAccountMenu(
+      instanceExecuting(vi.fn().mockResolvedValue(menuResponse([removeItem])))
+    )
     create
-      .mockResolvedValueOnce(instanceExecuting(vi.fn().mockRejectedValue(AUTH_401)) as never)
       .mockResolvedValueOnce(
-        instanceExecuting(vi.fn().mockResolvedValue(menuResponse([removeItem]))) as never
+        staleSession(instanceExecuting(vi.fn().mockRejectedValue(AUTH_401))) as never
       )
+      .mockResolvedValueOnce(rebuilt as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
+    const epoch = manager.identityEpoch
     onChange.mockClear()
 
     await manager.getMessageActions('menu-token')
 
-    // The rebuilt session must reach open readers, like the write-path recovery (S2-5).
-    expect(onChange).toHaveBeenCalledTimes(1)
-  })
-})
-
-describe('YouTubeAuthManager.recoverReads', () => {
-  beforeEach(() => {
-    create.mockReset()
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 200 })))
-  })
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  it('rotates, rebuilds, and reconnects readers on a read auth failure', async () => {
-    const onChange = vi.fn()
-    const manager = newManagerWith(new FakeStore(), onChange)
-    create
-      .mockResolvedValueOnce(session(true) as never) // login
-      .mockResolvedValueOnce(session(true) as never) // rebuild
-    await manager.setCookies('SAPISID=abc; SID=xyz')
-    onChange.mockClear()
-
-    await manager.recoverReads()
-
-    // login + rebuild = 2 creates; the rebuild reconnects open readers via onChange.
-    expect(create).toHaveBeenCalledTimes(2)
-    expect(onChange).toHaveBeenCalledTimes(1)
-  })
-
-  it('debounces repeated read recoveries so the single-use rotation is not hammered', async () => {
-    const onChange = vi.fn()
-    const manager = newManagerWith(new FakeStore(), onChange)
-    create.mockResolvedValue(session(true) as never)
-    await manager.setCookies('SAPISID=abc; SID=xyz')
-    onChange.mockClear()
-
-    await manager.recoverReads()
-    await manager.recoverReads() // within the debounce window → a no-op
-
-    expect(create).toHaveBeenCalledTimes(2) // login + a single rebuild
-    expect(onChange).toHaveBeenCalledTimes(1)
-  })
-
-  it('is a no-op when logged out', async () => {
-    const onChange = vi.fn()
-    const manager = newManagerWith(new FakeStore(), onChange)
-
-    await manager.recoverReads()
-
-    expect(create).not.toHaveBeenCalled()
+    // Open readers hold the epoch, not the client: their next request gets the rebuilt one.
+    expect(manager.clientForEpoch(epoch)).toBe(rebuilt)
     expect(onChange).not.toHaveBeenCalled()
   })
 })
@@ -927,7 +1160,11 @@ describe('YouTubeAuthManager.fetchLiveChatBootstrap', () => {
       })
     })
     try {
-      const pending = manager.fetchLiveChatBootstrap('cont-token', 'vid12345678')
+      const pending = manager.fetchLiveChatBootstrap(
+        'cont-token',
+        manager.identityEpoch,
+        'vid12345678'
+      )
       await vi.advanceTimersByTimeAsync(6000)
       await expect(pending).resolves.toBeUndefined()
     } finally {
@@ -941,17 +1178,20 @@ describe('YouTubeAuthManager.fetchLiveChatBootstrap', () => {
       '<script>window["ytInitialData"] = {"x":1,"r":"liveChatAutoModMessageRenderer"};</script>'
     vi.stubGlobal('fetch', () => Promise.resolve(new Response(html, { status: 200 })))
 
-    await expect(manager.fetchLiveChatBootstrap('cont-token', 'vid12345678')).resolves.toEqual({
+    await expect(
+      manager.fetchLiveChatBootstrap('cont-token', manager.identityEpoch, 'vid12345678')
+    ).resolves.toEqual({
       x: 1,
       r: 'liveChatAutoModMessageRenderer'
     })
   })
 
-  it('recovers from a 401 on the bootstrap GET, then returns the retried snapshot (S2-4)', async () => {
+  it('recovers from a 401 on the bootstrap GET, then returns the retried snapshot', async () => {
     const manager = newManager(new FakeStore())
+    // The refused session is one YouTube reports signed out; the rebuilt one is signed in.
     create
-      .mockResolvedValueOnce(session(true) as never) // login
-      .mockResolvedValueOnce(session(true) as never) // rebuild after the rotate
+      .mockResolvedValueOnce(staleSession(session(true)) as never) // login
+      .mockResolvedValueOnce(withAccountMenu(session(true)) as never) // rebuild after the rotate
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     const html = '<script>window["ytInitialData"] = {"ok":true};</script>'
@@ -973,47 +1213,12 @@ describe('YouTubeAuthManager.fetchLiveChatBootstrap', () => {
       return Promise.resolve(new Response('', { status: 200 }))
     })
 
-    await expect(manager.fetchLiveChatBootstrap('cont-token', 'vid12345678')).resolves.toEqual({
+    await expect(
+      manager.fetchLiveChatBootstrap('cont-token', manager.identityEpoch, 'vid12345678')
+    ).resolves.toEqual({
       ok: true
     })
     expect(liveChatHits).toBe(2)
-  })
-
-  it('a debounced recoverReads after a bootstrap rebuild still reconnects open readers (F3-2)', async () => {
-    const onChange = vi.fn()
-    const manager = newManagerWith(new FakeStore(), onChange)
-    create
-      .mockResolvedValueOnce(session(true) as never) // login
-      .mockResolvedValueOnce(session(true) as never) // rebuild during the bootstrap recovery
-    await manager.setCookies('SAPISID=abc; SID=xyz')
-    onChange.mockClear()
-
-    const html = '<script>window["ytInitialData"] = {"ok":true};</script>'
-    let liveChatHits = 0
-    vi.stubGlobal('fetch', (input: unknown) => {
-      const url = String(input)
-      if (url.includes('/live_chat?')) {
-        liveChatHits += 1
-        return Promise.resolve(
-          liveChatHits === 1
-            ? new Response('', { status: 401 })
-            : new Response(html, { status: 200 })
-        )
-      }
-      if (url.includes('RotateCookiesPage')) {
-        return Promise.resolve(new Response("init('-1', 0.0)", { status: 200 }))
-      }
-      return Promise.resolve(new Response('', { status: 200 }))
-    })
-
-    // Bootstrap recovery rebuilds auth without reconnecting (it runs inside a connect).
-    await manager.fetchLiveChatBootstrap('cont-token', 'vid12345678')
-    expect(onChange).not.toHaveBeenCalled()
-
-    // The reader's first poll 401s → recoverReads. Its rotation is debounced (the bootstrap just
-    // rotated), but the pending reconnect from that rebuild still fires so the reader rebinds.
-    await manager.recoverReads()
-    expect(onChange).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -1195,27 +1400,32 @@ describe('YouTubeAuthManager.checkSendRestriction', () => {
     await expect(manager.checkSendRestriction('cont-token')).resolves.toBeUndefined()
   })
 
-  it('recovers from a stale-auth 401 and reports the restriction after the rebuild (S2-4)', async () => {
+  it('recovers from a stale-auth 401 and reports the restriction after the rebuild', async () => {
     const manager = newManager(new FakeStore())
+    // The refused session is one YouTube reports signed out; the rebuilt one is signed in.
     create
-      .mockResolvedValueOnce({
-        session: { logged_in: true },
-        account: { getInfo: vi.fn().mockResolvedValue([]) },
-        actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
-      } as never)
-      .mockResolvedValueOnce({
-        session: { logged_in: true },
-        account: { getInfo: vi.fn().mockResolvedValue([]) },
-        actions: {
-          execute: vi.fn().mockResolvedValue(
-            chatResponse({
-              liveChatRestrictedParticipationRenderer: {
-                message: { runs: [{ text: 'Members-only mode' }] }
-              }
-            })
-          )
-        }
-      } as never)
+      .mockResolvedValueOnce(
+        staleSession({
+          session: { logged_in: true },
+          account: { getInfo: vi.fn().mockResolvedValue([]) },
+          actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
+        }) as never
+      )
+      .mockResolvedValueOnce(
+        withAccountMenu({
+          session: { logged_in: true },
+          account: { getInfo: vi.fn().mockResolvedValue([]) },
+          actions: {
+            execute: vi.fn().mockResolvedValue(
+              chatResponse({
+                liveChatRestrictedParticipationRenderer: {
+                  message: { runs: [{ text: 'Members-only mode' }] }
+                }
+              })
+            )
+          }
+        }) as never
+      )
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     await expect(manager.checkSendRestriction('cont-token')).resolves.toBe('Members-only mode')
@@ -1232,7 +1442,7 @@ describe('YouTubeAuthManager.getEmojiCatalog', () => {
     vi.unstubAllGlobals()
   })
 
-  it('recovers from a stale-auth 401 and returns the catalog after the rebuild (S2-4)', async () => {
+  it('recovers from a stale-auth 401 and returns the catalog after the rebuild', async () => {
     const manager = newManager(new FakeStore())
     const emojiResponse = {
       data: {
@@ -1263,17 +1473,22 @@ describe('YouTubeAuthManager.getEmojiCatalog', () => {
         }
       }
     }
+    // The refused session is one YouTube reports signed out; the rebuilt one is signed in.
     create
-      .mockResolvedValueOnce({
-        session: { logged_in: true },
-        account: { getInfo: vi.fn().mockResolvedValue([]) },
-        actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
-      } as never)
-      .mockResolvedValueOnce({
-        session: { logged_in: true },
-        account: { getInfo: vi.fn().mockResolvedValue([]) },
-        actions: { execute: vi.fn().mockResolvedValue(emojiResponse) }
-      } as never)
+      .mockResolvedValueOnce(
+        staleSession({
+          session: { logged_in: true },
+          account: { getInfo: vi.fn().mockResolvedValue([]) },
+          actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
+        }) as never
+      )
+      .mockResolvedValueOnce(
+        withAccountMenu({
+          session: { logged_in: true },
+          account: { getInfo: vi.fn().mockResolvedValue([]) },
+          actions: { execute: vi.fn().mockResolvedValue(emojiResponse) }
+        }) as never
+      )
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     const emojis = await manager.getEmojiCatalog('cont-token')
@@ -1391,12 +1606,15 @@ describe('YouTubeAuthManager channel-activity panel', () => {
   }
 
   // YouTube answers this panel with HTTP 403 to every account that doesn't moderate the chat,
-  // signed in or not (owner-run probe, same request builder as the app). That is a refusal, not
-  // an aged-out cookie: it must not rotate the cookies or reconnect the readers.
-  it('reports a refused panel without rotating, rebuilding or reconnecting', async () => {
+  // signed in or not (owner-run probe, same request builder as the app). For a session the
+  // account menu confirms as signed in that is a refusal, not an aged-out cookie: it must not
+  // rotate the cookies or announce an identity change.
+  it('reports a panel refused to a signed-in session without rotating or rebuilding', async () => {
     const onChange = vi.fn()
     const manager = newManagerWith(new FakeStore(), onChange)
-    create.mockResolvedValue(panelInstance(vi.fn().mockRejectedValue(PANEL_403)) as never)
+    create.mockResolvedValue(
+      withAccountMenu(panelInstance(vi.fn().mockRejectedValue(PANEL_403))) as never
+    )
     await manager.setCookies('SAPISID=abc; SID=xyz')
     onChange.mockClear()
     fetchSpy.mockClear()
@@ -1404,22 +1622,6 @@ describe('YouTubeAuthManager channel-activity panel', () => {
     await expect(manager.readChannelActivity(CHANNEL, 'aaaaaaaaaaa', AUTHOR)).resolves.toEqual({
       kind: 'refused'
     })
-    expect(create).toHaveBeenCalledTimes(1)
-    expect(fetchSpy).not.toHaveBeenCalled()
-    expect(onChange).not.toHaveBeenCalled()
-  })
-
-  it('keeps the user card’s moderation history from rotating the session on a refusal', async () => {
-    const onChange = vi.fn()
-    const manager = newManagerWith(new FakeStore(), onChange)
-    create.mockResolvedValue(panelInstance(vi.fn().mockRejectedValue(PANEL_403)) as never)
-    await manager.setCookies('SAPISID=abc; SID=xyz')
-    onChange.mockClear()
-    fetchSpy.mockClear()
-
-    await expect(
-      manager.getChannelActivity(CHANNEL, 'aaaaaaaaaaa', AUTHOR)
-    ).resolves.toBeUndefined()
     expect(create).toHaveBeenCalledTimes(1)
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(onChange).not.toHaveBeenCalled()
@@ -1471,12 +1673,18 @@ describe('YouTubeAuthManager rebuild after the login changed', () => {
     const onChange = vi.fn()
     const store = new FakeStore()
     const manager = newManagerWith(store, onChange)
-    create.mockResolvedValueOnce(session(true) as never)
+    // A session whose reads are refused and that YouTube reports signed out: a read recovers it.
+    const stale = {
+      session: { logged_in: true },
+      account: { getInfo: vi.fn().mockResolvedValue([]) },
+      actions: { execute: vi.fn().mockRejectedValue(AUTH_401) }
+    }
+    create.mockResolvedValueOnce(staleSession(stale) as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
-    const held = heldCreate(session(true))
+    const held = heldCreate(withAccountMenu(session(true)))
     onChange.mockClear()
 
-    const recovery = manager.recoverReads()
+    const recovery = manager.getMessageActions('menu-token')
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
     manager.logout()
     held.release()
@@ -1495,7 +1703,7 @@ describe('YouTubeAuthManager rebuild after the login changed', () => {
     )
     create.mockResolvedValueOnce(sendInstance(() => Promise.reject(AUTH_401)) as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
-    const held = heldCreate(sendInstance(retried))
+    const held = heldCreate(withAccountMenu(sendInstance(retried)))
 
     const send = manager.sendMessage('vid12345678', undefined, 'hello')
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))

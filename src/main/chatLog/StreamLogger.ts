@@ -123,7 +123,10 @@ export class StreamLogger {
     if (event.kind !== 'message' && event.kind !== 'replace' && event.kind !== 'clear') {
       return
     }
-    const at = event.kind === 'clear' ? this.#now() : event.message.timestamp
+    // A removal is filed and stamped with the platform's time for it when it sent one (Twitch), so
+    // a reader compares it with message times from the same clock; else with the local time.
+    const at =
+      event.kind === 'clear' ? (event.target.sentAt ?? this.#now()) : event.message.timestamp
     const file = this.#fileFor(this.#targetFor(event, at))
     if (file === undefined) {
       return

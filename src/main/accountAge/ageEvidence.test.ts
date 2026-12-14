@@ -79,24 +79,83 @@ describe('readJoinedText', () => {
     })
   })
 
-  it('has no text for a panel without one, or with two that disagree', () => {
-    expect(readJoinedText(panel([heading]))).toEqual({ kind: 'no-text' })
-    expect(
-      readJoinedText(panel([identity('Joined 9 years ago'), identity('Joined 2 days ago')]))
-    ).toEqual({ kind: 'no-text' })
+  /** The author's identity section as captured, less its join text. */
+  const identityWithoutJoinText = {
+    liveChatProfileIdentityViewModel: {
+      channelName: { content: '@somechatter' },
+      channelSubscriberCount: { content: '4 subscribers' }
+    }
+  }
+
+  it('has no text only for the author’s identity section without a join text', () => {
+    expect(readJoinedText(panel([identityWithoutJoinText, heading]))).toEqual({ kind: 'no-text' })
   })
 
+  // A list with only a heading, and an empty list, used to be `no-text`, which is remembered as
+  // "not found" for the account. Neither shows the author's identity section, so neither says
+  // the author has no join date: they are inconclusive.
+  it('is an unexpected shape for a panel list that does not hold the identity section', () => {
+    for (const items of [
+      [],
+      [heading],
+      [null, 'text', 7],
+      [{ liveChatProfileIdentityViewModel: {} }],
+      [{ liveChatProfileIdentityViewModel: { channelSubscriberCount: { content: '4' } } }],
+      [{ liveChatProfileIdentityViewModel: { channelName: { content: '' } } }],
+      [{ liveChatProfileIdentityViewModel: 'identity' }]
+    ]) {
+      expect(readJoinedText(panel(items))).toEqual({ kind: 'unexpected-shape' })
+    }
+  })
+
+  it('is an unexpected shape when the join text field is there but holds no text', () => {
+    for (const channelCreateTime of [
+      undefined,
+      null,
+      '',
+      'Joined 2 days ago',
+      {},
+      { content: 3 },
+      { content: '' }
+    ]) {
+      const item = {
+        liveChatProfileIdentityViewModel: {
+          channelName: { content: '@somechatter' },
+          channelCreateTime
+        }
+      }
+      expect(readJoinedText(panel([item, identity('Joined 9 years ago')]))).toEqual({
+        kind: 'unexpected-shape'
+      })
+    }
+  })
+
+  // Was `no-text`, which is remembered as "not found" for the account: two join texts that
+  // disagree say nothing certain about it, so the answer is inconclusive instead.
+  it('is an unexpected shape when two join texts disagree; the same text twice is one text', () => {
+    expect(
+      readJoinedText(panel([identity('Joined 9 years ago'), identity('Joined 2 days ago')]))
+    ).toEqual({ kind: 'unexpected-shape' })
+    expect(
+      readJoinedText(panel([identity('Joined 9 years ago'), identity('Joined 9 years ago')]))
+    ).toEqual({ kind: 'text', text: 'Joined 9 years ago' })
+  })
+
+  // The list here used to hold only a heading; it now holds the identity section without a join
+  // text, since a list without that section is no longer `no-text`. The point is unchanged.
   it('ignores a join text anywhere but the panel list', () => {
     const elsewhere = {
-      ...(panel([heading]) as object),
+      ...(panel([identityWithoutJoinText, heading]) as object),
       other: { a: identity('Joined 2 days ago') }
     }
     expect(readJoinedText(elsewhere)).toEqual({ kind: 'no-text' })
   })
 
-  it('is not a panel for any other shape', () => {
+  // The kind was named `no-panel` and read as "this account doesn't moderate here"; a response
+  // that isn't the panel proves nothing about the column, so it is named for what it is.
+  it('is an unexpected shape for anything that is not the panel', () => {
     for (const value of [undefined, null, 'x', 1, [], {}, { content: {} }]) {
-      expect(readJoinedText(value)).toEqual({ kind: 'no-panel' })
+      expect(readJoinedText(value)).toEqual({ kind: 'unexpected-shape' })
     }
   })
 })

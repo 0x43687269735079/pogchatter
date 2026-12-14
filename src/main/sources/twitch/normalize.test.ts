@@ -3,6 +3,7 @@ import { donationFrom } from '@shared/donationFrom'
 import { donationTotals } from '@shared/donationTotals'
 import { messageLine } from '@main/chatLog/logLines'
 import { buildEmoteImageUrl, type ChatMessage as TwitchChatMessage } from '@twurple/chat'
+import type { ChatMessage } from '@shared/model'
 import {
   decodeTwitchMenuToken,
   encodeTwitchMenuToken,
@@ -11,7 +12,8 @@ import {
   normalizeTwitchMessage,
   normalizeTwitchNotice,
   normalizeTwitchSub,
-  normalizeTwitchSubGift
+  normalizeTwitchSubGift,
+  twitchClearTarget
 } from '@main/sources/twitch/normalize'
 
 /** A minimal twurple ChatMessage covering the fields `normalizeTwitchMessage` reads. */
@@ -324,6 +326,88 @@ describe('normalizeTwitchNotice', () => {
     expect(message.system).toBe(true)
     expect(message.fragments).toEqual([{ type: 'text', text: 'Raider is raiding with 50 viewers' }])
     expect(message.author.name).toBe('raider')
+  })
+})
+
+describe('Twitch removal time', () => {
+  // Twurple 8.1.4 hands CLEARCHAT (ban, timeout, chat clear) and CLEARMSG lines over with their
+  // IRC tags (`msg.tags`); both carry `tmi-sent-ts` as Twitch documents them.
+  const SENT = 1_781_000_000_000
+  const tagged = (tag: string | undefined): Map<string, string> =>
+    new Map<string, string>(tag === undefined ? [] : [['tmi-sent-ts', tag]])
+
+  it.each([
+    ['a ban or timeout', { userId: '200000001' }],
+    ['one message', { messageId: 'dbb10be8-581e-4f22-ba12-2001e088529d' }],
+    ['the whole chat', {}]
+  ])('carries the time Twitch sent a removal of %s', (_, target) => {
+    expect(twitchClearTarget(target, tagged(String(SENT)))).toEqual({ ...target, sentAt: SENT })
+  })
+
+  it.each([
+    ['absent', undefined],
+    ['empty', ''],
+    ['not a number', 'soon'],
+    ['zero', '0'],
+    ['negative', '-5'],
+    ['infinite', 'Infinity'],
+    ['beyond the largest date', '9000000000000000']
+  ])('carries no time for a removal with tmi-sent-ts %s', (_, tag) => {
+    const target = { userId: '200000001' }
+    expect(twitchClearTarget(target, tagged(tag))).toEqual({ userId: '200000001' })
+  })
+
+  it('leaves the target it was given unchanged', () => {
+    const target = { userId: '200000001' }
+    twitchClearTarget(target, tagged(String(SENT)))
+    expect(target).toEqual({ userId: '200000001' })
+  })
+})
+
+describe('Twitch platform timestamp mark', () => {
+  // Twurple 8.1.4 builds `date` from the `tmi-sent-ts` tag alone (`new Date(Number(tag))`), so a
+  // line as Twitch sends it has both, and one without the tag has an invalid date.
+  const SENT = 1_781_000_000_000
+  function sentAt(tag: string | undefined): TwitchChatMessage {
+    const tags = new Map<string, string>(tag === undefined ? [] : [['tmi-sent-ts', tag]])
+    const msg = ircMessage({}, tags) as unknown as { date: Date }
+    msg.date = new Date(Number(tag))
+    return msg as unknown as TwitchChatMessage
+  }
+  const subInfo = { plan: '1000', planName: 'Tier 1', isPrime: false, months: 1 }
+
+  it('marks a chat message whose tmi-sent-ts tag is a usable time', () => {
+    const message = normalizeTwitchMessage('s', 'hi', sentAt(String(SENT)))
+    expect(message.timestamp).toBe(SENT)
+    expect(message.platformTimestamp).toBe(true)
+  })
+
+  it.each([
+    ['absent', undefined],
+    ['empty', ''],
+    ['not a number', 'soon'],
+    ['zero', '0'],
+    ['negative', '-5'],
+    ['infinite', 'Infinity'],
+    // Finite, but past the largest time a Date can hold (8.64e15 ms): the built time is NaN.
+    ['beyond the largest date', '9000000000000000']
+  ])('leaves a chat message with tmi-sent-ts %s unmarked', (_, tag) => {
+    expect(normalizeTwitchMessage('s', 'hi', sentAt(tag))).not.toHaveProperty('platformTimestamp')
+  })
+
+  it('marks every kind of USERNOTICE line the same way', () => {
+    const build = (msg: TwitchChatMessage): ChatMessage[] => [
+      normalizeTwitchNotice('s', msg, 'A raid'),
+      normalizeTwitchAnnouncement('s', 'hello chat', msg),
+      normalizeTwitchSub('s', subInfo as never, msg, 'sub'),
+      normalizeTwitchSubGift('s', { ...subInfo, displayName: 'Rec' } as never, msg),
+      normalizeTwitchCommunitySub('s', { plan: '1000', count: 5 } as never, msg)
+    ]
+    const marked = build(sentAt(String(SENT))).map((m) => m.platformTimestamp)
+    expect(marked).toEqual([true, true, true, true, true])
+    for (const message of build(sentAt(undefined))) {
+      expect(message).not.toHaveProperty('platformTimestamp')
+    }
   })
 })
 

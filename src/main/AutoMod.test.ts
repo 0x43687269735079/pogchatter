@@ -9,6 +9,10 @@ import type {
 } from '@shared/model'
 import type { AgeLookup } from '@main/accountAge/AccountAgeResolver'
 import { AutoMod, banAction, matchBanRule } from '@main/AutoMod'
+import type { UnattendedBanResult } from '@main/sources/ChatSource'
+
+/** The platform time every built line carries unless a test gives its own. */
+const SENT = Date.parse('2026-12-13T20:00:00Z')
 
 function message(
   // menuToken admits an explicit `undefined` so a test can model a message with no action menu.
@@ -23,7 +27,9 @@ function message(
     id: overrides.id ?? `m-${name}`,
     platform: overrides.platform ?? 'twitch',
     channelId: 'twitch:chan',
-    timestamp: 0,
+    // A live line as the sources deliver it: its time is the platform's own.
+    timestamp: overrides.timestamp ?? SENT,
+    platformTimestamp: true,
     author: {
       id: overrides.author?.id ?? `id-${name}`,
       name,
@@ -41,26 +47,66 @@ function message(
 
 const BAN: ChatAction = { id: 'ban', label: 'Ban user', destructive: true }
 
+/**
+ * The ban dependency as the platform side behaves once it has found its ban item: it asks
+ * `proceed` immediately before sending and sends only on true.
+ */
+async function sendsIfPermitted(
+  _channelId: string,
+  _menuToken: string,
+  proceed: () => boolean
+): Promise<UnattendedBanResult> {
+  return proceed() ? 'sent' : 'abandoned'
+}
+
+/** What the notice says when no ban item is safe to run unattended. */
+const NO_SAFE_BAN = 'found no ban action that is safe to run here'
+
+/** The permit argument of a ban call: AutoMod's own function, whatever it is. */
+const PERMIT = expect.any(Function) as unknown
+
 interface Harness {
   mod: AutoMod
   settings: PrebanSettings
   actions: ReturnType<typeof vi.fn>
   run: ReturnType<typeof vi.fn>
   emitted: ChatEvent[]
+  /** Columns that have been closed; every other column counts as open. */
+  closed: Set<string>
 }
 
 function harness(rules: BanRule[], overrides: Partial<PrebanSettings> = {}): Harness {
   const settings: PrebanSettings = { enabled: true, dryRun: false, rules, ...overrides }
   const actions = vi.fn().mockResolvedValue([BAN])
-  const run = vi.fn().mockResolvedValue(undefined)
+  const run = vi.fn(sendsIfPermitted)
   const emitted: ChatEvent[] = []
+  const closed = new Set<string>()
   const mod = new AutoMod({
     settings: () => settings,
     getMessageActions: actions,
-    runMessageAction: run,
+    runUnattendedBan: run,
+    hasChannel: (channelId) => !closed.has(channelId),
     emit: (event) => emitted.push(event)
   })
-  return { mod, settings, actions, run, emitted }
+  return { mod, settings, actions, run, emitted, closed }
+}
+
+interface Held<T> {
+  resolve: (value: T) => void
+  reject: (reason: unknown) => void
+}
+
+/** Make the next call of `mock` wait until the test settles it. */
+function hold<T>(mock: ReturnType<typeof vi.fn>): Held<T> {
+  const held: Held<T> = { resolve: () => {}, reject: () => {} }
+  mock.mockImplementationOnce(
+    () =>
+      new Promise<T>((resolve, reject) => {
+        held.resolve = resolve
+        held.reject = reject
+      })
+  )
+  return held
 }
 
 function noticeTexts(emitted: ChatEvent[]): string[] {
@@ -123,27 +169,94 @@ describe('matchBanRule', () => {
   })
 })
 
+/** The moderator menu's items as the YouTube menu parser reports them. */
+const YT_REMOVE: ChatAction = {
+  id: 'DELETE',
+  label: 'Remove',
+  destructive: true,
+  directModerate: true
+}
+const YT_TIMEOUT: ChatAction = {
+  id: 'HOURGLASS',
+  label: 'Put user in timeout',
+  destructive: true,
+  timeoutDurations: [10, 300, 86400]
+}
+const YT_HIDE: ChatAction = {
+  id: 'REMOVE_CIRCLE',
+  label: 'Hide user on this channel',
+  destructive: true,
+  directModerate: true
+}
+const YT_REPORT: ChatAction = { id: 'FLAG', label: 'Report', destructive: false }
+
 describe('banAction', () => {
-  it("selects Twitch's ban id and YouTube's REMOVE_CIRCLE", () => {
-    expect(banAction([BAN])?.id).toBe('ban')
-    expect(
-      banAction([
-        { id: 'FLAG', label: 'Report', destructive: false },
-        { id: 'REMOVE_CIRCLE', label: 'Hide user on this channel', destructive: true }
-      ])?.id
-    ).toBe('REMOVE_CIRCLE')
+  it("selects Twitch's ban id on Twitch", () => {
+    expect(banAction([YT_HIDE, BAN], 'twitch')).toBe(BAN)
   })
 
-  it('falls back to a destructive non-timeout action labelled like a ban', () => {
-    const actions: ChatAction[] = [
-      { id: 'HOURGLASS', label: 'Put user in timeout', destructive: true, timeoutDurations: [60] },
-      { id: 'NEW_ICON', label: 'Hide user on this channel', destructive: true }
+  it("selects YouTube's hide-user item: REMOVE_CIRCLE run as one direct moderation call", () => {
+    expect(banAction([YT_REPORT, YT_REMOVE, YT_TIMEOUT, YT_HIDE], 'youtube')).toBe(YT_HIDE)
+    // The label plays no part: the same item under another wording is still the one.
+    const reworded: ChatAction = { ...YT_HIDE, label: 'Masquer l’utilisateur', destructive: false }
+    expect(banAction([reworded], 'youtube')).toBe(reworded)
+  })
+
+  it('refuses a YouTube menu with two hide-user items: there is no telling which is meant', () => {
+    expect(banAction([YT_HIDE, { ...YT_HIDE, label: 'Hide user' }], 'youtube')).toBeUndefined()
+  })
+
+  it('refuses REMOVE_CIRCLE on YouTube when the item is not a direct moderation call', () => {
+    const behindDialog: ChatAction = {
+      id: 'REMOVE_CIRCLE',
+      label: 'Hide user on this channel',
+      destructive: true
+    }
+    expect(banAction([behindDialog], 'youtube')).toBeUndefined()
+  })
+
+  it('never takes Remove, a timeout or an item that only reads like a ban, on YouTube', () => {
+    // An earlier version fell back to any destructive item labelled "ban" or "hide"; a label is
+    // not evidence of what an item does, so that fallback is gone.
+    const labelled: ChatAction[] = [
+      {
+        id: 'NEW_ICON',
+        label: 'Hide user on this channel',
+        destructive: true,
+        directModerate: true
+      },
+      { id: 'GAVEL', label: 'Ban', destructive: true, directModerate: true }
     ]
-    expect(banAction(actions)?.id).toBe('NEW_ICON')
+    expect(banAction([YT_REMOVE, YT_TIMEOUT, ...labelled], 'youtube')).toBeUndefined()
   })
 
-  it('returns undefined for a viewer menu (report/block only)', () => {
-    expect(banAction([{ id: 'FLAG', label: 'Report', destructive: false }])).toBeUndefined()
+  it('keeps each platform to its own item', () => {
+    expect(banAction([YT_HIDE], 'twitch')).toBeUndefined()
+    expect(banAction([BAN, { ...BAN, directModerate: true }], 'youtube')).toBeUndefined()
+  })
+
+  it('returns undefined for a viewer menu (report/block only) and an empty one', () => {
+    expect(banAction([YT_REPORT], 'twitch')).toBeUndefined()
+    expect(banAction([YT_REPORT], 'youtube')).toBeUndefined()
+    expect(banAction([], 'youtube')).toBeUndefined()
+  })
+
+  it('never takes an item labelled as the undo, whatever else it carries', () => {
+    for (const label of ['Unhide user on this channel', 'UNHIDE USER', 'Un-hide user', 'Unban']) {
+      expect(banAction([{ ...YT_HIDE, label }], 'youtube')).toBeUndefined()
+      expect(banAction([{ ...BAN, label }], 'twitch')).toBeUndefined()
+    }
+  })
+
+  it('skips an undo item and still takes the real one beside it', () => {
+    const unhide: ChatAction = { ...YT_HIDE, label: 'Unhide user on this channel' }
+    expect(banAction([unhide, YT_HIDE], 'youtube')).toBe(YT_HIDE)
+    expect(banAction([{ ...BAN, label: 'Unban user' }, BAN], 'twitch')).toBe(BAN)
+  })
+
+  it('does not take a label that merely starts with "un" for the undo', () => {
+    const reworded: ChatAction = { ...YT_HIDE, label: 'Hide unwanted user' }
+    expect(banAction([reworded], 'youtube')).toBe(reworded)
   })
 })
 
@@ -153,7 +266,7 @@ describe('AutoMod', () => {
   it('bans a matching author on their first message and audits it', async () => {
     const h = harness(rules)
     await h.mod.onMessage('twitch:chan', message())
-    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
+    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', PERMIT)
     expect(noticeTexts(h.emitted).join('')).toContain('banned "baduser"')
     expect(noticeTexts(h.emitted).join('')).toContain('from rae mods')
   })
@@ -193,6 +306,18 @@ describe('AutoMod', () => {
     expect(h.actions).not.toHaveBeenCalled()
   })
 
+  it('never actions a YouTube membership or gift card, though it is no system line', async () => {
+    const h = harness(rules)
+    const line = message({ platform: 'youtube' })
+    for (const kind of ['membership', 'membership_gift'] as const) {
+      await h.mod.onMessage('twitch:chan', { ...line, id: `card-${kind}`, highlight: { kind } })
+    }
+    expect(h.actions).not.toHaveBeenCalled()
+    // The same author's Super Chat and plain line are still acted on.
+    await h.mod.onMessage('twitch:chan', { ...line, highlight: { kind: 'superchat' } })
+    expect(h.actions).toHaveBeenCalledTimes(1)
+  })
+
   it('reports "can\'t moderate here" once per channel when the menu offers no ban', async () => {
     const h = harness(rules)
     h.actions.mockResolvedValue([{ id: 'FLAG', label: 'Report', destructive: false }])
@@ -200,7 +325,7 @@ describe('AutoMod', () => {
     await h.mod.onMessage('twitch:chan', message({ name: 'baduserette' }))
     expect(h.run).not.toHaveBeenCalled()
     const notices = noticeTexts(h.emitted)
-    expect(notices.filter((text) => text.includes("can't moderate here"))).toHaveLength(1)
+    expect(notices.filter((text) => text.includes(NO_SAFE_BAN))).toHaveLength(1)
   })
 
   it('rate-caps a runaway rule: skips past the cap, notices once, retries after the window', async () => {
@@ -218,7 +343,9 @@ describe('AutoMod', () => {
     expect(h.run).toHaveBeenCalledTimes(6)
   })
 
-  it('dry-run verdicts count against the rate cap and dedupe per author', async () => {
+  // Was: verdicts counted against the cap (5 verdicts, then a cap notice). The cap guards real
+  // bans only, so verdicts no longer take slots: all 7 authors get one and the cap never trips.
+  it('dry-run verdicts take no rate slot and dedupe per author', async () => {
     const h = harness([{ pattern: 'user\\d+', isRegex: true }], { dryRun: true })
     for (let i = 0; i < 7; i += 1) {
       await h.mod.onMessage('twitch:chan', message({ name: `user${i}` }))
@@ -226,8 +353,32 @@ describe('AutoMod', () => {
     await h.mod.onMessage('twitch:chan', message({ name: 'user0', id: 'again' }))
     expect(h.run).not.toHaveBeenCalled()
     const notices = noticeTexts(h.emitted)
-    expect(notices.filter((text) => text.includes('DRY RUN'))).toHaveLength(5)
-    expect(notices.filter((text) => text.includes('rate cap'))).toHaveLength(1)
+    expect(notices.filter((text) => text.includes('DRY RUN'))).toHaveLength(7)
+    expect(notices.filter((text) => text.includes('rate cap'))).toHaveLength(0)
+  })
+
+  it('dry-run verdicts leave the whole rate budget to real bans', async () => {
+    const h = harness([{ pattern: 'user\\d+', isRegex: true }], { dryRun: true })
+    for (let i = 0; i < 7; i += 1) {
+      await h.mod.onMessage('twitch:chan', message({ name: `user${i}` }))
+    }
+    h.settings.dryRun = false
+    for (let i = 10; i < 16; i += 1) {
+      await h.mod.onMessage('twitch:chan', message({ name: `user${i}` }))
+    }
+    expect(h.run).toHaveBeenCalledTimes(5)
+    expect(noticeTexts(h.emitted).filter((text) => text.includes('rate cap'))).toHaveLength(1)
+  })
+
+  it('still shows verdicts while real bans have used up the rate cap', async () => {
+    const h = harness([{ pattern: 'user\\d+', isRegex: true }])
+    for (let i = 0; i < 5; i += 1) {
+      await h.mod.onMessage('twitch:chan', message({ name: `user${i}` }))
+    }
+    h.settings.dryRun = true
+    await h.mod.onMessage('twitch:chan', message({ name: 'user9' }))
+    expect(h.run).toHaveBeenCalledTimes(5)
+    expect(noticeTexts(h.emitted).at(-1)).toContain('DRY RUN — would ban "user9"')
   })
 
   it('no-permission matches consume no rate slots, so a moderated channel keeps its budget', async () => {
@@ -253,7 +404,7 @@ describe('AutoMod', () => {
     expect(h.run).not.toHaveBeenCalled()
     h.settings.dryRun = false
     await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
-    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
+    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', PERMIT)
     expect(noticeTexts(h.emitted).join('')).toContain('banned "baduser"')
   })
 
@@ -339,6 +490,657 @@ describe('AutoMod', () => {
   })
 })
 
+describe('AutoMod — a match is acted on only while what it was made under still holds', () => {
+  const rules: BanRule[] = [{ pattern: 'baduser', isRegex: false }]
+  const VIEWER_MENU: ChatAction[] = [YT_REPORT]
+
+  /** A match whose menu read is still under way. */
+  function midMenu(h: Harness): { done: Promise<void>; menu: Held<ChatAction[]> } {
+    const menu = hold<ChatAction[]>(h.actions)
+    return { done: h.mod.onMessage('twitch:chan', message({ id: 'first' })), menu }
+  }
+
+  const changes: Record<string, (h: Harness) => void> = {
+    'pre-ban is switched off': (h) => {
+      h.settings.enabled = false
+    },
+    'the matching rule is removed': (h) => {
+      h.settings.rules = []
+    },
+    'the column is closed': (h) => {
+      h.closed.add('twitch:chan')
+    },
+    'the platform’s login changes': (h) => {
+      h.mod.resetPermanentFailures('twitch')
+    }
+  }
+
+  for (const [name, change] of Object.entries(changes)) {
+    it(`sends no ban when ${name} while the menu is read`, async () => {
+      const h = harness(rules)
+      const { done, menu } = midMenu(h)
+      change(h)
+      menu.resolve([BAN])
+      await done
+      expect(h.run).not.toHaveBeenCalled()
+      expect(h.emitted).toEqual([])
+    })
+
+    it(`says nothing about permissions when ${name} while the menu is read`, async () => {
+      const h = harness(rules)
+      const { done, menu } = midMenu(h)
+      change(h)
+      menu.resolve(VIEWER_MENU)
+      await done
+      expect(h.emitted).toEqual([])
+    })
+  }
+
+  it('bans when nothing changed while the menu was read', async () => {
+    const h = harness(rules)
+    const { done, menu } = midMenu(h)
+    menu.resolve([BAN])
+    await done
+    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', PERMIT)
+  })
+
+  it('judges the author afresh on their next message after an abandoned match', async () => {
+    const h = harness(rules)
+    const { done, menu } = midMenu(h)
+    h.mod.resetPermanentFailures('twitch')
+    menu.resolve([BAN])
+    await done
+    await h.mod.onMessage('twitch:chan', message({ id: 'second' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+    expect(noticeTexts(h.emitted)).toEqual([expect.stringMatching(/^banned "baduser"/u)])
+  })
+
+  it('is not disturbed by a login change on the other platform or another column closing', async () => {
+    const h = harness(rules)
+    const { done, menu } = midMenu(h)
+    h.mod.resetPermanentFailures('youtube')
+    h.closed.add('twitch:other')
+    menu.resolve([BAN])
+    await done
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('bans under the rule that matches now when the first one was replaced mid-menu', async () => {
+    const h = harness([{ pattern: 'baduser', isRegex: false, note: 'old list' }])
+    const { done, menu } = midMenu(h)
+    h.settings.rules = [{ pattern: '^bad', isRegex: true, note: 'new list' }]
+    menu.resolve([BAN])
+    await done
+    expect(h.run).toHaveBeenCalledTimes(1)
+    expect(noticeTexts(h.emitted)).toEqual(['banned "baduser" (baduser) (rule "^bad" — new list)'])
+  })
+
+  it('sends no ban for a match still reading its menu when the channel gets paused', async () => {
+    const h = harness([...rules, { pattern: 'otheruser', isRegex: false }])
+    const first = hold<ChatAction[]>(h.actions)
+    const second = hold<ChatAction[]>(h.actions)
+    h.run.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+    const a = h.mod.onMessage('twitch:chan', message({ id: 'a' }))
+    const b = h.mod.onMessage('twitch:chan', message({ id: 'b', name: 'otheruser' }))
+    first.resolve([BAN])
+    await a
+    second.resolve([BAN])
+    await b
+    expect(h.run).toHaveBeenCalledTimes(1)
+    expect(h.emitted).toHaveLength(1)
+  })
+
+  it('a match made in dry run never bans, even with dry run switched off mid-menu', async () => {
+    const h = harness(rules, { dryRun: true })
+    const { done, menu } = midMenu(h)
+    h.settings.dryRun = false
+    menu.resolve([BAN])
+    await done
+    expect(h.run).not.toHaveBeenCalled()
+    expect(noticeTexts(h.emitted)).toEqual([
+      expect.stringMatching(/^DRY RUN — would ban "baduser"/u)
+    ])
+
+    // Dry run is off now: the author's next message is a real match.
+    await h.mod.onMessage('twitch:chan', message({ id: 'second' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('a real match becomes a verdict when dry run is switched on mid-menu', async () => {
+    const h = harness([{ pattern: 'user\\d+', isRegex: true }])
+    const menu = hold<ChatAction[]>(h.actions)
+    const done = h.mod.onMessage('twitch:chan', message({ name: 'user0' }))
+    h.settings.dryRun = true
+    menu.resolve([BAN])
+    await done
+    expect(h.run).not.toHaveBeenCalled()
+    expect(noticeTexts(h.emitted)).toEqual([expect.stringMatching(/^DRY RUN — would ban "user0"/u)])
+
+    // The verdict took no rate slot: five real bans still fit in the window.
+    h.settings.dryRun = false
+    for (let i = 1; i <= 5; i += 1) {
+      await h.mod.onMessage('twitch:chan', message({ name: `user${i}` }))
+    }
+    expect(h.run).toHaveBeenCalledTimes(5)
+  })
+
+  // Pre-ban is switched off at every possible point of one match in turn (after the 1st, 2nd, …
+  // time the settings are consulted). Whenever a ban goes out, the settings last consulted before
+  // it must have had pre-ban on: no ban is sent on an older reading than the latest one taken.
+  it('never bans on settings older than the last ones it read', async () => {
+    const outcomes: boolean[] = []
+    const sentWhileOff: number[] = []
+    for (let offAfter = 1; offAfter <= 8; offAfter += 1) {
+      let reads = 0
+      let lastReadWasOn = false
+      let sent = false
+      const run = async (
+        _channelId: string,
+        _menuToken: string,
+        proceed: () => boolean
+      ): Promise<UnattendedBanResult> => {
+        if (!proceed()) {
+          return 'abandoned'
+        }
+        sent = true
+        if (!lastReadWasOn) {
+          sentWhileOff.push(offAfter)
+        }
+        return 'sent'
+      }
+      const mod = new AutoMod({
+        settings: () => {
+          reads += 1
+          lastReadWasOn = reads <= offAfter
+          return { enabled: lastReadWasOn, dryRun: false, rules }
+        },
+        getMessageActions: async () => [BAN],
+        runUnattendedBan: run,
+        emit: () => {}
+      })
+      await mod.onMessage('twitch:chan', message())
+      outcomes.push(sent)
+    }
+    expect(sentWhileOff).toEqual([])
+    // Both outcomes occur: switched off early enough nothing is sent, late enough the ban is.
+    expect(outcomes[0]).toBe(false)
+    expect(outcomes.at(-1)).toBe(true)
+  })
+
+  it('does not pause a channel on a refusal that answers for the previous login', async () => {
+    const h = harness(rules)
+    const ban = hold<void>(h.run)
+    const done = h.mod.onMessage('twitch:chan', message({ id: 'first' }))
+    await vi.advanceTimersByTimeAsync(0)
+    h.mod.resetPermanentFailures('twitch')
+    ban.reject(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+    await done
+    expect(noticeTexts(h.emitted)).toEqual([
+      'failed to ban "baduser" (baduser) (rule "baduser"): Forbidden'
+    ])
+
+    await h.mod.onMessage('twitch:chan', message({ id: 'second' }))
+    expect(h.run).toHaveBeenCalledTimes(2)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^banned "baduser"/u)
+  })
+})
+
+describe('AutoMod — failures that are not Errors', () => {
+  const rules: BanRule[] = [{ pattern: 'baduser', isRegex: false }]
+  const FAILED = 'failed to ban "baduser" (baduser) (rule "baduser")'
+
+  for (const reason of [null, undefined, 0, {}, { message: 42 }, new Error('')]) {
+    it(`audits a ban rejected with ${JSON.stringify(reason) ?? 'undefined'} and retries later`, async () => {
+      const h = harness(rules)
+      h.run.mockRejectedValueOnce(reason)
+      await expect(h.mod.onMessage('twitch:chan', message({ id: 'm1' }))).resolves.toBeUndefined()
+      expect(noticeTexts(h.emitted)).toEqual([`${FAILED}: unknown error`])
+      await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
+      expect(h.run).toHaveBeenCalledTimes(2)
+    })
+  }
+
+  it('audits a menu read rejected with null and retries later', async () => {
+    const h = harness(rules)
+    h.actions.mockRejectedValueOnce(null)
+    await expect(h.mod.onMessage('twitch:chan', message({ id: 'm1' }))).resolves.toBeUndefined()
+    expect(noticeTexts(h.emitted)).toEqual([`${FAILED}: unknown error`])
+    await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the text of a string or a message-bearing object', async () => {
+    const h = harness(rules)
+    h.run.mockRejectedValueOnce('socket closed')
+    h.run.mockRejectedValueOnce({ message: 'gateway timeout', statusCode: 504 })
+    await h.mod.onMessage('twitch:chan', message({ id: 'm1' }))
+    await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
+    expect(noticeTexts(h.emitted)).toEqual([
+      `${FAILED}: socket closed`,
+      `${FAILED}: gateway timeout`
+    ])
+  })
+
+  it('pauses the channel on a 401/403 carried by a plain object, not on other statuses', async () => {
+    const h = harness(rules)
+    h.run.mockRejectedValueOnce({ statusCode: 500 })
+    await h.mod.onMessage('twitch:chan', message({ id: 'm1' }))
+    h.run.mockRejectedValueOnce({ statusCode: 401 })
+    await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
+    expect(noticeTexts(h.emitted).at(-1)).toContain('auto-mod is paused for this channel')
+    await h.mod.onMessage('twitch:chan', message({ id: 'm3' }))
+    expect(h.actions).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not read a status given as text as a refusal', async () => {
+    const h = harness(rules)
+    h.run.mockRejectedValueOnce({ statusCode: '403' })
+    await h.mod.onMessage('twitch:chan', message({ id: 'm1' }))
+    await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
+    expect(h.run).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('AutoMod — YouTube menus', () => {
+  const rules: BanRule[] = [{ pattern: 'baduser', isRegex: false }]
+  const YT = 'youtube:chan'
+  const chatter = (id: string): ChatMessage =>
+    message({ id, platform: 'youtube', author: { id: 'UCbbbbbbbbbbbbbbbbbbbbbb' } as never })
+  const cantModerate = (h: Harness): string[] =>
+    noticeTexts(h.emitted).filter((text) => text.includes(NO_SAFE_BAN))
+
+  it('hides the user through the moderator menu’s hide-user item, and nothing else', async () => {
+    const h = harness(rules)
+    h.actions.mockResolvedValue([YT_REPORT, YT_REMOVE, YT_TIMEOUT, YT_HIDE])
+    await h.mod.onMessage(YT, chatter('m1'))
+    expect(h.run.mock.calls).toEqual([[YT, 'tok', PERMIT]])
+  })
+
+  const refused: Record<string, ChatAction[]> = {
+    'only Remove and timeout': [YT_REMOVE, YT_TIMEOUT],
+    'a hide-user item that is not a direct moderation call': [
+      YT_REMOVE,
+      { id: 'REMOVE_CIRCLE', label: 'Hide user on this channel', destructive: true }
+    ],
+    'an item that only reads like hide-user': [
+      { id: 'VISIBILITY_OFF', label: 'Hide user on this channel', destructive: true },
+      { id: 'GAVEL', label: 'Ban', destructive: true, directModerate: true }
+    ],
+    'Twitch’s ban id': [BAN],
+    'a viewer menu': [YT_REPORT],
+    'an empty menu': []
+  }
+
+  for (const [name, menu] of Object.entries(refused)) {
+    it(`sends nothing on ${name}, and says so once per channel`, async () => {
+      const h = harness(rules)
+      h.actions.mockResolvedValue(menu)
+      await h.mod.onMessage(YT, chatter('m1'))
+      await h.mod.onMessage(YT, chatter('m2'))
+      await h.mod.onMessage('youtube:other', chatter('m3'))
+      expect(h.run).not.toHaveBeenCalled()
+      expect(cantModerate(h)).toHaveLength(2)
+      expect(h.emitted).toHaveLength(2)
+    })
+  }
+
+  it('a YouTube match made in dry run gives a verdict and sends nothing', async () => {
+    const h = harness(rules, { dryRun: true })
+    const menu = hold<ChatAction[]>(h.actions)
+    const done = h.mod.onMessage(YT, chatter('m1'))
+    h.settings.dryRun = false
+    menu.resolve([YT_HIDE])
+    await done
+    expect(h.run).not.toHaveBeenCalled()
+    expect(noticeTexts(h.emitted)).toEqual([expect.stringMatching(/^DRY RUN — would ban/u)])
+  })
+
+  it('a YouTube login change abandons a YouTube match but not a Twitch one', async () => {
+    const h = harness(rules)
+    const ytMenu = hold<ChatAction[]>(h.actions)
+    const twMenu = hold<ChatAction[]>(h.actions)
+    const yt = h.mod.onMessage(YT, chatter('m1'))
+    const tw = h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
+    h.mod.resetPermanentFailures('youtube')
+    ytMenu.resolve([YT_HIDE])
+    twMenu.resolve([BAN])
+    await Promise.all([yt, tw])
+    expect(h.run.mock.calls).toEqual([['twitch:chan', 'tok', PERMIT]])
+  })
+
+  it('sends nothing on an unhide item carried like hide-user, and says so once', async () => {
+    const h = harness(rules)
+    h.actions.mockResolvedValue([YT_REMOVE, { ...YT_HIDE, label: 'Unhide user on this channel' }])
+    await h.mod.onMessage(YT, chatter('m1'))
+    await h.mod.onMessage(YT, chatter('m2'))
+    expect(h.run).not.toHaveBeenCalled()
+    expect(cantModerate(h)).toHaveLength(1)
+  })
+})
+
+describe('AutoMod — the ban is permitted only at the moment it is sent', () => {
+  const rules: BanRule[] = [{ pattern: 'user\\d+', isRegex: true }]
+  const say = (h: Harness, n: number, channelId = 'twitch:chan'): Promise<void> =>
+    h.mod.onMessage(channelId, message({ name: `user${n}` }))
+  const bannedLines = (h: Harness): string[] =>
+    noticeTexts(h.emitted).filter((text) => text.startsWith('banned'))
+
+  interface Sending {
+    done: Promise<void>
+    /** The permit AutoMod handed over, as the platform side would ask it before sending. */
+    permit: () => boolean
+    finish: (result: UnattendedBanResult) => void
+  }
+
+  /** Start a match for `user0` and stop where the platform side is reading its menu again. */
+  async function untilSending(h: Harness): Promise<Sending> {
+    let permit: () => boolean = () => {
+      throw new Error('the ban was never handed over')
+    }
+    let finish: (result: UnattendedBanResult) => void = () => {}
+    h.run.mockImplementationOnce(
+      (_channelId: string, _menuToken: string, proceed: () => boolean) => {
+        permit = proceed
+        return new Promise<UnattendedBanResult>((resolve) => {
+          finish = resolve
+        })
+      }
+    )
+    const done = say(h, 0)
+    await vi.advanceTimersByTimeAsync(0)
+    return { done, permit: () => permit(), finish: (result) => finish(result) }
+  }
+
+  const changes: Record<string, (h: Harness) => void> = {
+    'pre-ban is switched off': (h) => {
+      h.settings.enabled = false
+    },
+    'the matching rule is removed': (h) => {
+      h.settings.rules = []
+    },
+    'the column is closed': (h) => {
+      h.closed.add('twitch:chan')
+    },
+    'the platform’s login changes': (h) => {
+      h.mod.resetPermanentFailures('twitch')
+    }
+  }
+
+  for (const [name, change] of Object.entries(changes)) {
+    it(`withholds the permit when ${name} during the second menu read`, async () => {
+      const h = harness(rules)
+      const sending = await untilSending(h)
+      change(h)
+      expect(sending.permit()).toBe(false)
+      sending.finish('abandoned')
+      await sending.done
+      expect(h.emitted).toEqual([])
+    })
+  }
+
+  it('withholds the permit once the channel was paused during the second menu read', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    h.run.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+    await say(h, 1)
+    expect(sending.permit()).toBe(false)
+    sending.finish('abandoned')
+    await sending.done
+    expect(bannedLines(h)).toEqual([])
+  })
+
+  it('gives the permit when nothing changed, and records the ban once it is sent', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    expect(sending.permit()).toBe(true)
+    expect(bannedLines(h)).toEqual([])
+    sending.finish('sent')
+    await sending.done
+    expect(bannedLines(h)).toHaveLength(1)
+  })
+
+  it('forgets an abandoned ban: the author’s next message is judged afresh', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    h.settings.enabled = false
+    sending.permit()
+    sending.finish('abandoned')
+    await sending.done
+
+    h.settings.enabled = true
+    await say(h, 0)
+    expect(h.run).toHaveBeenCalledTimes(2)
+    expect(bannedLines(h)).toHaveLength(1)
+  })
+
+  it('takes one rate slot for one ban however often the permit is asked', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    expect([sending.permit(), sending.permit(), sending.permit()]).toEqual([true, true, true])
+    sending.finish('sent')
+    await sending.done
+
+    for (let n = 1; n <= 5; n += 1) {
+      await say(h, n)
+    }
+    // One slot went to user0, four to user1..user4; user5 is over the cap of five.
+    expect(bannedLines(h)).toHaveLength(5)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached/u)
+  })
+
+  it('withholds the permit when the rate cap filled up during the second menu read', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    for (let n = 1; n <= 5; n += 1) {
+      await say(h, n)
+    }
+    expect(sending.permit()).toBe(false)
+    sending.finish('abandoned')
+    await sending.done
+    expect(bannedLines(h)).toHaveLength(5)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached .* "user0" was NOT actioned/u)
+  })
+
+  it('says once per channel when no safe ban item is found on the second read', async () => {
+    const h = harness(rules)
+    h.run.mockResolvedValue('refused')
+    for (let n = 0; n < 6; n += 1) {
+      await say(h, n)
+    }
+    await say(h, 0, 'twitch:other')
+    expect(bannedLines(h)).toEqual([])
+    expect(noticeTexts(h.emitted).filter((text) => text.includes(NO_SAFE_BAN))).toHaveLength(2)
+    expect(h.emitted).toHaveLength(2)
+
+    // Nothing was remembered and no rate slot was used: the same authors can still be banned.
+    h.run.mockImplementation(sendsIfPermitted)
+    for (let n = 0; n < 5; n += 1) {
+      await say(h, n)
+    }
+    expect(bannedLines(h)).toHaveLength(5)
+  })
+})
+
+describe('AutoMod — how many menus it reads per minute', () => {
+  const rules: BanRule[] = [{ pattern: 'user\\d+', isRegex: true }]
+  const say = (h: Harness, n: number): Promise<void> =>
+    h.mod.onMessage('twitch:chan', message({ name: `user${n}` }))
+  const skipLines = (h: Harness): string[] =>
+    noticeTexts(h.emitted).filter((text) => text.startsWith('too many matches to check'))
+  const verdicts = (h: Harness): number =>
+    noticeTexts(h.emitted).filter((text) => text.startsWith('DRY RUN')).length
+
+  it('reads at most 30 menus a minute in dry run, and says once that it skipped', async () => {
+    const h = harness(rules, { dryRun: true })
+    for (let n = 0; n < 35; n += 1) {
+      await say(h, n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(30)
+    expect(verdicts(h)).toBe(30)
+    expect(skipLines(h)).toEqual([
+      'too many matches to check at once (30/min) — "user30" was skipped for now'
+    ])
+  })
+
+  it('reads at most 30 menus a minute for real matches too', async () => {
+    const h = harness(rules)
+    h.actions.mockResolvedValue([])
+    for (let n = 0; n < 35; n += 1) {
+      await say(h, n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(30)
+    expect(skipLines(h)).toHaveLength(1)
+  })
+
+  it('checks a skipped author on their next message once the minute has passed', async () => {
+    const h = harness(rules, { dryRun: true })
+    for (let n = 0; n < 31; n += 1) {
+      await say(h, n)
+    }
+    expect(verdicts(h)).toBe(30)
+    vi.setSystemTime(Date.now() + 61_000)
+    await say(h, 30)
+    expect(verdicts(h)).toBe(31)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^DRY RUN — would ban "user30"/u)
+  })
+
+  it('says it again, once, when a later minute overflows too', async () => {
+    const h = harness(rules, { dryRun: true })
+    for (let n = 0; n < 33; n += 1) {
+      await say(h, n)
+    }
+    vi.setSystemTime(Date.now() + 61_000)
+    for (let n = 100; n < 133; n += 1) {
+      await say(h, n)
+    }
+    expect(skipLines(h)).toHaveLength(2)
+    expect(h.actions).toHaveBeenCalledTimes(60)
+  })
+
+  it('counts menu reads apart from the five-a-minute ban cap', async () => {
+    const h = harness(rules)
+    for (let n = 0; n < 8; n += 1) {
+      await say(h, n)
+    }
+    // Five bans went out; the three held back by the ban cap read no menu.
+    expect(h.run).toHaveBeenCalledTimes(5)
+    expect(h.actions).toHaveBeenCalledTimes(5)
+
+    // The other 25 menu reads of this minute are still there for verdicts, and no more.
+    h.settings.dryRun = true
+    for (let n = 100; n < 127; n += 1) {
+      await say(h, n)
+    }
+    expect(verdicts(h)).toBe(25)
+    expect(h.actions).toHaveBeenCalledTimes(30)
+    expect(skipLines(h)).toHaveLength(1)
+  })
+})
+
+describe('AutoMod — how many authors it remembers per chat', () => {
+  const rules: BanRule[] = [{ pattern: 'user\\d+', isRegex: true }]
+  const PER_CHAT = 10_000
+  const say = (h: Harness, channelId: string, n: number): Promise<void> =>
+    h.mod.onMessage(channelId, message({ name: `user${n}` }))
+  const verdictsFor = (h: Harness, n: number): number =>
+    noticeTexts(h.emitted).filter((text) => text.startsWith(`DRY RUN — would ban "user${n}"`))
+      .length
+
+  /** Ban authors `from`..`to` for real, moving the clock on so the rate cap never trips. */
+  async function banAll(h: Harness, from: number, to: number): Promise<void> {
+    for (let n = from; n <= to; n += 1) {
+      if ((n - from) % 5 === 0) {
+        vi.setSystemTime(Date.now() + 61_000)
+      }
+      await say(h, 'twitch:chan', n)
+    }
+  }
+
+  it('forgets a chat’s oldest verdict once it holds more than 10,000', async () => {
+    const h = harness(rules, { dryRun: true })
+    await say(h, 'twitch:other', 0)
+    for (let n = 0; n < PER_CHAT; n += 1) {
+      // A new minute every 20 matches keeps the menu-read bound out of the way.
+      if (n % 20 === 0) {
+        vi.setSystemTime(Date.now() + 61_000)
+      }
+      await say(h, 'twitch:chan', n)
+    }
+    vi.setSystemTime(Date.now() + 61_000)
+    expect(noticeTexts(h.emitted).filter((text) => text.startsWith('DRY RUN'))).toHaveLength(
+      PER_CHAT + 1
+    )
+    // Exactly at the limit nobody is forgotten yet.
+    await say(h, 'twitch:chan', 0)
+    expect(verdictsFor(h, 0)).toBe(2)
+
+    await say(h, 'twitch:chan', PER_CHAT)
+    await say(h, 'twitch:chan', PER_CHAT)
+    await say(h, 'twitch:chan', 1)
+    await say(h, 'twitch:chan', 0)
+    // user0 was the oldest in this chat and gets a verdict again; user1 and the newest do not.
+    expect(verdictsFor(h, 0)).toBe(3)
+    expect(verdictsFor(h, 1)).toBe(1)
+    expect(verdictsFor(h, PER_CHAT)).toBe(1)
+
+    // The other chat holds one author and keeps them.
+    await say(h, 'twitch:other', 0)
+    expect(verdictsFor(h, 0)).toBe(3)
+  })
+
+  it('forgets the oldest banned author past 10,000; the cap still governs a re-ban', async () => {
+    const h = harness(rules)
+    await banAll(h, 0, PER_CHAT)
+    expect(h.run).toHaveBeenCalledTimes(PER_CHAT + 1)
+
+    // The newest author is still remembered; nothing is sent for them again.
+    vi.setSystemTime(Date.now() + 61_000)
+    await say(h, 'twitch:chan', PER_CHAT)
+    expect(h.run).toHaveBeenCalledTimes(PER_CHAT + 1)
+
+    // Five new bans fill the window. user0 has been forgotten, but the cap still holds them back.
+    await banAll(h, PER_CHAT + 1, PER_CHAT + 5)
+    await say(h, 'twitch:chan', 0)
+    expect(h.run).toHaveBeenCalledTimes(PER_CHAT + 6)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached/u)
+
+    // Once the window clears they are banned again.
+    vi.setSystemTime(Date.now() + 61_000)
+    await say(h, 'twitch:chan', 0)
+    expect(h.run).toHaveBeenCalledTimes(PER_CHAT + 7)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^banned "user0"/u)
+  })
+
+  it('forgets a chat’s verdicts when its column closes, and keeps the open chats’', async () => {
+    const h = harness(rules, { dryRun: true })
+    await say(h, 'twitch:chan', 0)
+    await say(h, 'twitch:other', 1)
+    await say(h, 'twitch:chan', 0)
+    await say(h, 'twitch:other', 1)
+    expect([verdictsFor(h, 0), verdictsFor(h, 1)]).toEqual([1, 1])
+
+    h.mod.retainChannels(['twitch:other'])
+    await say(h, 'twitch:chan', 0)
+    await say(h, 'twitch:other', 1)
+    expect([verdictsFor(h, 0), verdictsFor(h, 1)]).toEqual([2, 1])
+  })
+
+  it('forgets a chat’s banned authors when its column closes, and keeps the open chats’', async () => {
+    const h = harness(rules)
+    await say(h, 'twitch:chan', 0)
+    await say(h, 'twitch:other', 1)
+    h.mod.retainChannels(['twitch:other'])
+    await say(h, 'twitch:other', 1)
+    expect(h.run).toHaveBeenCalledTimes(2)
+    await say(h, 'twitch:chan', 0)
+    expect(h.run.mock.calls).toEqual([
+      ['twitch:chan', 'tok', PERMIT],
+      ['twitch:other', 'tok', PERMIT],
+      ['twitch:chan', 'tok', PERMIT]
+    ])
+  })
+})
+
 describe('AutoMod — account-age flagging', () => {
   const NOW = Date.parse('2026-12-13T20:00:00Z')
   const HOUR = 3_600_000
@@ -350,7 +1152,7 @@ describe('AutoMod — account-age flagging', () => {
     age: AccountAgeSettings
     preban: PrebanSettings
     lookup: ReturnType<typeof vi.fn>
-    cancelQueued: ReturnType<typeof vi.fn>
+    disableFlagging: ReturnType<typeof vi.fn>
     actions: ReturnType<typeof vi.fn>
     run: ReturnType<typeof vi.fn>
     emitted: ChatEvent[]
@@ -365,21 +1167,21 @@ describe('AutoMod — account-age flagging', () => {
     const age: AccountAgeSettings = { enabled: true, underDays: 7, ...over }
     const preban: PrebanSettings = { enabled: false, dryRun: false, rules: [] }
     const lookup = vi.fn(async (): Promise<AgeLookup> => answer)
-    const cancelQueued = vi.fn()
+    const disableFlagging = vi.fn()
     const actions = vi.fn().mockResolvedValue([BAN])
-    const run = vi.fn().mockResolvedValue(undefined)
+    const run = vi.fn(sendsIfPermitted)
     const emitted: ChatEvent[] = []
     const open = new Set(['twitch:chan'])
     const mod = new AutoMod({
       settings: () => preban,
       accountAge: () => age,
-      ages: { lookup, cancelQueued },
+      ages: { lookup, disableFlagging },
       hasChannel: (channelId) => open.has(channelId),
       getMessageActions: actions,
-      runMessageAction: run,
+      runUnattendedBan: run,
       emit: (event) => emitted.push(event)
     })
-    return { mod, age, preban, lookup, cancelQueued, actions, run, emitted, open }
+    return { mod, age, preban, lookup, disableFlagging, actions, run, emitted, open }
   }
 
   function fresh(over: Parameters<typeof message>[0] = {}): ChatMessage {
@@ -468,7 +1270,7 @@ describe('AutoMod — account-age flagging', () => {
     h.age.enabled = true
     h.mod.applyAccountAge()
     expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
-    expect(h.cancelQueued).toHaveBeenCalledTimes(1)
+    expect(h.disableFlagging).toHaveBeenCalledTimes(1)
   })
 
   it('ignores a lookup that finishes after it was switched off', async () => {
@@ -522,6 +1324,95 @@ describe('AutoMod — account-age flagging', () => {
     release(YOUNG)
     await pending
     expect(flags(h)).toEqual([])
+  })
+
+  /** Makes the next menu read wait until the returned function is called. */
+  function holdNextMenu(h: AgeHarness): () => void {
+    let open: (actions: ChatAction[]) => void = () => {}
+    h.actions.mockImplementationOnce(
+      () =>
+        new Promise<ChatAction[]>((resolve) => {
+          open = resolve
+        })
+    )
+    return () => open([BAN])
+  }
+
+  it('does not flag an author whose ban still waits for its menu', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const lookup = h.mod.onMessage('twitch:chan', fresh())
+    h.preban.enabled = true
+    h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
+    const openMenu = holdNextMenu(h)
+    const ban = h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
+    release(YOUNG)
+    await lookup
+    expect(flags(h)).toEqual([])
+    openMenu()
+    await ban
+    expect(h.run).toHaveBeenCalledTimes(1)
+    expect(flags(h)).toEqual([])
+  })
+
+  // A match that ends as a dry-run verdict leaves the author neither banned nor pending: only the
+  // match itself having ended the lookup keeps its answer from flagging them.
+  it('ends an author’s age lookup when a name rule matches them', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const lookup = h.mod.onMessage('twitch:chan', fresh())
+    h.preban.enabled = true
+    h.preban.dryRun = true
+    h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
+    expect(h.run).not.toHaveBeenCalled()
+    release(YOUNG)
+    await lookup
+    expect(flags(h)).toEqual([])
+    // The rule is gone: the author's next line is looked up afresh, and flagged.
+    h.preban.rules = []
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'third' }))
+    expect(h.lookup).toHaveBeenCalledTimes(2)
+    expect(flags(h)).toHaveLength(1)
+  })
+
+  it('still flags from a running lookup when a rule matches in a paused channel', async () => {
+    const h = ageHarness()
+    h.preban.enabled = true
+    h.preban.rules = [{ pattern: 'spammer', isRegex: false }]
+    h.run.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+    await h.mod.onMessage('twitch:chan', message({ name: 'spammer' }))
+    expect(noticeTexts(h.emitted).at(-1)).toContain('auto-mod is paused for this channel')
+    const release = holdNextLookup(h)
+    const lookup = h.mod.onMessage('twitch:chan', fresh())
+    // Pre-ban is paused here: the match decides nothing, so it must not end the lookup either.
+    h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
+    expect(h.lookup).toHaveBeenCalledTimes(1)
+    expect(h.run).toHaveBeenCalledTimes(1)
+    release(YOUNG)
+    await lookup
+    expect(flags(h)).toHaveLength(1)
+  })
+
+  // The lookup here starts after the match (the rule was removed meanwhile), so the match could
+  // not end it: the ban still under way is what holds the flag back.
+  it('does not flag from a lookup that answers while a ban is under way', async () => {
+    const h = ageHarness()
+    h.preban.enabled = true
+    h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
+    const openMenu = holdNextMenu(h)
+    const ban = h.mod.onMessage('twitch:chan', fresh())
+    h.preban.rules = []
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
+    expect(h.lookup).toHaveBeenCalledTimes(1)
+    expect(flags(h)).toEqual([])
+    openMenu()
+    await ban
+    // The match was abandoned with its rule; the author's next line is judged afresh.
+    expect(h.run).not.toHaveBeenCalled()
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'third' }))
+    expect(flags(h)).toHaveLength(1)
   })
 
   it('keeps an author who is still chatting when the flag memory is full', async () => {
@@ -616,7 +1507,7 @@ describe('AutoMod — account-age flagging', () => {
     h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
     await h.mod.onMessage('twitch:chan', fresh())
     expect(h.lookup).not.toHaveBeenCalled()
-    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
+    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', PERMIT)
   })
 
   it('a pending age lookup never blocks a name rule', async () => {
@@ -632,7 +1523,7 @@ describe('AutoMod — account-age flagging', () => {
     h.preban.enabled = true
     h.preban.rules = [{ pattern: 'newbie', isRegex: false }]
     await h.mod.onMessage('twitch:chan', fresh({ id: 'second' }))
-    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', 'ban')
+    expect(h.run).toHaveBeenCalledWith('twitch:chan', 'tok', PERMIT)
     answer?.(YOUNG)
     await pending
   })
@@ -674,5 +1565,122 @@ describe('AutoMod — account-age flagging', () => {
     const h = ageHarness(YOUNG, { enabled: false })
     await h.mod.onMessage('twitch:chan', fresh())
     expect(h.lookup).not.toHaveBeenCalled()
+  })
+
+  it('looks nobody up for a line without a platform time, a built id, or an old time', async () => {
+    const h = ageHarness()
+    const { platformTimestamp: _dropped, ...untimed } = fresh({ id: 'untimed' })
+    await h.mod.onMessage('twitch:chan', untimed)
+    await h.mod.onMessage('twitch:chan', { ...fresh({ id: 'built' }), syntheticId: true })
+    await h.mod.onMessage('twitch:chan', { ...fresh({ id: 'old' }), timestamp: NOW - 121_000 })
+    expect(h.lookup).not.toHaveBeenCalled()
+    // The same author's next ordinary line is looked up: nothing above was remembered.
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'ordinary' }))
+    expect(h.lookup).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('AutoMod — only recent live lines with the platform’s own time are acted on', () => {
+  const rules: BanRule[] = [{ pattern: 'baduser', isRegex: false }]
+  const CHAT = 'twitch:chan'
+  const at = (timestamp: number, over: Parameters<typeof message>[0] = {}): ChatMessage =>
+    message({ timestamp, ...over })
+  /** A line by someone no rule matches, which only moves the chat's newest time. */
+  const bystander = (timestamp: number, over: Parameters<typeof message>[0] = {}): ChatMessage =>
+    at(timestamp, { name: 'bystander', id: `by-${timestamp}`, ...over })
+
+  it('refuses a line whose time is not the platform’s own', async () => {
+    const h = harness(rules)
+    const { platformTimestamp: _dropped, ...untimed } = message()
+    await h.mod.onMessage(CHAT, untimed)
+    expect(h.actions).not.toHaveBeenCalled()
+    expect(h.emitted).toEqual([])
+  })
+
+  it('refuses a line whose id was built from its content', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, { ...message(), syntheticId: true })
+    expect(h.actions).not.toHaveBeenCalled()
+  })
+
+  it('refuses the YouTube snapshot and the Twitch backlog', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, { ...message(), snapshot: true })
+    await h.mod.onMessage(CHAT, message({ backlog: true }))
+    expect(h.actions).not.toHaveBeenCalled()
+  })
+
+  it('acts on a line exactly 120 s behind the chat’s newest, and refuses one beyond', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, bystander(SENT))
+    await h.mod.onMessage(CHAT, at(SENT - 120_001, { id: 'beyond' }))
+    expect(h.actions).not.toHaveBeenCalled()
+    await h.mod.onMessage(CHAT, at(SENT - 120_000, { id: 'edge' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['a day fast', 86_400_000],
+    ['a day slow', -86_400_000]
+  ])('decides the same with the local clock %s', async (_, skew) => {
+    vi.setSystemTime(SENT + skew)
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, bystander(SENT))
+    await h.mod.onMessage(CHAT, at(SENT - 600_000, { id: 'old' }))
+    expect(h.actions).not.toHaveBeenCalled()
+    await h.mod.onMessage(CHAT, at(SENT + 1000, { id: 'current' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('acts on a chat’s first line however old its time is', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, at(SENT - 86_400_000))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('judges the same author afresh on a recent line after refusing an old one', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, bystander(SENT))
+    await h.mod.onMessage(CHAT, at(SENT - 600_000, { id: 'old' }))
+    await h.mod.onMessage(CHAT, at(SENT, { id: 'recent' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+    expect(h.run).toHaveBeenCalledWith(CHAT, 'tok', PERMIT)
+  })
+
+  it('keeps each chat’s newest time apart', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage('twitch:other', bystander(SENT + 3_600_000))
+    await h.mod.onMessage(CHAT, at(SENT))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('moves the newest time on a moderator’s line too', async () => {
+    const h = harness(rules)
+    const roles = { broadcaster: false, moderator: true }
+    await h.mod.onMessage(CHAT, bystander(SENT, { author: { roles } as never }))
+    await h.mod.onMessage(CHAT, at(SENT - 600_000))
+    expect(h.actions).not.toHaveBeenCalled()
+  })
+
+  it('does not move the newest time on history or on a line without a platform time', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, bystander(SENT + 600_000, { backlog: true }))
+    await h.mod.onMessage(CHAT, { ...bystander(SENT + 600_000), snapshot: true })
+    const { platformTimestamp: _dropped, ...untimed } = bystander(SENT + 600_000)
+    await h.mod.onMessage(CHAT, untimed)
+    await h.mod.onMessage(CHAT, at(SENT))
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('forgets a chat’s newest time when its column closes, and keeps the open chats’', async () => {
+    const h = harness(rules)
+    await h.mod.onMessage(CHAT, bystander(SENT))
+    await h.mod.onMessage('twitch:open', bystander(SENT))
+    h.mod.retainChannels(['twitch:open'])
+    // Reopened under the same id (a new stream): its first line is judged on its own.
+    await h.mod.onMessage(CHAT, at(SENT - 600_000, { id: 'reopened' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
+    await h.mod.onMessage('twitch:open', at(SENT - 600_000, { id: 'stale' }))
+    expect(h.run).toHaveBeenCalledTimes(1)
   })
 })

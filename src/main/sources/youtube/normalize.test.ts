@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '@shared/model'
+import { isAccountId } from '@shared/accountId'
 import {
   normalizeAction,
   parseChannelActivity,
@@ -217,7 +218,7 @@ describe('YouTube proprietary emoji rendering', () => {
       textMessage([
         {
           emoji: {
-            emojiId: 'UCkszU2WH9gy1mb0dV-11UJg/oPgfY_DoKfSXkNAPq8-AgAo',
+            emojiId: 'UCsynthStreamer00000000g/synthEmojiId00000000002',
             shortcuts: [':face-blue-smiling:'],
             image: { thumbnails: [{ url: 'http://e/face.png', width: 48 }] }
           }
@@ -469,7 +470,74 @@ describe('YouTube membership messages', () => {
       notAPurchase: true
     })
     expect(message?.fragments).toEqual([{ type: 'text', text: 'love the streams!' }])
-    expect(message?.system).toBe(true)
+    // This used to be a system line. The member is a real author, so the card is an ordinary
+    // line that takes review markers and the user card; see the next test.
+    expect(message?.system).toBeUndefined()
+  })
+
+  it('keeps membership and gift cards ordinary lines, keyed to the account or to the name', () => {
+    const MEMBER = 'UCmember0000000000000001'
+    const gift = (channelId?: string): RawAction =>
+      ({
+        addChatItemAction: {
+          item: {
+            liveChatSponsorshipsGiftPurchaseAnnouncementRenderer: {
+              id: 'gift1',
+              timestampUsec: '1700000000000000',
+              ...(channelId !== undefined && { authorExternalChannelId: channelId }),
+              header: {
+                liveChatSponsorshipsHeaderRenderer: {
+                  authorName: { simpleText: '@generous' },
+                  primaryText: { runs: [{ text: 'Gifted 5 memberships' }] }
+                }
+              }
+            }
+          }
+        }
+      }) as RawAction
+    const redemption = {
+      addChatItemAction: {
+        item: {
+          liveChatSponsorshipsGiftRedemptionAnnouncementRenderer: {
+            id: 'redeem1',
+            timestampUsec: '1700000000000000',
+            authorName: { simpleText: '@lucky' },
+            authorExternalChannelId: MEMBER,
+            message: { runs: [{ text: 'was gifted a membership by @generous' }] }
+          }
+        }
+      }
+    } as RawAction
+    const member = (channelId?: string): RawAction =>
+      membership({
+        id: 'mem5',
+        authorName: { simpleText: '@newmember' },
+        ...(channelId !== undefined && { authorExternalChannelId: channelId }),
+        headerSubtext: { simpleText: 'Welcome!' }
+      })
+    const cards = [member(MEMBER), member(), gift(MEMBER), gift(), redemption].map(
+      (action) => normalizeAction('src', action).messages[0]
+    )
+    expect(cards.map((card) => card?.system)).toEqual(Array(5).fill(undefined))
+    expect(cards.map((card) => card?.author.id)).toEqual([
+      MEMBER,
+      'name:@newmember',
+      MEMBER,
+      'name:@generous',
+      MEMBER
+    ])
+  })
+
+  it('never gives an author without a channel id an id in an account’s format', () => {
+    // A display name can be anything, including a string shaped like a channel id.
+    for (const name of ['UCmember0000000000000001', '123456789', 'Some Viewer']) {
+      const { messages } = normalizeAction(
+        'src',
+        membership({ id: `mem-${name}`, authorName: { simpleText: name } })
+      )
+      expect(messages[0]?.author.id).toBe(`name:${name}`)
+      expect(isAccountId('youtube', messages[0]?.author.id)).toBe(false)
+    }
   })
 
   it('falls back to the welcome subtext and no body for a new member', () => {
@@ -1038,7 +1106,7 @@ describe('parseChannelActivity', () => {
       expect(first.message.id).toBe('h1') // newest first, as delivered
       expect(second.message.id).toBe('h2')
       expect(first.message.deleted).toBe(true)
-      // The panel is scoped to the target, so every row's author id is pinned to it (MMR-007)…
+      // The panel is scoped to the target, so every row's author id is pinned to it…
       expect(first.message.author.id).toBe('UCtarget')
       // …and moderators see the original text even on a hidden message.
       expect(first.message.fragments).toEqual([{ type: 'text', text: '69' }])
@@ -1103,5 +1171,180 @@ describe('YouTube author ids', () => {
     const { messages } = normalizeAction('src', authoredBy(lookalike))
     expect(messages[0]?.author.id).not.toMatch(/^UC[\w-]{22}$/)
     expect(messages[0]?.author.name).toBe(lookalike)
+  })
+})
+
+describe('YouTube platform timestamp mark', () => {
+  const USEC = '1780318287291168'
+  const MS = 1_780_318_287_291
+
+  function item(key: string, renderer: Record<string, unknown>): RawAction {
+    return { addChatItemAction: { item: { [key]: renderer } } } as RawAction
+  }
+
+  function text(timestampUsec?: unknown): RawAction {
+    return item('liveChatTextMessageRenderer', {
+      id: 'ChwKGkNMdzJ4N3BRUkZWTlpUalFkVFZOSE5BQQQQ',
+      authorName: { simpleText: '@slow_lynx' },
+      message: { runs: [{ text: 'hi' }] },
+      ...(timestampUsec !== undefined ? { timestampUsec } : {})
+    })
+  }
+
+  it('marks a message whose timestampUsec parses to a positive number', () => {
+    const [message] = normalizeAction('src', text(USEC)).messages
+    expect(message?.timestamp).toBe(MS)
+    expect(message?.platformTimestamp).toBe(true)
+  })
+
+  it.each([
+    ['absent', undefined],
+    ['empty', ''],
+    ['not a number', 'soon'],
+    ['zero', '0'],
+    ['negative', '-1780318287291168'],
+    ['infinite', 'Infinity'],
+    ['an object', { usec: USEC }]
+  ])('leaves a message with timestampUsec %s unmarked, on the local clock', (_, usec) => {
+    const before = Date.now()
+    const [message] = normalizeAction('src', text(usec)).messages
+    expect(message).not.toHaveProperty('platformTimestamp')
+    expect(message?.timestamp).toBeGreaterThanOrEqual(before)
+    expect(message?.timestamp).toBeLessThanOrEqual(Date.now())
+  })
+
+  it('marks every kind of line that carries a timestamp, and none that lacks one', () => {
+    const header = { liveChatSponsorshipsHeaderRenderer: { primaryText: { simpleText: 'Gifted' } } }
+    const kinds = (timestampUsec?: string): RawAction[] => {
+      const time = timestampUsec === undefined ? {} : { timestampUsec }
+      const message = { runs: [{ text: '@slow_lynx was hidden by @calm_heron.' }] }
+      return [
+        item('liveChatPaidMessageRenderer', { id: 'p', ...time }),
+        item('liveChatPaidStickerRenderer', { id: 's', ...time }),
+        item('liveChatMembershipItemRenderer', { id: 'm', ...time }),
+        item('liveChatSponsorshipsGiftPurchaseAnnouncementRenderer', { id: 'g', header, ...time }),
+        item('liveChatSponsorshipsGiftRedemptionAnnouncementRenderer', { id: 'r', ...time }),
+        item('liveChatModeChangeMessageRenderer', { id: 'c', ...time }),
+        item('liveChatModerationMessageRenderer', { id: 'n', message, ...time })
+      ]
+    }
+    const marks = (actions: RawAction[]): Array<true | undefined> =>
+      actions
+        .flatMap((action) => normalizeAction('src', action).messages)
+        .map((m) => m.platformTimestamp)
+    expect(marks(kinds(USEC))).toEqual([true, true, true, true, true, true, true])
+    expect(marks(kinds())).toEqual(Array.from({ length: 7 }, () => undefined))
+  })
+
+  it('takes a held message’s time and mark from the wrapped message', () => {
+    const held = (innerUsec?: string): RawAction =>
+      item('liveChatAutoModMessageRenderer', {
+        id: 'held-1',
+        timestampUsec: USEC,
+        autoModeratedItem: {
+          liveChatTextMessageRenderer: {
+            id: 'held-1',
+            message: { runs: [{ text: 'hm' }] },
+            ...(innerUsec !== undefined ? { timestampUsec: innerUsec } : {})
+          }
+        }
+      })
+    expect(normalizeAction('src', held(USEC)).messages[0]?.platformTimestamp).toBe(true)
+    expect(normalizeAction('src', held()).messages[0]).not.toHaveProperty('platformTimestamp')
+  })
+
+  it('marks a replacement and its hide notice from the replacement item’s timestamp', () => {
+    const hidden = (timestampUsec?: string): RawAction =>
+      ({
+        replaceChatItemAction: {
+          targetItemId: 'held-1',
+          replacementItem: {
+            liveChatTextMessageRenderer: {
+              id: 'held-1',
+              deletedStateMessage: { runs: [{ text: 'Message hidden by @calm_heron.' }] },
+              ...(timestampUsec !== undefined ? { timestampUsec } : {})
+            }
+          }
+        }
+      }) as RawAction
+    const timed = normalizeAction('src', hidden(USEC))
+    expect(timed.replacements[0]?.platformTimestamp).toBe(true)
+    expect(timed.messages[0]?.platformTimestamp).toBe(true)
+    const untimed = normalizeAction('src', hidden())
+    expect(untimed.replacements[0]).not.toHaveProperty('platformTimestamp')
+    expect(untimed.messages[0]).not.toHaveProperty('platformTimestamp')
+  })
+})
+
+describe('YouTube synthetic id mark', () => {
+  function item(key: string, renderer: Record<string, unknown>): RawAction {
+    return { addChatItemAction: { item: { [key]: renderer } } } as RawAction
+  }
+  const notice = { runs: [{ text: '@slow_lynx was hidden by @calm_heron.' }] }
+  const header = { liveChatSponsorshipsHeaderRenderer: { primaryText: { simpleText: 'Gifted' } } }
+  /** One action per place the normalizer can build an id, with or without YouTube's own id. */
+  function kinds(id?: string): RawAction[] {
+    const own = id === undefined ? {} : { id }
+    return [
+      item('liveChatTextMessageRenderer', { message: { runs: [{ text: 'hi' }] }, ...own }),
+      item('liveChatSponsorshipsGiftPurchaseAnnouncementRenderer', { header, ...own }),
+      item('liveChatModeChangeMessageRenderer', { text: { simpleText: 'Slow mode' }, ...own }),
+      item('liveChatModerationMessageRenderer', { message: notice, ...own })
+    ]
+  }
+  function marks(actions: RawAction[]): Array<true | undefined> {
+    return actions
+      .flatMap((action) => normalizeAction('src', action).messages)
+      .map((message) => message.syntheticId)
+  }
+
+  it('marks a message whose id the normalizer built from its content', () => {
+    expect(marks(kinds())).toEqual([true, true, true, true])
+  })
+
+  it('treats an empty id from YouTube like an absent one', () => {
+    const built = kinds().flatMap((action) => normalizeAction('src', action).messages)
+    const empty = kinds('').flatMap((action) => normalizeAction('src', action).messages)
+    expect(empty.map((message) => message.syntheticId)).toEqual([true, true, true, true])
+    expect(empty.map((message) => message.id)).toEqual(built.map((message) => message.id))
+    expect(empty.every((message) => message.id !== '')).toBe(true)
+  })
+
+  it('leaves a message carrying YouTube’s own id unmarked', () => {
+    const messages = kinds('ChwKGkNQeTR3OHBRUkZWTlpUalFkVFZOSE5BQQQQ').flatMap(
+      (action) => normalizeAction('src', action).messages
+    )
+    expect(messages).toHaveLength(4)
+    for (const message of messages) {
+      expect(message).not.toHaveProperty('syntheticId')
+    }
+  })
+
+  it('leaves a held message unmarked when only the outer renderer carries the id', () => {
+    const held = (outerId?: string): RawAction =>
+      item('liveChatAutoModMessageRenderer', {
+        ...(outerId !== undefined ? { id: outerId } : {}),
+        autoModeratedItem: {
+          liveChatTextMessageRenderer: { message: { runs: [{ text: 'hm' }] } }
+        }
+      })
+    expect(normalizeAction('src', held('held-1')).messages[0]).not.toHaveProperty('syntheticId')
+    expect(normalizeAction('src', held()).messages[0]?.syntheticId).toBe(true)
+  })
+
+  it('leaves a replacement unmarked (it takes the target id) but marks its hide notice', () => {
+    const { messages, replacements } = normalizeAction('src', {
+      replaceChatItemAction: {
+        targetItemId: 'held-1',
+        replacementItem: {
+          liveChatTextMessageRenderer: {
+            deletedStateMessage: { runs: [{ text: 'Message hidden by @calm_heron.' }] }
+          }
+        }
+      }
+    } as RawAction)
+    expect(replacements[0]?.id).toBe('held-1')
+    expect(replacements[0]).not.toHaveProperty('syntheticId')
+    expect(messages[0]?.syntheticId).toBe(true)
   })
 })

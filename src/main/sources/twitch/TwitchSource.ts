@@ -1,7 +1,12 @@
 import { ApiClient } from '@twurple/api'
 import { ChatClient, type ChatClientOptions } from '@twurple/chat'
 import type { ChatAction, ChatMessage, Platform, SendReply, UserProfile } from '@shared/model'
-import { BaseChatSource, type CurrentStream } from '@main/sources/ChatSource'
+import { LiveMessageIds } from '@shared/identity'
+import {
+  BaseChatSource,
+  type CurrentStream,
+  type UnattendedBanResult
+} from '@main/sources/ChatSource'
 import { channelId, normalizeTarget } from '@main/sources/channelId'
 import { debugLog } from '@main/debugLog'
 import {
@@ -12,6 +17,7 @@ import {
   normalizeTwitchNotice,
   normalizeTwitchSub,
   normalizeTwitchSubGift,
+  twitchClearTarget,
   type NormalizeOptions,
   type TwitchMenuContext,
   type TwitchUserNotice
@@ -209,6 +215,11 @@ export class TwitchSource extends BaseChatSource {
   // Bumped on every connect/disconnect so an in-flight recent-messages fetch from a superseded
   // connection can't emit history into a newer one.
   #historyGeneration = 0
+  // Ids of chat messages Twitch itself delivered over this source's IRC connections: the only ids
+  // a reply may name as its parent (the history service and the renderer are not Twitch). Bounded
+  // (LIVE_IDS_PER_CHAT, oldest forgotten first); kept across reconnects, since a reconnect does not
+  // make an id less Twitch's, and gone with the source when its column is removed.
+  readonly #liveIds = new LiveMessageIds()
   readonly #historyEnabled: () => boolean
   readonly #rawSink: ((line: string, source: TwitchRawLineSource) => void) | undefined
   readonly #persistedStreamerKey: string | undefined
@@ -313,6 +324,7 @@ export class TwitchSource extends BaseChatSource {
         }
         const message = normalizeTwitchMessage(this.id, text, msg, this.#normalizeOptions())
         message.fragments = this.#emotes.tokenize(message.fragments, 'twitch', this.#roomId)
+        this.#liveIds.add(message.id)
         this.emitMessage(message)
         this.#bufferPendingReward(message)
       }),
@@ -415,9 +427,10 @@ export class TwitchSource extends BaseChatSource {
           `${upgradeInfo.displayName} earned a new bits badge (${upgradeInfo.threshold} bits)`
         )
       }),
-      client.onMessageRemove((channel, messageId) => {
+      // Each removal carries the time Twitch sent it, when its line has one.
+      client.onMessageRemove((channel, messageId, msg) => {
         if (this.#matches(channel)) {
-          this.emitClear({ messageId })
+          this.emitClear(twitchClearTarget({ messageId }, msg.tags))
         }
       }),
       // CLEARCHAT: a ban/timeout purges the target user's lines; without a target, the whole chat.
@@ -427,7 +440,7 @@ export class TwitchSource extends BaseChatSource {
         }
         const userId = msg.targetUserId
         if (userId !== null) {
-          this.emitClear({ userId })
+          this.emitClear(twitchClearTarget({ userId }, msg.tags))
         }
       }),
       client.onBan((channel, _user, msg) => {
@@ -436,12 +449,12 @@ export class TwitchSource extends BaseChatSource {
         }
         const userId = msg.targetUserId
         if (userId !== null) {
-          this.emitClear({ userId })
+          this.emitClear(twitchClearTarget({ userId }, msg.tags))
         }
       }),
-      client.onChatClear((channel) => {
+      client.onChatClear((channel, msg) => {
         if (this.#matches(channel)) {
-          this.emitClear({})
+          this.emitClear(twitchClearTarget({}, msg.tags))
         }
       }),
       // Twitch acknowledges sends only by rejecting them via NOTICE; surface those so the
@@ -631,6 +644,14 @@ export class TwitchSource extends BaseChatSource {
   /** Deliver one already-within-limit message, bounded by {@link SEND_TIMEOUT_MS}, and echo it. */
   async #say(client: ChatClient, text: string, reply?: SendReply): Promise<void> {
     const replyTo = reply?.parentId
+    // Decided here, where the line goes out, from what this source received: the caller's word
+    // that the parent is a real message is not enough, and a reply publishes its parent's id.
+    if (replyTo !== undefined && !this.#liveIds.has(replyTo)) {
+      throw new Error(
+        'That message did not arrive live in this session, so it can’t be replied to — ' +
+          'message not sent'
+      )
+    }
     let timer: NodeJS.Timeout | undefined
     let timedOut = false
     const timeout = new Promise<never>((_, reject) => {
@@ -732,6 +753,41 @@ export class TwitchSource extends BaseChatSource {
     } catch (error) {
       throw actionError(error, `${label} for ${target.userLogin}`)
     }
+  }
+
+  /**
+   * Ban a message's author with nobody confirming it (pre-ban). Twitch has one fixed ban call, so
+   * there is no menu item to pick; what the ban needs (the moderator check, the room id) is
+   * resolved first. `proceed` is asked after all of that, immediately before the Helix ban, with
+   * nothing awaited in between, and a false answer sends nothing (`abandoned`). `refused` when
+   * the signed-in account can't ban here, or changed while this was being prepared. Throws like
+   * {@link runMessageAction}.
+   */
+  async runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
+    const target = decodeTwitchMenuToken(menuToken)
+    const userId = this.#auth.userId
+    if (userId === undefined || !(await this.#canModerate())) {
+      return 'refused'
+    }
+    const roomId = await this.#ensureRoomId()
+    if (roomId === undefined) {
+      throw new Error(`Could not resolve the Twitch id for "${this.#login}" — try again`)
+    }
+    const api = this.#apiClient()
+    if (api === undefined || this.#auth.userId !== userId) {
+      return 'refused'
+    }
+    if (!proceed()) {
+      return 'abandoned'
+    }
+    try {
+      await api.asUser(userId, async (ctx) => {
+        await ctx.moderation.banUser(roomId, { user: target.userId })
+      })
+    } catch (error) {
+      throw actionError(error, `ban user for ${target.userLogin}`)
+    }
+    return 'sent'
   }
 
   /**

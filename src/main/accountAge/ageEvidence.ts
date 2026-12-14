@@ -58,29 +58,49 @@ function isObject(value: unknown): value is Record<string, unknown> {
 /**
  * The outcome of asking a column for an author's join text: the text; no text for that author
  * (`no-text`); not signed in to YouTube (`logged-out`); the panel isn't answered in that column
- * (`unavailable`: the account doesn't moderate there); or the request failed or the column isn't
- * ready (`transient`).
+ * (`unavailable`: the account doesn't moderate there); the answer isn't the moderator panel or
+ * contradicts itself (`unexpected-shape`: nothing can be concluded from it, about the author or
+ * the column); the YouTube login changed while it was read (`identity-changed`: the answer was
+ * withheld); or the request failed or the column isn't ready (`transient`).
  */
 export type JoinedTextResult =
   | { kind: 'text'; text: string }
   | { kind: 'no-text' }
   | { kind: 'logged-out' }
   | { kind: 'unavailable' }
+  | { kind: 'unexpected-shape' }
+  | { kind: 'identity-changed' }
   | { kind: 'transient' }
 
 /** What a moderator channel-activity panel says about an author's join date. */
 export type PanelJoinedText =
   | { kind: 'text'; text: string }
-  /** A panel, but no single join text in it (none, or two that disagree). */
+  /** The moderator panel's identity section for the author, with no join text in it. */
   | { kind: 'no-text' }
-  /** Not the moderator panel at all (what a non-moderator, or an error page, gets). */
-  | { kind: 'no-panel' }
+  /**
+   * Anything else: not the moderator panel (an error page, a changed layout), a panel without the
+   * identity section, a join text that isn't text, or two join texts that differ.
+   */
+  | { kind: 'unexpected-shape' }
+
+/** The text a view-model field holds (`{ content: "…" }`), when it holds one. */
+function fieldText(field: unknown): string | undefined {
+  const text = isObject(field) ? field['content'] : undefined
+  return typeof text === 'string' && text !== '' ? text : undefined
+}
 
 /**
  * The join text of a moderator channel-activity panel, read from where the captured panels hold it:
  * `content.engagementPanelSectionListRenderer.content.sectionListRenderer.contents[]` items of
  * `liveChatProfileIdentityViewModel.channelCreateTime.content`. Only that list is read (no search
- * of the whole response), and two different join texts in it are treated as none.
+ * of the whole response).
+ *
+ * `no-text` says "this author has no join date", which is remembered for the account, so it is
+ * given only on evidence: the list holds the author's identity section (recognised by its
+ * `channelName`, which every captured one carries) and no section carries a `channelCreateTime`.
+ * An empty list, a list without an identity section, a `channelCreateTime` that holds no text, or
+ * two different join texts establish nothing and are `unexpected-shape`. No panel without a join
+ * date has been captured: the `no-text` shape is the captured one less that field.
  */
 export function readJoinedText(panel: unknown): PanelJoinedText {
   const contents = isObject(panel)
@@ -94,19 +114,30 @@ export function readJoinedText(panel: unknown): PanelJoinedText {
     'contents'
   ]
   if (!Array.isArray(list)) {
-    return { kind: 'no-panel' }
+    return { kind: 'unexpected-shape' }
   }
   const texts = new Set<string>()
-  for (const item of list) {
+  let recognised = false
+  for (const item of list as unknown[]) {
     const identity = isObject(item) ? item['liveChatProfileIdentityViewModel'] : undefined
-    const created = isObject(identity) ? identity['channelCreateTime'] : undefined
-    const text = isObject(created) ? created['content'] : undefined
-    if (typeof text === 'string' && text !== '') {
-      texts.add(text)
+    if (!isObject(identity)) {
+      continue
     }
+    recognised ||= fieldText(identity['channelName']) !== undefined
+    if (!('channelCreateTime' in identity)) {
+      continue
+    }
+    const text = fieldText(identity['channelCreateTime'])
+    if (text === undefined) {
+      return { kind: 'unexpected-shape' }
+    }
+    texts.add(text)
   }
   const [only] = texts
-  return texts.size === 1 && only !== undefined ? { kind: 'text', text: only } : { kind: 'no-text' }
+  if (only === undefined) {
+    return recognised ? { kind: 'no-text' } : { kind: 'unexpected-shape' }
+  }
+  return texts.size === 1 ? { kind: 'text', text: only } : { kind: 'unexpected-shape' }
 }
 
 /**

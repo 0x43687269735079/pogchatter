@@ -29,6 +29,7 @@ import { StreamLogger } from '@main/chatLog/StreamLogger'
 import { UserHistorySearch } from '@main/chatLog/UserHistorySearch'
 import { UserNoteStore } from '@main/UserNoteStore'
 import { AccountAgeResolver } from '@main/accountAge/AccountAgeResolver'
+import { PanelScheduler } from '@main/accountAge/PanelScheduler'
 import { twitchCreatedAt } from '@main/accountAge/twitchUsers'
 import { historyOwners } from '@main/chatLog/historyScope'
 // `?modulePath` resolves to the built worker bundle's path string (declared in assets.d.ts), not
@@ -44,8 +45,9 @@ import { RateService } from '@main/RateService'
 import { localeCurrency } from '@shared/currencyFormat'
 import { legacyStreamerKey } from '@shared/streamerKey'
 import { EventBacklog } from '@main/EventBacklog'
-import { ConfigStore } from '@main/ConfigStore'
-import { closeDebugLog, debugLog, debugLogEnabled, initDebugLog } from '@main/debugLog'
+import { EventAdmission } from '@main/EventAdmission'
+import { ConfigStore, writeOrLog } from '@main/ConfigStore'
+import { closeDebugLog, debugLog, debugLogEnabled, devFlag, initDebugLog } from '@main/debugLog'
 import { KeepAlive } from '@main/KeepAlive'
 import { migrateLegacyUserData } from '@main/migrateUserData'
 import { RawMessageLogger, rawLogBytes } from '@main/RawMessageLogger'
@@ -56,7 +58,7 @@ import { EmoteEngine, type IndexChange } from '@main/emotes/EmoteEngine'
 import { retokenizeAgainst } from '@main/retokenize'
 import { type ChannelService, registerIpc } from '@main/ipc'
 import { isLoopbackRendererUrl } from '@main/net/origin'
-import { proxiedFetch, proxyIgnoresCert, proxyUrl } from '@main/net/proxy'
+import { proxiedFetch, proxyIgnoresCert, redactedProxyUrl } from '@main/net/proxy'
 import type { ChatSource } from '@main/sources/ChatSource'
 import {
   channelId,
@@ -242,10 +244,6 @@ const RENDERER_URL = ((): string | undefined => {
 const DEFAULT_TWITCH_CLIENT_ID = 'a7zzf30go83ua7ohuhofe2e74wblqc'
 const TWITCH_CLIENT_ID = process.env['TWITCH_CLIENT_ID']?.trim() || DEFAULT_TWITCH_CLIENT_ID
 
-// Time the send round-trip (IPC receipt → platform send resolved) to stdout. The renderer logs its
-// own round-trip in dev; the difference is IPC overhead. Enable with `POGCHATTER_SEND_DEBUG=1`.
-const SEND_DEBUG = process.env['POGCHATTER_SEND_DEBUG'] === '1'
-
 // Env channels seed the config only on first run; after that the in-app list wins.
 const TWITCH_CHANNELS = (process.env['TWITCH_CHANNELS'] ?? '')
   .split(',')
@@ -265,7 +263,7 @@ let chatterStats: ChatterStats | undefined
 let userNotes: UserNoteStore | undefined
 let accountAges: AccountAgeResolver | undefined
 let rateService: RateService | undefined
-/** App-start time: the donations panel's totals cover this session only (spec FR-20). */
+/** App-start time: the donations panel's totals cover this session only. */
 const sessionStartedAt = Date.now()
 let configStore: ConfigStore | undefined
 let authStore: AuthStore | undefined
@@ -766,7 +764,15 @@ void app
     )
     // Created below (it needs the source manager for the action path); the sink guards on it.
     let autoMod: AutoMod | undefined
-    const emitEvent = (event: ChatEvent): void => {
+    // A chat line a platform sends again is dropped here, before every sink: the debug log, the
+    // chat log, the replay ring, the renderer, donations, chatter stats and (below) AutoMod.
+    const admission = new EventAdmission()
+    /** Hand an event to every sink; false when it was a repeated chat line and went nowhere. */
+    const emitEvent = (event: ChatEvent): boolean => {
+      if ('channelId' in event && !admission.admit(event.channelId, event)) {
+        debugLog('duplicate', event.channelId, { kind: event.kind })
+        return false
+      }
       if (debugLogEnabled()) {
         debugLogChatEvent(event)
       }
@@ -775,6 +781,7 @@ void app
       batcher?.push(event)
       collectDonation(event)
       countChatter(event)
+      return true
     }
     // A channel's 7TV set (or the shared library every column tokenizes against) often finishes
     // loading after the first messages did, leaving an emote's name sitting in those rows as plain
@@ -799,6 +806,12 @@ void app
         }
       }
     }
+    // Every YouTube moderator-panel request (account-age lookups, user cards) takes its turn here.
+    const panelScheduler = new PanelScheduler({
+      onFault: (why) => {
+        debugLog('youtube', 'panel request did not stop', { why })
+      }
+    })
     const sourceManager = new SourceManager(
       (event) => {
         // An author account-age flagging flagged in this chat arrives already flagged — a new line or
@@ -813,13 +826,16 @@ void app
             event.message.flagReason = reason
           }
         }
-        emitEvent(event)
+        const admitted = emitEvent(event)
         // Auto-moderation (pre-ban, account age) watches the same normalized stream the renderer gets.
-        if (event.kind === 'message') {
+        if (admitted && event.kind === 'message') {
           void autoMod?.onMessage(event.channelId, event.message)
         }
         if (event.kind === 'channels') {
-          autoMod?.retainChannels(event.channels.map((channel) => channel.id))
+          const open = event.channels.map((channel) => channel.id)
+          admission.retainChannels(open)
+          autoMod?.retainChannels(open)
+          accountAges?.onColumnsRetained(open)
         }
       },
       // A following column (e.g. a @handle) rolled onto a video that's also open as a standalone
@@ -836,7 +852,11 @@ void app
       // the channel's config entry so it survives restarts. `configStore` is assigned later in this
       // closure (after ConfigStore is constructed), so it's read fresh on each call via the
       // module-level binding rather than captured now.
-      (sourceId, identity) => configStore?.updateChannel(sourceId, identity)
+      (sourceId, identity) => {
+        writeOrLog(`streamer identity for ${sourceId}`, () => {
+          configStore?.updateChannel(sourceId, identity)
+        })
+      }
     )
     manager = sourceManager
     // Detect OS sleep/resume (event + wall-clock watchdog) and reconnect both connectors immediately,
@@ -861,16 +881,31 @@ void app
       log: (message, data) => debugLog('power', message, data)
     })
     keepAlive.start()
-    accountAges = new AccountAgeResolver({
-      twitchUsers: (ids) => twitchCreatedAt((url) => twitchAuth.helixFetch(url), ids),
-      twitchLoggedIn: () => twitchAuth.isLoggedIn,
-      youtubeLoggedIn: () => youtubeAuth?.isLoggedIn ?? false,
-      columnOpen: (channelId) => sourceManager.has(channelId),
-      youtubeJoinedText: (channelId, userId) => sourceManager.channelJoinedText(channelId, userId),
-      onUnrecognized: (shape) => {
-        debugLog('accountAge', 'unrecognized join text', { shape })
-      }
-    })
+    accountAges = new AccountAgeResolver(
+      {
+        twitchUsers: (ids, signal) =>
+          twitchCreatedAt((url, abort) => twitchAuth.helixFetch(url, abort), ids, {
+            signal,
+            onUnexpected: (why) => {
+              debugLog('accountAge', 'unexpected Helix answer', { why })
+            }
+          }),
+        twitchLoggedIn: () => twitchAuth.isLoggedIn,
+        // Until the auth manager exists its stored login hasn't been looked at yet.
+        youtubePhase: () => youtubeAuth?.phase ?? 'restoring',
+        columnOpen: (channelId) => sourceManager.has(channelId),
+        // The panel scheduler runs this inside its request signal, which the request follows.
+        youtubeJoinedText: (channelId, userId) =>
+          sourceManager.channelJoinedText(channelId, userId),
+        onUnrecognized: (shape) => {
+          debugLog('accountAge', 'unrecognized join text', { shape })
+        },
+        onFault: (why) => {
+          debugLog('accountAge', 'Helix request did not stop', { why })
+        }
+      },
+      panelScheduler
+    )
     autoMod = new AutoMod({
       settings: () => configStore?.settings().preban ?? DEFAULT_SETTINGS.preban,
       accountAge: () => configStore?.settings().accountAge ?? DEFAULT_SETTINGS.accountAge,
@@ -878,8 +913,8 @@ void app
       hasChannel: (channelId) => sourceManager.has(channelId),
       getMessageActions: (channelId, menuToken) =>
         sourceManager.getMessageActions(channelId, menuToken),
-      runMessageAction: (channelId, menuToken, actionId) =>
-        sourceManager.runMessageAction(channelId, menuToken, actionId),
+      runUnattendedBan: (channelId, menuToken, proceed) =>
+        sourceManager.runUnattendedBan(channelId, menuToken, proceed),
       emit: emitEvent
     })
     registerIpc({
@@ -907,20 +942,20 @@ void app
       broadcastAuth,
       backlogSnapshot: () => backlog.snapshot(),
       chatterStats: chatterStatsFor,
-      userNotes: () => {
+      userNotes: async () => {
         // An empty list before the store opens would read as "no notes": fail, so the renderer
-        // keeps editing off and asks again.
+        // keeps editing off until the user asks again.
         if (userNotes === undefined) {
           throw new Error('Notes are not available yet')
         }
-        const problem = userNotes.problem()
-        return { notes: userNotes.list(), ...(problem !== undefined ? { problem } : {}) }
+        return userNotes.snapshot()
       },
-      setUserNote: (platform, userId, text, handle) => {
-        const saved = userNotes?.set(platform, userId, text, handle) ?? {
-          ok: false,
-          error: 'Notes are not available yet'
+      setUserNote: async (platform, userId, text, handle) => {
+        if (userNotes === undefined) {
+          return { ok: false, error: 'Notes are not available yet' }
         }
+        // Resolves only once the new file is in place, so the event never runs ahead of the disk.
+        const saved = await userNotes.set(platform, userId, text, handle)
         if (!saved.ok) {
           return saved
         }
@@ -978,7 +1013,9 @@ void app
       effectiveLogDir,
       rendererUrl: RENDERER_URL,
       appFilePath: APP_FILE_PATH,
-      sendDebug: SEND_DEBUG,
+      // Time the send round-trip (IPC receipt → platform send resolved) to stdout; the renderer
+      // logs its own round-trip in dev, so the difference is IPC overhead. Dev builds only.
+      sendDebug: devFlag('POGCHATTER_SEND_DEBUG'),
       // Files written earlier still take space after logging is turned off; size the folder itself.
       rawLogStatus: async () => {
         await rawLoggerClosing
@@ -998,7 +1035,7 @@ void app
     applyContentSecurityPolicy()
     createWindow(RENDERER_URL)
 
-    const proxy = proxyUrl()
+    const proxy = redactedProxyUrl()
     if (proxy !== undefined) {
       console.log(`Routing HTTP through upstream proxy: ${proxy}`)
       // The proxy dispatcher is the *bundled* undici's ProxyAgent driven by Electron's built-in
@@ -1029,6 +1066,8 @@ void app
     donationStore = new DonationStore({ dir: userDataDir })
     chatterStats = new ChatterStats({ dir: join(userDataDir, 'chatter-stats') })
     userNotes = new UserNoteStore({ dir: userDataDir })
+    // Loads in the background; a request for the notes meanwhile waits for it. Never rejects.
+    void userNotes.open()
     rateService = new RateService({
       dir: userDataDir,
       // Any table/source change (a committed fetch, a coverage recovery, or a failure that marked the
@@ -1095,7 +1134,9 @@ void app
     const rememberVisitor = (value: string | undefined): void => {
       if (visitorData === undefined && typeof value === 'string' && value !== '') {
         visitorData = value
-        config.setVisitorData(value)
+        writeOrLog('YouTube visitor data', () => {
+          config.setVisitorData(value)
+        })
       }
     }
 
@@ -1103,7 +1144,7 @@ void app
       void sourceManager.reconnectByPlatform('twitch')
       // A re-login may restore the moderation permissions whose loss paused auto-mod.
       autoMod?.resetPermanentFailures('twitch')
-      accountAges?.resetPlatform('twitch')
+      accountAges?.onAuthChanged('twitch')
       broadcastAuth()
       void loadTwitchEmotes()
       void loadUserEmotes()
@@ -1117,10 +1158,13 @@ void app
       void loadUserEmotes()
     })
 
-    // When logged in, the live-chat reader polls with the authenticated session (see
-    // getYouTubeReader) so YouTube delivers the moderator-only "held for review" items; logged out,
-    // it falls back to the anonymous instance below. An auth change therefore reconnects the open
-    // YouTube chats so each re-bootstraps with the right session.
+    // When logged in, each YouTube chat reads as the login that was current when it was opened,
+    // asking the auth manager for that login's client per request (so YouTube delivers the
+    // moderator-only "held for review" items, and a cookie refresh needs no reconnect); logged
+    // out, it reads through the anonymous instance below. A change of who is acting (login,
+    // logout, channel switch, session expiry, the end of the startup restore) runs the callback
+    // below: every open YouTube chat is stopped at once and reconnects on its own with the right
+    // session, which also re-reads its send restriction.
     const ytAuth = new YouTubeAuthManager(
       store,
       identity.userAgent,
@@ -1130,7 +1174,7 @@ void app
         // Same as the Twitch path: fresh cookies (or a channel switch) may restore moderation
         // permissions, so auto-mod's per-channel pauses must not outlive the login.
         autoMod?.resetPermanentFailures('youtube')
-        accountAges?.resetPlatform('youtube')
+        accountAges?.onAuthChanged('youtube')
         broadcastAuth()
       },
       !app.isPackaged
@@ -1138,18 +1182,13 @@ void app
     youtubeAuth = ytAuth
     // Restoring the authed session does network I/O; don't block startup on it
     // (sending is unavailable until it finishes, reading is unaffected).
+    // The end of a restore of stored cookies is an identity change like a login: the callback
+    // above reconnects the YouTube chats opened meanwhile (they read anonymously, which can't see
+    // the held-for-review queue), lifts auto-mod's per-channel pauses and answers lookups made
+    // signed out afresh. The renderer is told the outcome in every case, also when there was
+    // nothing to restore.
     void ytAuth.init().then(() => {
       broadcastAuth()
-      // A startup restore (logged in via stored cookies) doesn't go through the onChange reconnect
-      // that a fresh login/channel-switch does — so YouTube channels opened during the logged-out
-      // startup window keep the ANONYMOUS reader, which can't see moderator-only content (the
-      // held-for-review queue). Reconnect them to re-acquire the authed reader, exactly as a fresh
-      // login would. (No-op when nothing's open yet, or when not logged in.)
-      if (ytAuth.isLoggedIn) {
-        void sourceManager.reconnectByPlatform('youtube')
-        // Lookups made before the restore ran signed out; answer them afresh, as a login would.
-        accountAges?.resetPlatform('youtube')
-      }
     })
 
     // The anonymous YouTube reader, created lazily on the first YouTube channel and used only when
@@ -1203,7 +1242,8 @@ void app
         return new YouTubeSource(target, getYouTubeReader, pageFetch, emotes, ytAuth, {
           ...(persistedStreamerKey !== undefined ? { persistedStreamerKey } : {}),
           ...(persistedCreatorId !== undefined ? { persistedCreatorId } : {}),
-          rawSink: (action) => rawLogger?.record('youtube', id, action)
+          rawSink: (action) => rawLogger?.record('youtube', id, action),
+          panels: panelScheduler
         })
       }
       return new TwitchSource(
@@ -1253,14 +1293,18 @@ void app
             makeSource(platform, trimmed, streamerKey),
             label ?? channelLabel(platform, trimmed)
           )
-          config.addChannel({
-            platform,
-            target: trimmed,
-            id,
-            ...(label !== undefined && { label })
+          writeOrLog(`add channel ${id}`, () => {
+            config.addChannel({
+              platform,
+              target: trimmed,
+              id,
+              ...(label !== undefined && { label })
+            })
           })
           if (streamerKey !== undefined) {
-            config.updateChannel(id, { streamerKey })
+            writeOrLog(`streamer key for ${id}`, () => {
+              config.updateChannel(id, { streamerKey })
+            })
           }
           return { ok: true }
         } catch (error) {
@@ -1325,7 +1369,9 @@ void app
       },
       async remove(channelId) {
         await sourceManager.remove(channelId)
-        config.removeChannel(channelId)
+        writeOrLog(`remove channel ${channelId}`, () => {
+          config.removeChannel(channelId)
+        })
       }
     }
 
@@ -1391,8 +1437,11 @@ app.on('before-quit', (event) => {
   const disposed = (manager?.disposeAll() ?? Promise.resolve()).catch((error: unknown) => {
     console.error('Error during shutdown:', error)
   })
+  // Note saves still queued (asked for in the last moments) get the same two seconds to reach
+  // disk. One that hasn't by then was never acknowledged: the notes file is whole, old or new.
+  const notesFlushed = userNotes?.flush() ?? Promise.resolve()
   void Promise.race([
-    Promise.all([disposed, logFlushed, rawLogFlushed]).then(
+    Promise.all([disposed, logFlushed, rawLogFlushed, notesFlushed]).then(
       () => 'completed',
       () => 'failed'
     ),

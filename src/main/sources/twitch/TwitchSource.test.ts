@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChatMessage as TwitchChatMessage } from '@twurple/chat'
 import type { ChatMessage, ClearTarget, SourceStatus } from '@shared/model'
+import { LIVE_IDS_PER_CHAT } from '@shared/identity'
 import type { EmoteEngine } from '@main/emotes/EmoteEngine'
 import type { TwitchAuthManager } from '@main/sources/twitch/TwitchAuthManager'
 import type { TwitchBadgeProvider } from '@main/sources/twitch/TwitchBadgeProvider'
@@ -318,6 +319,12 @@ async function connectSource(source: TwitchSource): Promise<(typeof irc.clients)
     throw new Error('connect() did not construct a ChatClient')
   }
   return client
+}
+
+/** Deliver a chat message with this id over the fake IRC connection, as Twitch would. */
+function deliverLive(client: (typeof irc.clients)[number], id: string): void {
+  const message = { ...ircMessage('alice'), id } as unknown as TwitchChatMessage
+  client.handlers.get('message')?.('#somechannel', 'alice', 'hello', message)
 }
 
 beforeEach(() => {
@@ -655,6 +662,10 @@ describe('TwitchSource.send', () => {
     source.on('message', (message) => messages.push(message))
     const client = await connectSource(source)
     client.isConnected = true
+    // The parent has to have arrived live: a reply to an id this source never received is refused
+    // (see the reply-parent tests below). So the parent is delivered first, and the two sends are
+    // the source's own echoes among the three lines it then emits.
+    deliverLive(client, 'parent-msg-id')
     await source.send('hello chat')
     await source.send('hi again', {
       parentId: 'parent-msg-id',
@@ -667,12 +678,13 @@ describe('TwitchSource.send', () => {
     expect(client.say).toHaveBeenNthCalledWith(2, 'somechannel', 'hi again', {
       replyTo: 'parent-msg-id'
     })
-    expect(messages).toHaveLength(2)
-    expect(messages[0]?.self).toBe(true)
-    expect(messages[0]?.author.id).toBe('u1')
-    expect(messages[0]?.author.name).toBe('modlogin')
+    expect(messages).toHaveLength(3)
+    const echoes = messages.filter((message) => message.self === true)
+    expect(echoes).toHaveLength(2)
+    expect(echoes[0]?.author.id).toBe('u1')
+    expect(echoes[0]?.author.name).toBe('modlogin')
     // The echoed reply carries the thread context so it renders threaded (Twitch echoes nothing back).
-    expect(messages[1]?.reply).toEqual({
+    expect(echoes[1]?.reply).toEqual({
       parentId: 'parent-msg-id',
       parentAuthor: 'Bob',
       parentText: 'hello',
@@ -826,13 +838,25 @@ describe('TwitchSource.send', () => {
 })
 
 describe('TwitchSource moderation clears', () => {
+  const SENT = 1_781_000_000_000
+  /**
+   * A CLEARCHAT line as Twurple hands it over: its IRC tags as a `Map`, and the target user id it
+   * reads from them. `sent` is the line's `tmi-sent-ts`; undefined models a line without one.
+   */
+  function clearChat(targetUserId: string | null, sent?: number): unknown {
+    return { targetUserId, tags: tagsOf(sent) }
+  }
+  function tagsOf(sent?: number): Map<string, string> {
+    return new Map<string, string>(sent === undefined ? [] : [['tmi-sent-ts', String(sent)]])
+  }
+
   it('emits a by-user clear for a ban and a timeout', async () => {
     const source = makeSource(makeAuth())
     const clears: ClearTarget[] = []
     source.on('clear', (target) => clears.push(target))
     const client = await connectSource(source)
-    client.handlers.get('ban')?.('#somechannel', 'baduser', { targetUserId: 'u9' })
-    client.handlers.get('timeout')?.('#somechannel', 'baduser', 600, { targetUserId: 'u9' })
+    client.handlers.get('ban')?.('#somechannel', 'baduser', clearChat('u9'))
+    client.handlers.get('timeout')?.('#somechannel', 'baduser', 600, clearChat('u9'))
     expect(clears).toEqual([{ userId: 'u9' }, { userId: 'u9' }])
     await source.disconnect()
   })
@@ -842,8 +866,41 @@ describe('TwitchSource moderation clears', () => {
     const clears: ClearTarget[] = []
     source.on('clear', (target) => clears.push(target))
     const client = await connectSource(source)
-    client.handlers.get('chatClear')?.('#somechannel', { targetUserId: null })
+    client.handlers.get('chatClear')?.('#somechannel', clearChat(null))
     expect(clears).toEqual([{}])
+    await source.disconnect()
+  })
+
+  it('carries the time Twitch sent each kind of removal', async () => {
+    const source = makeSource(makeAuth())
+    const clears: ClearTarget[] = []
+    source.on('clear', (target) => clears.push(target))
+    const client = await connectSource(source)
+    client.handlers.get('ban')?.('#somechannel', 'baduser', clearChat('u9', SENT))
+    client.handlers.get('timeout')?.('#somechannel', 'baduser', 600, clearChat('u9', SENT + 1))
+    client.handlers.get('chatClear')?.('#somechannel', clearChat(null, SENT + 2))
+    client.handlers.get('messageRemove')?.('#somechannel', 'msg-7', { tags: tagsOf(SENT + 3) })
+    expect(clears).toEqual([
+      { userId: 'u9', sentAt: SENT },
+      { userId: 'u9', sentAt: SENT + 1 },
+      { sentAt: SENT + 2 },
+      { messageId: 'msg-7', sentAt: SENT + 3 }
+    ])
+    await source.disconnect()
+  })
+
+  it('emits a removal without a time when its line carries no tmi-sent-ts', async () => {
+    const source = makeSource(makeAuth())
+    const clears: ClearTarget[] = []
+    source.on('clear', (target) => clears.push(target))
+    const client = await connectSource(source)
+    client.handlers.get('messageRemove')?.('#somechannel', 'msg-7', { tags: tagsOf() })
+    client.handlers.get('ban')?.('#somechannel', 'baduser', clearChat('u9'))
+    client.handlers.get('chatClear')?.('#somechannel', clearChat(null))
+    expect(clears).toEqual([{ messageId: 'msg-7' }, { userId: 'u9' }, {}])
+    for (const clear of clears) {
+      expect(clear).not.toHaveProperty('sentAt')
+    }
     await source.disconnect()
   })
 
@@ -852,10 +909,11 @@ describe('TwitchSource moderation clears', () => {
     const clears: ClearTarget[] = []
     source.on('clear', (target) => clears.push(target))
     const client = await connectSource(source)
-    client.handlers.get('ban')?.('#otherchannel', 'baduser', { targetUserId: 'u9' })
-    client.handlers.get('timeout')?.('#otherchannel', 'baduser', 60, { targetUserId: 'u9' })
-    client.handlers.get('chatClear')?.('#otherchannel', { targetUserId: null })
-    client.handlers.get('ban')?.('#somechannel', 'baduser', { targetUserId: null })
+    client.handlers.get('ban')?.('#otherchannel', 'baduser', clearChat('u9', SENT))
+    client.handlers.get('timeout')?.('#otherchannel', 'baduser', 60, clearChat('u9', SENT))
+    client.handlers.get('chatClear')?.('#otherchannel', clearChat(null, SENT))
+    client.handlers.get('messageRemove')?.('#otherchannel', 'msg-7', { tags: tagsOf(SENT) })
+    client.handlers.get('ban')?.('#somechannel', 'baduser', clearChat(null, SENT))
     expect(clears).toEqual([])
     await source.disconnect()
   })
@@ -911,6 +969,223 @@ describe('TwitchSource disconnect and auth status', () => {
     // …but a bounded number of times, so a removed channel doesn't tick forever.
     await vi.advanceTimersByTimeAsync(10 * 125_000)
     expect(client.quit).toHaveBeenCalledTimes(6)
+  })
+})
+
+describe('TwitchSource reply parents', () => {
+  const REFUSAL = 'did not arrive live'
+  const reply = (parentId: string): { parentId: string } => ({ parentId })
+
+  async function connected(
+    source: TwitchSource = makeSource(makeAuth())
+  ): Promise<{ source: TwitchSource; client: (typeof irc.clients)[number] }> {
+    const client = await connectSource(source)
+    client.isConnected = true
+    return { source, client }
+  }
+
+  it('refuses a parent id it never received, sends nothing and echoes nothing', async () => {
+    const { source, client } = await connected()
+    const messages: ChatMessage[] = []
+    source.on('message', (message) => messages.push(message))
+    deliverLive(client, 'real-id')
+    await expect(source.send('hi', reply('forged-id'))).rejects.toThrow(REFUSAL)
+    expect(client.say).not.toHaveBeenCalled()
+    expect(messages.filter((message) => message.self === true)).toEqual([])
+    await source.disconnect()
+  })
+
+  it('refuses a parent id that only the history service supplied', async () => {
+    serveBacklog([BACKLOG_LINE])
+    const source = makeSource(makeAuth(), { twitchHistory: () => true })
+    const messages: ChatMessage[] = []
+    source.on('message', (message) => messages.push(message))
+    const { client } = await connected(source)
+    await vi.waitFor(() => {
+      expect(messages.map((message) => message.id)).toContain('backlog-1')
+    })
+    await expect(source.send('hi', reply('backlog-1'))).rejects.toThrow(REFUSAL)
+    expect(client.say).not.toHaveBeenCalled()
+    // The same id arriving live as well is what makes it a parent.
+    deliverLive(client, 'backlog-1')
+    await source.send('hi', reply('backlog-1'))
+    expect(client.say).toHaveBeenCalledWith('somechannel', 'hi', { replyTo: 'backlog-1' })
+    await source.disconnect()
+  })
+
+  it('refuses a sub card’s id and the id of its own echo', async () => {
+    const { source, client } = await connected()
+    const messages: ChatMessage[] = []
+    source.on('message', (message) => messages.push(message))
+    client.handlers.get('sub')?.(
+      '#somechannel',
+      'alice',
+      { userId: 'id-alice', displayName: 'alice', plan: '1000', planName: 'T1', months: 1 },
+      subNotice('alice')
+    )
+    await source.send('plain')
+    expect(messages).toHaveLength(2)
+    client.say.mockClear()
+    for (const message of messages) {
+      await expect(source.send('hi', reply(message.id))).rejects.toThrow(REFUSAL)
+    }
+    expect(client.say).not.toHaveBeenCalled()
+    await source.disconnect()
+  })
+
+  it('refuses every part of a long reply, not only the first', async () => {
+    const { source, client } = await connected()
+    await expect(source.send('x'.repeat(1200), reply('forged-id'))).rejects.toThrow(REFUSAL)
+    expect(client.say).not.toHaveBeenCalled()
+    await source.disconnect()
+  })
+
+  it('keeps a live id across a reconnect; a new source for the channel starts empty', async () => {
+    const { source, client } = await connected()
+    deliverLive(client, 'real-id')
+    await source.disconnect()
+    const { client: second } = await connected(source)
+    await source.send('hi', reply('real-id'))
+    expect(second.say).toHaveBeenCalledWith('somechannel', 'hi', { replyTo: 'real-id' })
+    await source.disconnect()
+
+    // Removing a column releases its source; adding the channel again builds a new one.
+    const { source: readded, client: third } = await connected()
+    await expect(readded.send('hi', reply('real-id'))).rejects.toThrow(REFUSAL)
+    expect(third.say).not.toHaveBeenCalled()
+    await readded.disconnect()
+  })
+
+  it('remembers the newest 20,000 live ids and forgets the oldest past that', async () => {
+    const { source, client } = await connected()
+    for (let index = 0; index <= LIVE_IDS_PER_CHAT; index += 1) {
+      deliverLive(client, `id-${index}`)
+    }
+    await expect(source.send('hi', reply('id-0'))).rejects.toThrow(REFUSAL)
+    await source.send('hi', reply('id-1'))
+    await source.send('hi', reply(`id-${LIVE_IDS_PER_CHAT}`))
+    expect(client.say.mock.calls.map((call: unknown[]) => call[2])).toEqual([
+      { replyTo: 'id-1' },
+      { replyTo: `id-${LIVE_IDS_PER_CHAT}` }
+    ])
+    await source.disconnect()
+  })
+})
+
+describe('TwitchSource.runUnattendedBan', () => {
+  /** A source whose signed-in account mods the channel (room 500). */
+  function moderating(auth: TwitchAuthManager = makeAuth()): TwitchSource {
+    helix.getModeratedChannels.mockResolvedValue([{ id: '500' }])
+    return makeSource(auth)
+  }
+
+  it('asks the permit only once the room lookup has answered, then bans', async () => {
+    const order: string[] = []
+    let answerLookup: (response: unknown) => void = () => {}
+    proxiedFetch.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          order.push('lookup asked')
+          answerLookup = resolve
+        })
+    )
+    helix.banUser.mockImplementation(async () => {
+      order.push('ban')
+    })
+    const proceed = vi.fn(() => {
+      order.push('permit')
+      return true
+    })
+    const source = moderating()
+    const banning = source.runUnattendedBan(token, proceed)
+    await vi.waitFor(() => {
+      expect(order).toEqual(['lookup asked'])
+    })
+    // Long after the call started, with the lookup still out: the permit has not been asked.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(proceed).not.toHaveBeenCalled()
+    expect(helix.banUser).not.toHaveBeenCalled()
+
+    answerLookup({ ok: true, json: async () => ({ data: [{ id: '500' }] }) })
+    await expect(banning).resolves.toBe('sent')
+    expect(order).toEqual(['lookup asked', 'permit', 'ban'])
+    expect(proceed).toHaveBeenCalledTimes(1)
+    expect(helix.asUser).toHaveBeenCalledWith('u1')
+    expect(helix.banUser.mock.calls).toEqual([['500', { user: 'u9' }]])
+  })
+
+  it('sends nothing when the permit says no', async () => {
+    const source = moderating()
+    await expect(source.runUnattendedBan(token, () => false)).resolves.toBe('abandoned')
+    expect(helix.asUser).not.toHaveBeenCalled()
+    expect(helix.banUser).not.toHaveBeenCalled()
+  })
+
+  it('refuses, without asking the permit, when the account does not mod the channel', async () => {
+    helix.getModeratedChannels.mockResolvedValue([{ id: '123' }])
+    const proceed = vi.fn(() => true)
+    await expect(makeSource(makeAuth()).runUnattendedBan(token, proceed)).resolves.toBe('refused')
+    expect(proceed).not.toHaveBeenCalled()
+    expect(helix.banUser).not.toHaveBeenCalled()
+  })
+
+  it('refuses when logged out', async () => {
+    const proceed = vi.fn(() => true)
+    await expect(makeSource(loggedOutAuth).runUnattendedBan(token, proceed)).resolves.toBe(
+      'refused'
+    )
+    expect(proceed).not.toHaveBeenCalled()
+    expect(helix.banUser).not.toHaveBeenCalled()
+  })
+
+  it('refuses when the signed-in account changes while the ban is being prepared', async () => {
+    const auth = makeAuth()
+    let answerLookup: (response: unknown) => void = () => {}
+    proxiedFetch.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answerLookup = resolve
+        })
+    )
+    const proceed = vi.fn(() => true)
+    const source = moderating(auth)
+    const banning = source.runUnattendedBan(token, proceed)
+    await vi.waitFor(() => {
+      expect(proxiedFetch).toHaveBeenCalled()
+    })
+    ;(auth as unknown as { userId: string }).userId = 'u2'
+    answerLookup({ ok: true, json: async () => ({ data: [{ id: '500' }] }) })
+    await expect(banning).resolves.toBe('refused')
+    expect(proceed).not.toHaveBeenCalled()
+    expect(helix.banUser).not.toHaveBeenCalled()
+  })
+
+  it('fails, without asking the permit, when the room id can’t be resolved', async () => {
+    proxiedFetch.mockResolvedValue({ ok: false, json: async () => ({}) })
+    const proceed = vi.fn(() => true)
+    // The broadcaster needs no moderator lookup, so only the room id is missing.
+    const source = makeSource(makeAuth({ userName: 'somechannel' }))
+    await expect(source.runUnattendedBan(token, proceed)).rejects.toThrow(
+      'Could not resolve the Twitch id'
+    )
+    expect(proceed).not.toHaveBeenCalled()
+    expect(helix.banUser).not.toHaveBeenCalled()
+  })
+
+  it('reports a Helix refusal with its status, after the permit was given', async () => {
+    helix.banUser.mockRejectedValue(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+    const failure = await moderating()
+      .runUnattendedBan(token, () => true)
+      .catch((error: unknown) => error)
+    expect(failure).toMatchObject({ statusCode: 403 })
+    expect((failure as Error).message).toMatch(/log out and back in to Twitch/)
+  })
+
+  it('rejects a malformed menu token before anything else', async () => {
+    const proceed = vi.fn(() => true)
+    await expect(moderating().runUnattendedBan('not-a-token', proceed)).rejects.toThrow()
+    expect(proceed).not.toHaveBeenCalled()
+    expect(proxiedFetch).not.toHaveBeenCalled()
   })
 })
 
@@ -1349,7 +1624,7 @@ describe('TwitchSource channel-points reward back-fill', () => {
     await source.disconnect()
   })
 
-  it('does not let a superseded catalog load clear a reconnect’s pending back-fill (FFR-1)', async () => {
+  it('does not let a superseded catalog load clear a reconnect’s pending back-fill', async () => {
     function deferred(): {
       promise: Promise<{ ok: boolean; json: () => Promise<unknown> }>
       resolve: (value: { ok: boolean; json: () => Promise<unknown> }) => void

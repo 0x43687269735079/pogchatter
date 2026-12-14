@@ -164,6 +164,23 @@ describe('StreamLogger', () => {
     ])
   })
 
+  it('stamps a removal with the platform’s time for it, else the local time', async () => {
+    const channelId = `youtube:${VIDEO}`
+    const sentAt = Date.parse('2026-11-01T19:30:00Z')
+    const log = logger()
+    log.record({ kind: 'clear', channelId, target: { messageId: 'm1', sentAt } })
+    log.record({ kind: 'clear', channelId, target: { userId: 'UCbad', sentAt } })
+    log.record({ kind: 'clear', channelId, target: { sentAt } })
+    log.record({ kind: 'clear', channelId, target: { userId: 'UCworse' } })
+    await log.close()
+    expect(lines(videoFile).slice(1)).toEqual([
+      { t: sentAt, k: 'del', id: 'm1' },
+      { t: sentAt, k: 'clear-user', uid: 'UCbad' },
+      { t: sentAt, k: 'clear-all' },
+      { t: Date.parse('2026-11-01T20:00:00Z'), k: 'clear-user', uid: 'UCworse' }
+    ])
+  })
+
   it('files a removal or state change with its message after the column moves stream', async () => {
     const channel = 'twitch:somechannel'
     columns.set(channel, { channelId: channel, platform: 'twitch' })

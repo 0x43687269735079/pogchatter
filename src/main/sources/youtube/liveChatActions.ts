@@ -135,6 +135,24 @@ function hasActionableEndpoint(endpoint: RawEndpoint | undefined): boolean {
   )
 }
 
+/** Endpoint keys that carry request metadata, not the operation itself. */
+const ENDPOINT_METADATA = new Set(['clickTrackingParams', 'commandMetadata'])
+
+/**
+ * Whether a menu item's `serviceEndpoint` is one direct moderation call: its only operation is a
+ * `moderateLiveChatEndpoint` with a params token, as on the moderator menu's "Remove" and "Hide
+ * user on this channel". A confirm dialog (Block), a `signalServiceEndpoint` (timeout, add
+ * moderator), a `navigationEndpoint`, or a moderate endpoint alongside any other operation is not.
+ */
+function isDirectModerate(renderer: RawMenuItemRenderer): boolean {
+  const endpoint = renderer.serviceEndpoint
+  if (!isObject(endpoint) || moderationParams(endpoint) === undefined) {
+    return false
+  }
+  const operations = Object.keys(endpoint).filter((key) => !ENDPOINT_METADATA.has(key))
+  return operations.length === 1
+}
+
 function menuText(text: RawText | undefined): string {
   if (text === undefined) {
     return ''
@@ -200,6 +218,9 @@ export function parseMenuActions(data: unknown): ChatAction[] {
     if (durations.length > 0) {
       action.timeoutDurations = durations.map((option) => option.seconds)
     }
+    if (isDirectModerate(renderer)) {
+      action.directModerate = true
+    }
     actions.push(action)
   }
   return actions
@@ -235,6 +256,42 @@ export function moderationParams(endpoint: RawEndpoint | undefined): string | un
   const moderate = endpoint?.['moderateLiveChatEndpoint'] as { params?: unknown } | undefined
   const params = moderate?.params
   return typeof params === 'string' && params !== '' ? params : undefined
+}
+
+/**
+ * Whether a label reads as the undo of a ban ("Unhide user", "Unban", "Un-ban"). Such an item is
+ * never run unattended, whatever icon and endpoint it carries.
+ */
+export function isUndoActionLabel(label: string): boolean {
+  return /\bun-?(hide|ban)/i.test(label)
+}
+
+/** Whether a menu item is hide-user as the moderator menu carries it, fit to run unattended. */
+function isUnattendedHide(item: unknown): item is RawMenuItem {
+  const renderer = isObject(item) ? rendererOf(item as RawMenuItem) : undefined
+  if (renderer?.icon?.iconType !== 'REMOVE_CIRCLE') {
+    return false
+  }
+  const label = menuText(renderer.text)
+  return (
+    label !== '' &&
+    !isUndoActionLabel(label) &&
+    !isPurchase('REMOVE_CIRCLE', label) &&
+    isDirectModerate(renderer)
+  )
+}
+
+/**
+ * The `live_chat/moderate` params for hiding a message's author without anyone confirming it, from
+ * a raw `get_item_context_menu` response: the menu must hold exactly one item with icon
+ * `REMOVE_CIRCLE` that is one direct moderation call and is not labelled as the undo. Undefined
+ * when there is none or more than one, so the caller sends nothing rather than guess. Only that
+ * item's own moderation token is returned; no dialog or other endpoint is ever followed.
+ */
+export function unattendedHideParams(data: unknown): string | undefined {
+  const eligible = menuItems(data).filter(isUnattendedHide)
+  const only = eligible.length === 1 ? eligible[0] : undefined
+  return only === undefined ? undefined : moderationParams(rendererOf(only)?.serviceEndpoint)
 }
 
 /**

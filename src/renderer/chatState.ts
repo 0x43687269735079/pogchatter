@@ -1,6 +1,7 @@
 import { DEFAULT_BUFFER_SIZE } from '@shared/model'
 import type { ChannelInfo, ChatEvent, ChatMessage } from '@shared/model'
 import { flagAuthorMessages } from '@shared/authorFlag'
+import { markDeleted, mergeReplacement, trimToCapacity } from '@shared/retainedRows'
 
 /** Per-channel buffer of messages, oldest first. */
 export type MessageMap = Record<string, ChatMessage[]>
@@ -12,15 +13,14 @@ export type MessageMap = Record<string, ChatMessage[]>
  */
 export const PAUSED_TRIM_HEADROOM = 1000
 
-/** Flagged rows retained past the trim limit per channel, held for the Flagged review view. */
-export const FLAGGED_RETENTION = 200
-
 /**
  * Fold a batch of chat events into the per-channel message buffers, capping each channel at `cap`
  * messages (the configurable buffer size) so a long-running fast chat doesn't grow without bound.
  * Channels in `paused` (being read while scrolled up) trim only at a hard ceiling of
- * `cap + PAUSED_TRIM_HEADROOM`; flagged rows survive trimming (up to {@link FLAGGED_RETENTION}
- * beyond the limit) so watchlist hits stay reviewable until a moderator sees them.
+ * `cap + PAUSED_TRIM_HEADROOM`; flagged and held rows survive trimming (up to
+ * `FLAGGED_RETENTION` beyond the limit) so they stay reviewable until a moderator sees them.
+ * Deletion, replacement and trimming follow the rules main's replay ring uses
+ * (`@shared/retainedRows`).
  *
  * Messages are deduplicated by id: YouTube re-sends recent chat items across polls (invalidation
  * mode), and a reader reconnect replays recent history — so the same item id can arrive more than
@@ -34,136 +34,231 @@ export function applyEventsToMessages(
   cap: number = DEFAULT_BUFFER_SIZE,
   paused?: ReadonlySet<string>
 ): MessageMap {
-  let changed = false
-  const next: MessageMap = { ...prev }
-  const touched = new Set<string>()
-  // Lazily-built per-channel id sets so the dedup check is O(1) per message within the batch.
-  const idCache = new Map<string, Set<string>>()
-  const idsFor = (channelId: string): Set<string> => {
-    let ids = idCache.get(channelId)
-    if (ids === undefined) {
-      ids = new Set((next[channelId] ?? []).map((message) => message.id))
-      idCache.set(channelId, ids)
-    }
-    return ids
-  }
-
+  const batch = openBatch(prev)
   for (const event of events) {
-    if (event.kind === 'message') {
-      const ids = idsFor(event.channelId)
-      if (ids.has(event.message.id)) {
-        continue // already shown — a re-send or replayed history line
-      }
-      ids.add(event.message.id)
-      // A held-for-review message carries its original send time, and a fetched history line (Twitch
-      // recent-messages) predates the live feed, so slot both into chat order by timestamp instead of
-      // appending to the bottom — even when the fetch lands after the first live lines. Live messages
-      // append (they arrive in order, so insertByTimestamp would land them at the end anyway —
-      // appending keeps that path O(1)).
-      const list = next[event.channelId] ?? []
-      next[event.channelId] =
-        event.message.held !== undefined || event.message.backlog === true
-          ? insertByTimestamp(list, event.message)
-          : [...list, event.message]
-      touched.add(event.channelId)
-      changed = true
-    } else if (event.kind === 'replace') {
-      const ids = idsFor(event.channelId)
-      if (ids.has(event.message.id)) {
-        // Update the buffered row in place (held → approved/hidden) without moving it.
-        next[event.channelId] = (next[event.channelId] ?? []).map((m) =>
-          m.id === event.message.id ? event.message : m
-        )
-        changed = true
-      } else if (event.message.held !== undefined || event.message.deleted === true) {
-        // A moderated item — still-pending held, or already hidden — can arrive as a replace of a
-        // message we never buffered: a moderator joining a stream gets the standing moderation
-        // backlog as the end-state of items whose original add predates this connection. Surface it
-        // rather than dropping it, so the moderator sees it (a held card, or a struck "removed"
-        // line). Insert at its send-time slot, not the end, so it sits in chat order rather than
-        // jumping to the bottom. A plain unbuffered replacement is an approved/edited message we
-        // missed or one that was trimmed — nothing to moderate, so ignore it.
-        ids.add(event.message.id)
-        next[event.channelId] = insertByTimestamp(next[event.channelId] ?? [], event.message)
-        touched.add(event.channelId)
-        changed = true
-      }
-    } else if (event.kind === 'clear') {
-      const list = next[event.channelId]
-      if (!list) {
-        continue
-      }
-      const { messageId, userId } = event.target
-      if (messageId !== undefined) {
-        next[event.channelId] = list.map((m) => (m.id === messageId ? markDeleted(m) : m))
-      } else if (userId !== undefined) {
-        next[event.channelId] = list.map((m) => (m.author.id === userId ? markDeleted(m) : m))
-      } else {
-        next[event.channelId] = []
-        idCache.delete(event.channelId) // whole-chat clear: forget the seen ids too
-      }
-      changed = true
-    } else if (event.kind === 'authorUpdate') {
-      // An author's avatar resolved after their messages rendered (Twitch's lazy batched lookup):
-      // back-fill the buffered rows so the author's earliest messages match the later ones.
-      const list = next[event.channelId]
-      if (!list) {
-        continue
-      }
-      let backfilled = false
-      const updated = list.map((m) => {
-        if (m.author.name !== event.login || m.author.avatarUrl !== undefined) {
-          return m
-        }
-        backfilled = true
-        return { ...m, author: { ...m.author, avatarUrl: event.avatarUrl } }
-      })
-      if (backfilled) {
-        next[event.channelId] = updated
-        changed = true
-      }
-    } else if (event.kind === 'authorFlag') {
-      // An account-age highlight: flag the author's rows still shown in that chat.
-      const list = next[event.channelId] ?? []
-      const flagged = flagAuthorMessages(list, event.authorId, event.reason)
-      if (flagged !== list) {
-        next[event.channelId] = [...flagged]
-        touched.add(event.channelId)
-        changed = true
-      }
-    } else if (event.kind === 'channels') {
-      // Drop buffers for removed channels so they don't leak or reappear if re-added.
-      const present = new Set(event.channels.map((channel) => channel.id))
-      for (const channelId of Object.keys(next)) {
-        if (!present.has(channelId)) {
-          delete next[channelId]
-          changed = true
-        }
-      }
-    }
+    applyToBatch(batch, event)
   }
+  return closeBatch(batch, cap, paused)
+}
 
-  if (!changed) {
-    return prev
+/**
+ * One batch's working state between {@link openBatch} and {@link closeBatch}. Only this module
+ * reads or writes its fields.
+ */
+export interface MessageBatch {
+  readonly prev: MessageMap
+  readonly next: MessageMap
+  /** Channels that gained rows, trimmed once the batch is folded. */
+  readonly touched: Set<string>
+  /** Lazily-built per-channel id sets, so the dedup check is O(1) per message within the batch. */
+  readonly idCache: Map<string, Set<string>>
+  changed: boolean
+}
+
+/**
+ * What one event did to the rows awaiting review or alerting, as {@link applyToBatch} reports it:
+ * a row was `inserted` (a new message, or a held or hidden replacement of a row never buffered), a
+ * buffered row was `replaced` by its merged copy, or an account-age flag `flagged` at least one
+ * buffered row. Every other outcome is `none`: an event that adds, replaces or flags no row, such
+ * as a re-sent id, a flag for an author with no row left to mark, a clear or a channel list.
+ */
+export type RowChange =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'inserted'; readonly row: ChatMessage }
+  | { readonly kind: 'replaced'; readonly before: ChatMessage; readonly row: ChatMessage }
+  | { readonly kind: 'flagged' }
+
+const NO_ROW_CHANGE: RowChange = { kind: 'none' }
+
+/** Start folding a batch of events into `prev`, which is never modified. */
+export function openBatch(prev: MessageMap): MessageBatch {
+  return { prev, next: { ...prev }, touched: new Set(), idCache: new Map(), changed: false }
+}
+
+/** Fold one event into the batch, in arrival order, and report what it did to the rows. */
+export function applyToBatch(batch: MessageBatch, event: ChatEvent): RowChange {
+  switch (event.kind) {
+    case 'message':
+      return addMessage(batch, event.channelId, event.message)
+    case 'replace':
+      return replaceMessage(batch, event.channelId, event.message)
+    case 'clear':
+      clearMessages(batch, event)
+      return NO_ROW_CHANGE
+    case 'authorUpdate':
+      backfillAvatar(batch, event)
+      return NO_ROW_CHANGE
+    case 'authorFlag':
+      return flagAuthor(batch, event)
+    case 'channels':
+      dropRemovedChannels(batch, event.channels)
+      return NO_ROW_CHANGE
+    default:
+      return NO_ROW_CHANGE
   }
-  for (const channelId of touched) {
+}
+
+/**
+ * Finish the batch: trim each channel that gained rows to `cap` (a `paused` one to its ceiling)
+ * and return the new buffers, or the batch's `prev` itself when no event applied.
+ */
+export function closeBatch(
+  batch: MessageBatch,
+  cap: number = DEFAULT_BUFFER_SIZE,
+  paused?: ReadonlySet<string>
+): MessageMap {
+  if (!batch.changed) {
+    return batch.prev
+  }
+  const { next } = batch
+  for (const channelId of batch.touched) {
     const list = next[channelId]
     const limit = paused?.has(channelId) === true ? cap + PAUSED_TRIM_HEADROOM : cap
     if (list && list.length > limit) {
-      next[channelId] = trimRetainingFlagged(list, limit)
+      next[channelId] = trimToCapacity(list, limit)
     }
   }
   return next
 }
 
+type EventOf<K extends ChatEvent['kind']> = Extract<ChatEvent, { kind: K }>
+
+function idsFor(batch: MessageBatch, channelId: string): Set<string> {
+  let ids = batch.idCache.get(channelId)
+  if (ids === undefined) {
+    ids = new Set((batch.next[channelId] ?? []).map((message) => message.id))
+    batch.idCache.set(channelId, ids)
+  }
+  return ids
+}
+
+function addMessage(batch: MessageBatch, channelId: string, message: ChatMessage): RowChange {
+  const ids = idsFor(batch, channelId)
+  if (ids.has(message.id)) {
+    return NO_ROW_CHANGE // already shown — a re-send or replayed history line
+  }
+  ids.add(message.id)
+  // A held-for-review message carries its original send time, and a fetched history line (Twitch
+  // recent-messages) predates the live feed, so slot both into chat order by timestamp instead of
+  // appending to the bottom — even when the fetch lands after the first live lines. Live messages
+  // append (they arrive in order, so insertByTimestamp would land them at the end anyway —
+  // appending keeps that path O(1)).
+  const list = batch.next[channelId] ?? []
+  batch.next[channelId] =
+    message.held !== undefined || message.backlog === true
+      ? insertByTimestamp(list, message)
+      : [...list, message]
+  batch.touched.add(channelId)
+  batch.changed = true
+  return { kind: 'inserted', row: message }
+}
+
+function replaceMessage(batch: MessageBatch, channelId: string, message: ChatMessage): RowChange {
+  const ids = idsFor(batch, channelId)
+  if (ids.has(message.id)) {
+    // Merge into the buffered row in place (held → approved/hidden) without moving it.
+    const list = batch.next[channelId] ?? []
+    const index = list.findIndex((m) => m.id === message.id)
+    const before = list[index]
+    if (before === undefined) {
+      return NO_ROW_CHANGE
+    }
+    const row = mergeReplacement(before, message)
+    batch.next[channelId] = list.with(index, row)
+    batch.changed = true
+    return { kind: 'replaced', before, row }
+  }
+  if (message.held !== undefined || message.deleted === true) {
+    // A moderated item — still-pending held, or already hidden — can arrive as a replace of a
+    // message we never buffered: a moderator joining a stream gets the standing moderation
+    // backlog as the end-state of items whose original add predates this connection. Surface it
+    // rather than dropping it, so the moderator sees it (a held card, or a struck "removed"
+    // line). Insert at its send-time slot, not the end, so it sits in chat order rather than
+    // jumping to the bottom. A plain unbuffered replacement is an approved/edited message we
+    // missed or one that was trimmed — nothing to moderate, so ignore it.
+    ids.add(message.id)
+    const row = mergeReplacement(undefined, message)
+    batch.next[channelId] = insertByTimestamp(batch.next[channelId] ?? [], row)
+    batch.touched.add(channelId)
+    batch.changed = true
+    return { kind: 'inserted', row }
+  }
+  return NO_ROW_CHANGE
+}
+
+function clearMessages(batch: MessageBatch, event: EventOf<'clear'>): void {
+  const list = batch.next[event.channelId]
+  if (!list) {
+    return
+  }
+  const { messageId, userId } = event.target
+  if (messageId !== undefined) {
+    batch.next[event.channelId] = list.map((m) => (m.id === messageId ? markDeleted(m) : m))
+  } else if (userId !== undefined) {
+    batch.next[event.channelId] = list.map((m) => (m.author.id === userId ? markDeleted(m) : m))
+  } else {
+    batch.next[event.channelId] = []
+    batch.idCache.delete(event.channelId) // whole-chat clear: forget the seen ids too
+  }
+  batch.changed = true
+}
+
 /**
- * Mark a message deleted (moderator hid/removed it). Also clears any `held` review state: a held
- * message that's been deleted has been decided, so it should render as a struck "removed" line, not
- * keep its "awaiting review" card.
+ * An author's avatar resolved after their messages rendered (Twitch's lazy batched lookup):
+ * back-fill the buffered rows so the author's earliest messages match the later ones.
  */
-function markDeleted(message: ChatMessage): ChatMessage {
-  const { held: _held, ...rest } = message
-  return { ...rest, deleted: true }
+function backfillAvatar(batch: MessageBatch, event: EventOf<'authorUpdate'>): void {
+  const list = batch.next[event.channelId]
+  if (!list) {
+    return
+  }
+  let backfilled = false
+  const updated = list.map((m) => {
+    if (m.author.name !== event.login || m.author.avatarUrl !== undefined) {
+      return m
+    }
+    backfilled = true
+    return { ...m, author: { ...m.author, avatarUrl: event.avatarUrl } }
+  })
+  if (backfilled) {
+    batch.next[event.channelId] = updated
+    batch.changed = true
+  }
+}
+
+/** An account-age highlight: flag the author's rows still shown in that chat. */
+function flagAuthor(batch: MessageBatch, event: EventOf<'authorFlag'>): RowChange {
+  const list = batch.next[event.channelId]
+  if (list === undefined) {
+    return NO_ROW_CHANGE
+  }
+  const flagged = flagAuthorMessages(list, event.authorId, event.reason)
+  if (flagged === list) {
+    return NO_ROW_CHANGE
+  }
+  batch.next[event.channelId] = flagged
+  batch.touched.add(event.channelId)
+  batch.changed = true
+  return { kind: 'flagged' }
+}
+
+/**
+ * Drop buffers for removed channels so they don't leak or reappear if re-added, and forget their
+ * seen ids, so a channel re-added later in the same batch takes its messages again.
+ */
+function dropRemovedChannels(batch: MessageBatch, channels: readonly ChannelInfo[]): void {
+  const present = new Set(channels.map((channel) => channel.id))
+  for (const channelId of Object.keys(batch.next)) {
+    if (!present.has(channelId)) {
+      delete batch.next[channelId]
+      batch.changed = true
+    }
+  }
+  for (const channelId of batch.idCache.keys()) {
+    if (!present.has(channelId)) {
+      batch.idCache.delete(channelId)
+    }
+  }
 }
 
 /**
@@ -193,8 +288,11 @@ export function resolveHeldMessage(
       if (m.id !== messageId) {
         return m
       }
+      if (hides) {
+        return markDeleted(m)
+      }
       const { held: _held, ...rest } = m
-      return { ...rest, deleted: hides }
+      return { ...rest, deleted: false }
     })
   }
 }
@@ -211,26 +309,6 @@ function insertByTimestamp(list: ChatMessage[], message: ChatMessage): ChatMessa
     index -= 1
   }
   return [...list.slice(0, index), message, ...list.slice(index)]
-}
-
-/**
- * Trim a buffer to its newest `limit` rows, but carry rows awaiting a moderator's review across the
- * cut — newest {@link FLAGGED_RETENTION} of them — so the Flagged view doesn't lose evidence to
- * ordinary buffer turnover. That's watchlist hits (`flagged`) and YouTube automod "held for review"
- * messages (`held`), the two categories the Flagged view surfaces. Retained rows keep their
- * chronological position ahead of the kept tail.
- */
-function trimRetainingFlagged(list: ChatMessage[], limit: number): ChatMessage[] {
-  const cut = list.length - limit
-  const flagged: ChatMessage[] = []
-  for (let i = 0; i < cut; i += 1) {
-    const message = list[i]
-    if (message !== undefined && (message.flagged === true || message.held !== undefined)) {
-      flagged.push(message)
-    }
-  }
-  const retained = flagged.length > FLAGGED_RETENTION ? flagged.slice(-FLAGGED_RETENTION) : flagged
-  return retained.length === 0 ? list.slice(cut) : [...retained, ...list.slice(cut)]
 }
 
 /** Fold a batch into the channel list (membership, per-source status, send restriction). */

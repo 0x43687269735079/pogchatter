@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EmoteScope, SourceManager } from '@main/SourceManager'
-import { BaseChatSource } from '@main/sources/ChatSource'
+import { BaseChatSource, type UnattendedBanResult } from '@main/sources/ChatSource'
 import type { ChatEvent, ChatMessage, Platform } from '@shared/model'
 
 class FakeSource extends BaseChatSource {
@@ -40,6 +40,95 @@ function message(id: string, channelId: string): ChatMessage {
 function messageCount(events: ChatEvent[]): number {
   return events.filter((event) => event.kind === 'message').length
 }
+
+describe('SourceManager.runUnattendedBan', () => {
+  /** A source with only the manual action path. */
+  class ManualOnlySource extends FakeSource {
+    readonly manual = vi.fn(async (_menuToken: string, _actionId: string): Promise<void> => {})
+
+    constructor(
+      id: string,
+      override readonly platform: Platform
+    ) {
+      super(id)
+    }
+
+    runMessageAction(menuToken: string, actionId: string): Promise<void> {
+      return this.manual(menuToken, actionId)
+    }
+  }
+
+  /** A source with its own strict path, as the YouTube and Twitch sources have. */
+  class StrictSource extends ManualOnlySource {
+    readonly strict = vi.fn(
+      async (_menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> =>
+        proceed() ? 'sent' : 'abandoned'
+    )
+
+    runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
+      return this.strict(menuToken, proceed)
+    }
+  }
+
+  async function managing(source: FakeSource): Promise<SourceManager> {
+    const manager = new SourceManager(() => {})
+    await manager.add(source, 'label')
+    return manager
+  }
+
+  it('uses a source’s own strict path, never its manual one', async () => {
+    const source = new StrictSource('youtube:@somehandle', 'youtube')
+    const manager = await managing(source)
+    const proceed = (): boolean => true
+
+    await expect(manager.runUnattendedBan(source.id, 'tok', proceed)).resolves.toBe('sent')
+
+    expect(source.strict).toHaveBeenCalledWith('tok', proceed)
+    expect(source.manual).not.toHaveBeenCalled()
+  })
+
+  it('passes the strict path’s own answer back', async () => {
+    const source = new StrictSource('youtube:@somehandle', 'youtube')
+    source.strict.mockResolvedValueOnce('refused')
+    const manager = await managing(source)
+    await expect(manager.runUnattendedBan(source.id, 'tok', () => true)).resolves.toBe('refused')
+  })
+
+  // The manager used to ask the permit itself on Twitch and then run the manual ban, which waits
+  // for a room lookup after the permit. Twitch now has its own strict path, so the manual path is
+  // never an unattended ban on either platform.
+  for (const platform of ['twitch', 'youtube'] as const) {
+    it(`uses a ${platform} source’s strict path and passes its permit through`, async () => {
+      const source = new StrictSource(`${platform}:somechannel`, platform)
+      const manager = await managing(source)
+      await expect(manager.runUnattendedBan(source.id, 'tok', () => false)).resolves.toBe(
+        'abandoned'
+      )
+      expect(source.strict).toHaveBeenCalledTimes(1)
+      expect(source.manual).not.toHaveBeenCalled()
+    })
+
+    it(`never falls back to the manual path for a ${platform} source without one`, async () => {
+      const source = new ManualOnlySource(`${platform}:somechannel`, platform)
+      const manager = await managing(source)
+      const proceed = vi.fn(() => true)
+      await expect(manager.runUnattendedBan(source.id, 'tok', proceed)).rejects.toThrow(
+        'No unattended ban available for this channel'
+      )
+      expect(source.manual).not.toHaveBeenCalled()
+      expect(proceed).not.toHaveBeenCalled()
+    })
+  }
+
+  it('refuses a channel with no source or no actions', async () => {
+    const manager = await managing(new FakeSource('twitch:somechannel'))
+    for (const channelId of ['twitch:somechannel', 'twitch:unknown']) {
+      await expect(manager.runUnattendedBan(channelId, 'tok', () => true)).rejects.toThrow(
+        'No unattended ban available for this channel'
+      )
+    }
+  })
+})
 
 describe('SourceManager listener lifecycle', () => {
   it('stops delivering events from a source after it is removed', async () => {
@@ -623,5 +712,339 @@ describe('SourceManager — account lookups', () => {
     }
     await manager.getUserProfile(source.id, '123456789')
     expect(source.asked).toEqual(['123456789'])
+  })
+})
+
+describe('SourceManager source lifecycles', () => {
+  /** How long the manager waits for one connect or disconnect before moving on without it. */
+  const BOUND_MS = 30_000
+
+  interface Gate {
+    resolve: () => void
+    reject: (error: Error) => void
+  }
+
+  /**
+   * A source whose connects, and disconnects when `holdDisconnects` is set, settle only when the
+   * test says so. `calls` is every lifecycle call in order.
+   */
+  class GatedSource extends BaseChatSource {
+    readonly calls: string[] = []
+    readonly connectGates: Gate[] = []
+    readonly disconnectGates: Gate[] = []
+    holdDisconnects = false
+    constructor(
+      readonly id: string,
+      readonly platform: Platform = 'youtube'
+    ) {
+      super()
+    }
+    connect(): Promise<void> {
+      this.calls.push('connect')
+      return new Promise((resolve, reject) => this.connectGates.push({ resolve, reject }))
+    }
+    disconnect(): Promise<void> {
+      this.calls.push('disconnect')
+      if (!this.holdDisconnects) {
+        return Promise.resolve()
+      }
+      return new Promise((resolve, reject) => this.disconnectGates.push({ resolve, reject }))
+    }
+    async send(): Promise<void> {}
+    count(call: 'connect' | 'disconnect'): number {
+      return this.calls.filter((entry) => entry === call).length
+    }
+  }
+
+  const settle = (): Promise<void> => vi.advanceTimersByTimeAsync(0).then(() => undefined)
+
+  function errorsOf(events: ChatEvent[]): Array<[string, string]> {
+    const errors: Array<[string, string]> = []
+    for (const event of events) {
+      if (event.kind === 'status' && event.status.state === 'error') {
+        errors.push([event.channelId, event.status.message])
+      }
+    }
+    return errors
+  }
+
+  /** A manager with `sources` added and their first connect finished. */
+  async function managerWith(
+    ...sources: GatedSource[]
+  ): Promise<{ manager: SourceManager; events: ChatEvent[] }> {
+    const events: ChatEvent[] = []
+    const manager = new SourceManager((event) => events.push(event))
+    for (const source of sources) {
+      await manager.add(source, source.id)
+      source.connectGates[0]?.resolve()
+    }
+    await settle()
+    return { manager, events }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('stops every source at once, though the first one’s stop never ends', async () => {
+    const stalled = new GatedSource('youtube:aaaaaaaaaaa')
+    const healthy = new GatedSource('youtube:bbbbbbbbbbb')
+    const other = new GatedSource('twitch:foo', 'twitch')
+    const { manager } = await managerWith(stalled, healthy, other)
+    stalled.holdDisconnects = true
+
+    void manager.reconnectByPlatform('youtube')
+
+    // Before anything is awaited: both are stopped, neither is connecting again.
+    expect(stalled.calls).toEqual(['connect', 'disconnect'])
+    expect(healthy.calls).toEqual(['connect', 'disconnect'])
+
+    await settle()
+    expect(healthy.calls).toEqual(['connect', 'disconnect', 'connect'])
+    expect(stalled.calls).toEqual(['connect', 'disconnect'])
+    expect(other.calls).toEqual(['connect'])
+
+    // The stalled stop is given up on after the bound, and the source connects again.
+    await vi.advanceTimersByTimeAsync(BOUND_MS)
+    expect(stalled.calls).toEqual(['connect', 'disconnect', 'connect'])
+  })
+
+  it('reconnects a second source while the first one’s connect never ends', async () => {
+    const stalled = new GatedSource('youtube:aaaaaaaaaaa')
+    const healthy = new GatedSource('youtube:bbbbbbbbbbb')
+    const { manager } = await managerWith(stalled, healthy)
+
+    const first = manager.reconnectByPlatform('youtube')
+    await settle()
+    healthy.connectGates[1]?.resolve() // the stalled source's second connect is left hanging
+    await settle()
+
+    const second = manager.reconnectByPlatform('youtube')
+    // The hanging connect is stopped at once; the next connect waits for it, up to the bound.
+    expect(stalled.calls).toEqual(['connect', 'disconnect', 'connect', 'disconnect'])
+    healthy.connectGates[2]?.resolve()
+    await vi.advanceTimersByTimeAsync(BOUND_MS - 1)
+    expect(stalled.count('connect')).toBe(2)
+    expect(healthy.count('connect')).toBe(3)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(stalled.count('connect')).toBe(3)
+    stalled.connectGates[2]?.resolve()
+    await expect(Promise.all([first, second])).resolves.toBeDefined()
+  })
+
+  it('starts no connect while the connect before it is still in flight', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const manager = new SourceManager(() => {})
+    await manager.add(source, 'a') // its first connect stays in flight
+
+    void manager.reconnectAll()
+    await settle()
+    expect(source.calls).toEqual(['connect', 'disconnect'])
+
+    source.connectGates[0]?.resolve()
+    await settle()
+    expect(source.calls).toEqual(['connect', 'disconnect', 'connect'])
+  })
+
+  it('joins reconnects asked for while one is waiting into a single connect', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+    source.holdDisconnects = true
+
+    const reconnects = [
+      manager.reconnectAll(),
+      manager.reconnectByPlatform('youtube'),
+      manager.reconnectAll()
+    ]
+    await settle()
+    // Each request stopped the source; the connect waits for the last stop.
+    expect(source.calls).toEqual(['connect', 'disconnect', 'disconnect', 'disconnect'])
+    source.disconnectGates[0]?.resolve()
+    source.disconnectGates[1]?.resolve()
+    await settle()
+    expect(source.count('connect')).toBe(1)
+
+    source.disconnectGates[2]?.resolve()
+    await settle()
+    expect(source.count('connect')).toBe(2)
+    source.connectGates[1]?.resolve()
+    await Promise.all(reconnects)
+    expect(source.count('connect')).toBe(2)
+  })
+
+  it('connects once more for a reconnect asked for while a reconnect is connecting', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+
+    void manager.reconnectAll()
+    await settle()
+    expect(source.calls).toEqual(['connect', 'disconnect', 'connect'])
+
+    void manager.reconnectAll() // the session changed again while that connect is in flight
+    await settle()
+    expect(source.calls).toEqual(['connect', 'disconnect', 'connect', 'disconnect'])
+    source.connectGates[1]?.resolve()
+    await settle()
+    expect(source.calls).toEqual(['connect', 'disconnect', 'connect', 'disconnect', 'connect'])
+  })
+
+  it('never connects a source again once its removal was asked for', async () => {
+    const events: ChatEvent[] = []
+    const manager = new SourceManager((event) => events.push(event))
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    await manager.add(source, 'a') // its first connect stays in flight
+    void manager.reconnectAll() // waits behind that connect
+    source.holdDisconnects = true
+
+    const removal = manager.remove(source.id) // its disconnect is slow
+    source.connectGates[0]?.resolve()
+    await settle()
+    expect(manager.has(source.id)).toBe(true)
+    expect(source.count('connect')).toBe(1)
+
+    source.disconnectGates[0]?.resolve()
+    await removal
+    await vi.advanceTimersByTimeAsync(BOUND_MS)
+    expect(source.count('connect')).toBe(1)
+    expect(manager.has(source.id)).toBe(false)
+  })
+
+  it('finishes a removal whose disconnect never ends once the bound has passed', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+    source.holdDisconnects = true
+
+    const removal = manager.remove(source.id)
+    await vi.advanceTimersByTimeAsync(BOUND_MS - 1)
+    expect(manager.has(source.id)).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    await removal
+
+    expect(manager.has(source.id)).toBe(false)
+  })
+
+  it('rejects a removal whose disconnect fails, and keeps the source', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+    source.holdDisconnects = true
+
+    const removal = manager.remove(source.id)
+    source.disconnectGates[0]?.reject(new Error('socket stuck'))
+
+    await expect(removal).rejects.toThrow('socket stuck')
+    expect(manager.has(source.id)).toBe(true)
+  })
+
+  it('does not connect a waiting reconnect after everything was disposed', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const manager = new SourceManager(() => {})
+    await manager.add(source, 'a') // its first connect stays in flight
+    void manager.reconnectAll()
+
+    await manager.disposeAll()
+    source.connectGates[0]?.resolve()
+    await vi.advanceTimersByTimeAsync(BOUND_MS)
+
+    expect(source.count('connect')).toBe(1)
+  })
+
+  it('shows a failed connect only while it is the source’s latest step', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager, events } = await managerWith(source)
+
+    void manager.reconnectAll()
+    await settle()
+    void manager.reconnectAll() // stops the connect in flight
+    source.connectGates[1]?.reject(new Error('aborted by the stop'))
+    await settle()
+    expect(errorsOf(events)).toEqual([])
+
+    source.connectGates[2]?.reject(new Error('reconnect boom'))
+    await settle()
+    expect(errorsOf(events)).toEqual([[source.id, 'reconnect boom']])
+  })
+
+  it('shows a connect that has not settled within the bound, and its late failure', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager, events } = await managerWith(source)
+
+    const reconnect = manager.reconnectAll()
+    await vi.advanceTimersByTimeAsync(BOUND_MS - 1)
+    expect(errorsOf(events)).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    await reconnect // no longer waited for
+    expect(errorsOf(events)).toEqual([[source.id, 'Connecting timed out']])
+
+    source.connectGates[1]?.reject(new Error('gave up late'))
+    await settle()
+    expect(errorsOf(events)).toEqual([
+      [source.id, 'Connecting timed out'],
+      [source.id, 'gave up late']
+    ])
+  })
+
+  it('shows no timeout for a connect that was stopped before the bound', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager, events } = await managerWith(source)
+
+    void manager.reconnectAll() // this connect never settles
+    await vi.advanceTimersByTimeAsync(BOUND_MS - 1)
+    source.holdDisconnects = true
+    void manager.reconnectAll() // stops it; the stop is still out when the bound passes
+    await vi.advanceTimersByTimeAsync(1)
+
+    expect(errorsOf(events)).toEqual([])
+  })
+
+  it('does not connect a source being removed, though a later stop settles first', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+    source.holdDisconnects = true
+
+    const removal = manager.remove(source.id) // waits for stop 0
+    void manager.reconnectAll() // asks for stop 1 and waits for that one
+    source.disconnectGates[1]?.resolve()
+    await settle()
+    expect(source.count('connect')).toBe(1)
+
+    source.disconnectGates[0]?.resolve()
+    await removal
+    await settle()
+    expect(source.count('connect')).toBe(1)
+    expect(manager.has(source.id)).toBe(false)
+  })
+
+  it('connects again after a removal that failed', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+    source.holdDisconnects = true
+    const removal = manager.remove(source.id)
+    source.disconnectGates[0]?.reject(new Error('socket stuck'))
+    await expect(removal).rejects.toThrow('socket stuck')
+    source.holdDisconnects = false
+
+    void manager.reconnectAll()
+    await settle()
+
+    expect(source.count('connect')).toBe(2)
+  })
+
+  it('shows a failed stop on the column and does not connect over it', async () => {
+    const bad = new GatedSource('youtube:aaaaaaaaaaa')
+    const good = new GatedSource('youtube:bbbbbbbbbbb')
+    const { manager, events } = await managerWith(bad, good)
+    bad.holdDisconnects = true
+
+    void manager.reconnectByPlatform('youtube')
+    bad.disconnectGates[0]?.reject(new Error('socket stuck'))
+    await settle()
+
+    expect(errorsOf(events)).toEqual([[bad.id, 'socket stuck']])
+    expect(bad.count('connect')).toBe(1)
+    expect(good.count('connect')).toBe(2)
   })
 })

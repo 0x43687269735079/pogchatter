@@ -56,12 +56,13 @@ export function UserHistoryControls({
         key={kind}
         type="button"
         className={kind === 'channel' ? 'pc-mbtn pri' : 'pc-mbtn'}
-        disabled={disabledReason !== undefined}
+        // A running search can always be stopped; only starting one needs the reason to be gone.
+        disabled={disabledReason !== undefined && !running}
         title={running ? 'Stop the search' : SCOPE_TITLE[kind]}
         onClick={() => {
           if (running) {
             history.cancel()
-          } else {
+          } else if (disabledReason === undefined) {
             history.load(kind)
           }
         }}

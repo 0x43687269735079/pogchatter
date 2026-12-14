@@ -203,6 +203,21 @@ export interface ChatMessage {
    * received live: never auto-moderated.
    */
   snapshot?: boolean
+  /**
+   * `timestamp` is the platform's own send time. Absent when the platform sent none and the local
+   * clock was used instead, so such a time must not decide anything about the message's age.
+   */
+  platformTimestamp?: true
+  /**
+   * `id` was built by the normalizer from the message's content because the platform sent none: two
+   * different lines can share it, so it identifies nothing beyond display de-duplication.
+   */
+  syntheticId?: true
+}
+
+/** Whether a message is history (a fetched backlog or a chat's earlier lines), not a live line. */
+export function isHistoryMessage(m: Pick<ChatMessage, 'backlog' | 'snapshot'>): boolean {
+  return m.backlog === true || m.snapshot === true
 }
 
 /** A YouTube automod "held for review" message's header and inline moderation actions. */
@@ -261,6 +276,11 @@ export interface ChatAction {
   destructive: boolean
   /** A timeout action: the durations (seconds) YouTube offers, shown as a picker instead of a confirm. */
   timeoutDurations?: number[]
+  /**
+   * YouTube only: the menu item runs one moderation call directly, with no confirm dialog, duration
+   * picker or navigation in between. Pre-ban acts unattended only on such an item.
+   */
+  directModerate?: true
 }
 
 /**
@@ -296,6 +316,11 @@ export interface ClearTarget {
   /** Clear a single message; omit to clear by user or whole chat. */
   messageId?: string
   userId?: string
+  /**
+   * When the platform says the removal happened (epoch ms). Absent when it sent no usable time;
+   * the local clock is then the only time there is for it.
+   */
+  sentAt?: number
 }
 
 export interface ChannelInfo {
@@ -415,11 +440,16 @@ export interface UserNote {
   handle?: string
 }
 
-/** The stored notes, and what went wrong loading the notes file (a copy kept aside, saving off). */
-export interface UserNotesLoad {
-  notes: UserNote[]
-  problem?: string
-}
+/**
+ * The stored notes and how the notes file loaded. `warned`: part of the file couldn't be used, so
+ * it was copied to `backupName` (in the app data folder) and the rest loaded; saving works.
+ * `blocked`: the file couldn't be read, or couldn't be copied, so nothing is saved until it is
+ * fixed. `problem` says which, for the user.
+ */
+export type UserNotesLoad =
+  | { status: 'ready'; notes: UserNote[] }
+  | { status: 'warned'; notes: UserNote[]; problem: string; backupName: string }
+  | { status: 'blocked'; notes: UserNote[]; problem: string }
 
 /** A YouTube channel the signed-in account can post as. */
 export interface YouTubeChannel {
@@ -527,7 +557,8 @@ export interface PrebanSettings {
 /**
  * Account-age flagging: on an author's first live message in a chat, look up when their account
  * was created and, when it is certainly younger than `underDays` days, flag their messages there
- * for review (the moderation panel). Flags only — nothing is sent to the platform. Off by default.
+ * for review (the moderation panel). The lookups query Twitch and YouTube for account creation
+ * dates; flags stay in the app and no moderation action is sent. Off by default.
  */
 export interface AccountAgeSettings {
   enabled: boolean
@@ -718,9 +749,10 @@ export const MIN_BUFFER_SIZE = 100
 export const MAX_BUFFER_SIZE = 5000
 export const DEFAULT_BUFFER_SIZE = 500
 /**
- * Messages retained per channel in main's replay ring ({@link ../main/EventBacklog | EventBacklog})
- * and replayed into a fresh renderer. Shared so the renderer can size its seen-id dedup window to
- * absorb a full replay (see `seenIdCapacity`).
+ * The capacity of main's replay ring ({@link ../main/EventBacklog | EventBacklog}) until the
+ * settings have loaded; twice this is the floor of the renderer's seen-id dedup window (see
+ * `seenIdCapacity`). Once settings are loaded the ring keeps {@link AppSettings.bufferSize} rows
+ * per channel, plus up to 200 review rows (flagged or held) carried past that, like the renderer.
  */
 export const BACKLOG_MESSAGES_PER_CHANNEL = 300
 /** The buffer sizes offered in Settings (each a clear step in the memory/history trade-off). */
@@ -770,6 +802,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
   chatterStats: true,
   alwaysShowModerationPanel: false
 }
+
+/**
+ * Result of a settings save. `settings` is what main holds afterwards: the saved settings, or on
+ * a failed write the last saved ones (with a pre-ban switch-off still in force, which `error`
+ * then says with {@link PREBAN_RESTART_NOTE}).
+ */
+export type SettingsSaveResult =
+  | { ok: true; settings: AppSettings }
+  | { ok: false; error: string; settings: AppSettings }
+
+/** Ends a failed save's error when live pre-ban was switched off in memory only. */
+export const PREBAN_RESTART_NOTE =
+  'Live auto-ban stays off for now, but a restart may turn it back on.'
 
 /** Result of a send attempt — never rejects across IPC, so failures are handled gracefully. */
 export type SendResult = { ok: true } | { ok: false; error: string }
@@ -865,7 +910,10 @@ export interface ChatApi {
   getDonations(): Promise<DonationsSnapshot>
   /** Chatter statistics for the YouTube creator a column belongs to (see `ChatterStats`). */
   getChatterStats(channelId: string): Promise<ChatterStatsResult>
-  /** Every moderator note on a user (kept on this computer), and any problem loading them. */
+  /**
+   * Every moderator note on a user (kept on this computer) and how the notes file loaded. Rejects
+   * while main hasn't opened the notes yet.
+   */
   getUserNotes(): Promise<UserNotesLoad>
   /**
    * Save one account's note (empty deletes it). Resolves once it is on disk, or with the reason it
@@ -957,8 +1005,8 @@ export interface ChatApi {
   openLogDirectory(): Promise<void>
   /** The persisted app settings. */
   getSettings(): Promise<AppSettings>
-  /** Update one or more settings; returns the merged, persisted result. */
-  setSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  /** Update one or more settings; resolves once the file is written, or with why it wasn't. */
+  setSettings(patch: Partial<AppSettings>): Promise<SettingsSaveResult>
   /** The raw wire-level log's current state (on/off, file size, why it's off if disabled). */
   rawLogStatus(): Promise<RawLogStatus>
   /** Reveal the raw log directory in the OS file manager. */

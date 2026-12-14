@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { EmoteEngine } from '@main/emotes/EmoteEngine'
+import { SourceManager } from '@main/SourceManager'
 import type { Fragment, SourceStatus } from '@shared/model'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 import { YouTubeSource } from '@main/sources/youtube/YouTubeSource'
+import { PanelScheduler } from '@main/accountAge/PanelScheduler'
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
@@ -17,7 +19,49 @@ const emotes = {
   tokenize: (fragments: Fragment[]): Fragment[] => fragments
 } as unknown as EmoteEngine
 
+/**
+ * What the auth manager answers about the session while nobody is signed in: the source asks it
+ * who is acting before every open, and then reads through the anonymous client it was given.
+ */
+const signedOut = {
+  identityEpoch: 0,
+  clientForEpoch: (): undefined => undefined,
+  recoverSession: (): Promise<void> => Promise.resolve()
+}
+
+/**
+ * An auth manager signed in with `client` under identity epoch `epoch`. `rotate` installs another
+ * client for the same login (a cookie refresh), `changeLogin` moves the epoch on with another.
+ */
+function signedIn(client: unknown, epoch = 3) {
+  const session = { epoch, client }
+  const manager = {
+    get identityEpoch(): number {
+      return session.epoch
+    },
+    clientForEpoch: (asked: number): unknown =>
+      asked === session.epoch ? session.client : undefined,
+    recoverSession: vi.fn().mockResolvedValue(undefined),
+    sendMessage: vi.fn(),
+    checkSendRestriction: vi.fn().mockResolvedValue(undefined),
+    getEmojiCatalog: vi.fn().mockResolvedValue([]),
+    fetchLiveChatBootstrap: vi.fn().mockResolvedValue(undefined)
+  }
+  return {
+    manager,
+    auth: manager as unknown as YouTubeAuthManager,
+    rotate: (next: unknown): void => {
+      session.client = next
+    },
+    changeLogin: (next: unknown): void => {
+      session.epoch += 1
+      session.client = next
+    }
+  }
+}
+
 const auth = {
+  ...signedOut,
   sendMessage: vi.fn(),
   checkSendRestriction: vi.fn().mockResolvedValue(undefined),
   getEmojiCatalog: vi.fn().mockResolvedValue([]),
@@ -47,6 +91,40 @@ function emptyChatResponse(continuation = 'c1'): unknown {
     }
   }
 }
+
+/** A client whose stream is live with chat at `c0`; each request it answers continues at `next`. */
+function fakeClient(next: string) {
+  return {
+    getInfo: vi.fn().mockResolvedValue(liveInfo()),
+    getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+    actions: { execute: vi.fn().mockResolvedValue(emptyChatResponse(next)) }
+  }
+}
+
+describe('YouTubeSource unattended ban', () => {
+  it('goes through the strict hide path with the permit, never the manual path', async () => {
+    const runUnattendedHide = vi.fn().mockResolvedValue('refused')
+    const runMessageAction = vi.fn()
+    const strictAuth = {
+      ...signedOut,
+      runUnattendedHide,
+      runMessageAction
+    } as unknown as YouTubeAuthManager
+    const source = new YouTubeSource(
+      '@foo',
+      () => new Promise<never>(() => {}),
+      idleFetch,
+      emotes,
+      strictAuth
+    )
+    const proceed = (): boolean => true
+
+    await expect(source.runUnattendedBan('menu-token', proceed)).resolves.toBe('refused')
+
+    expect(runUnattendedHide.mock.calls).toEqual([['menu-token', proceed]])
+    expect(runMessageAction).not.toHaveBeenCalled()
+  })
+})
 
 describe('YouTubeSource lifecycle cancellation', () => {
   it('does not resolve a video or start a reader if disconnected during reader bootstrap', async () => {
@@ -134,44 +212,331 @@ describe('YouTubeSource reader bootstrap retry', () => {
   })
 })
 
-describe('YouTubeSource pre-reader auth recovery (F3-1)', () => {
-  it('recovers and re-acquires the reader when getInfo 401s before the reader exists', async () => {
+describe('YouTubeSource refused before the reader exists', () => {
+  it('re-acquires the reader when getInfo 401s before the reader exists', async () => {
     vi.useFakeTimers()
     try {
       const auth401 = new Error(
         'Request to https://www.youtube.com/youtubei/v1/next failed with status code 401'
       )
       const yt = {
-        // First open's getInfo 401s on a stale authed session; the rebuilt instance succeeds.
+        // First open's getInfo 401s; the next attempt succeeds.
         getInfo: vi.fn().mockRejectedValueOnce(auth401).mockResolvedValue(liveInfo()),
         getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
         actions: { execute: vi.fn().mockResolvedValue(emptyChatResponse()) }
       }
-      const recoverReads = vi.fn().mockResolvedValue(undefined)
-      const recoveringAuth = {
-        sendMessage: vi.fn(),
-        checkSendRestriction: vi.fn().mockResolvedValue(undefined),
-        getEmojiCatalog: vi.fn().mockResolvedValue([]),
-        fetchLiveChatBootstrap: vi.fn().mockResolvedValue(undefined),
-        recoverReads
-      } as unknown as YouTubeAuthManager
       const getReader = vi.fn().mockResolvedValue(yt)
       const source = new YouTubeSource(
         'aaaaaaaaaaa',
         getReader as unknown as () => Promise<never>,
         idleFetch,
         emotes,
-        recoveringAuth
+        auth
       )
 
       await source.connect()
-      // The 401 triggered a read-session recovery instead of looping on the stale instance.
-      expect(recoverReads).toHaveBeenCalledTimes(1)
+      expect(source.status()).toEqual({ state: 'offline' })
 
       await vi.advanceTimersByTimeAsync(60_000) // the rescheduled open re-acquires the reader
-      // #yt was cleared, so the reader was re-acquired (a second getReader) rather than reused.
+      // The refused anonymous client was dropped and built again (a second getReader), not reused.
       expect(getReader.mock.calls.length).toBeGreaterThanOrEqual(2)
       expect(source.status()).toEqual({ state: 'live' })
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('signed in, asks for a session recovery and retries with the refreshed client', async () => {
+    vi.useFakeTimers()
+    try {
+      const auth401 = new Error(
+        'Request to https://www.youtube.com/youtubei/v1/next failed with status code 401'
+      )
+      const stale = fakeClient('cA')
+      stale.getInfo.mockRejectedValue(auth401)
+      const refreshed = fakeClient('cB')
+      const session = signedIn(stale, 5)
+      const getReader = vi.fn()
+      const source = new YouTubeSource(
+        'aaaaaaaaaaa',
+        getReader as unknown as () => Promise<never>,
+        idleFetch,
+        emotes,
+        session.auth
+      )
+
+      await source.connect()
+      expect(source.status()).toEqual({ state: 'offline' })
+      expect(session.manager.recoverSession.mock.calls).toEqual([[5]])
+
+      session.rotate(refreshed) // the recovery installs a client for the same login
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(refreshed.getInfo).toHaveBeenCalledTimes(1)
+      expect(stale.getInfo).toHaveBeenCalledTimes(1)
+      expect(source.status()).toEqual({ state: 'live' })
+      // Signed in, the anonymous client is never asked for.
+      expect(getReader).not.toHaveBeenCalled()
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('YouTubeSource live-chat poll refused', () => {
+  it('asks for a session recovery as the identity the reader was opened under', async () => {
+    vi.useFakeTimers()
+    try {
+      const pollUrl = 'https://www.youtube.com/youtubei/v1/live_chat/get_live_chat'
+      const auth401 = new Error(`Request to ${pollUrl} failed with status code 401`)
+      const yt = fakeClient('cA')
+      let refuse!: (error: Error) => void
+      yt.actions.execute.mockReturnValue(
+        new Promise((_resolve, reject) => {
+          refuse = reject
+        })
+      )
+      const session = signedIn(yt, 7)
+      const source = new YouTubeSource(
+        'aaaaaaaaaaa',
+        vi.fn() as unknown as () => Promise<never>,
+        idleFetch,
+        emotes,
+        session.auth
+      )
+
+      await source.connect()
+      const { recoverSession } = session.manager
+      expect(recoverSession).not.toHaveBeenCalled()
+      // The login changes while a poll is out: its refusal still belongs to the old login.
+      session.changeLogin(fakeClient('cB'))
+      refuse(auth401)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(recoverSession.mock.calls).toEqual([[7]])
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('YouTubeSource reads as the login it was opened under', () => {
+  const CHAT = 'live_chat/get_live_chat'
+  const chatPolls = (client: ReturnType<typeof fakeClient>): unknown[][] =>
+    client.actions.execute.mock.calls.filter((call) => call[0] === CHAT)
+
+  function sourceFor(
+    authManager: YouTubeAuthManager,
+    getReader: () => Promise<unknown> = vi.fn()
+  ): YouTubeSource {
+    return new YouTubeSource(
+      'aaaaaaaaaaa',
+      getReader as unknown as () => Promise<never>,
+      idleFetch,
+      emotes,
+      authManager
+    )
+  }
+
+  it('keeps the reader across a cookie refresh; its next poll uses the new client', async () => {
+    vi.useFakeTimers()
+    try {
+      const first = fakeClient('cA')
+      const refreshed = fakeClient('cB')
+      const session = signedIn(first)
+      const source = sourceFor(session.auth)
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      const pollsBefore = chatPolls(first).length
+      expect(pollsBefore).toBeGreaterThan(0)
+
+      session.rotate(refreshed)
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      // The same reader carried on: its next poll continues from the old client's last answer.
+      expect(chatPolls(first)).toHaveLength(pollsBefore)
+      expect(chatPolls(refreshed)[0]?.[1]).toMatchObject({ continuation: 'cA' })
+      expect(first.getInfo).toHaveBeenCalledTimes(1)
+      expect(refreshed.getInfo).not.toHaveBeenCalled()
+      expect(source.status()).toMatchObject({ state: 'live' })
+
+      // The status and metadata polls moved to the new client too.
+      const statusBefore = first.getBasicInfo.mock.calls.length
+      const requestsBefore = first.actions.execute.mock.calls.length
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(first.getBasicInfo).toHaveBeenCalledTimes(statusBefore)
+      expect(first.actions.execute).toHaveBeenCalledTimes(requestsBefore)
+      expect(refreshed.getBasicInfo).toHaveBeenCalled()
+      expect(refreshed.actions.execute.mock.calls.some((call) => call[0] !== CHAT)).toBe(true)
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reads as neither the old nor the new login until it is reconnected', async () => {
+    vi.useFakeTimers()
+    try {
+      const old = fakeClient('cA')
+      const next = fakeClient('cB')
+      const session = signedIn(old)
+      const source = sourceFor(session.auth)
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      const oldRequests = old.actions.execute.mock.calls.length
+      const oldStatus = old.getBasicInfo.mock.calls.length
+
+      session.changeLogin(next)
+      await vi.advanceTimersByTimeAsync(45_000)
+
+      expect(old.actions.execute).toHaveBeenCalledTimes(oldRequests)
+      expect(old.getBasicInfo).toHaveBeenCalledTimes(oldStatus)
+      expect(next.actions.execute).not.toHaveBeenCalled()
+
+      // The reconnect an identity change brings reads as the new login.
+      await source.disconnect()
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(chatPolls(next)[0]?.[1]).toMatchObject({ continuation: 'c0' })
+      expect(old.actions.execute).toHaveBeenCalledTimes(oldRequests)
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('builds the reader only after the page snapshot, on the client current by then', async () => {
+    vi.useFakeTimers()
+    try {
+      const stale = fakeClient('cA')
+      const refreshed = fakeClient('cB')
+      const session = signedIn(stale, 4)
+      const page = deferred<unknown>()
+      session.manager.fetchLiveChatBootstrap.mockReturnValue(page.promise)
+      const source = sourceFor(session.auth)
+
+      const connecting = source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      // The page is asked for as the login the open saw; no poll goes out meanwhile.
+      expect(session.manager.fetchLiveChatBootstrap.mock.calls).toEqual([['c0', 4, 'aaaaaaaaaaa']])
+      expect(chatPolls(stale)).toHaveLength(0)
+
+      session.rotate(refreshed) // the refused page made the auth manager refresh the session
+      page.resolve(undefined)
+      await connecting
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      expect(chatPolls(stale)).toHaveLength(0)
+      expect(chatPolls(refreshed)[0]?.[1]).toMatchObject({ continuation: 'c0' })
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts no reader when disconnected while the page snapshot is being fetched', async () => {
+    vi.useFakeTimers()
+    try {
+      const client = fakeClient('cA')
+      const session = signedIn(client)
+      const page = deferred<unknown>()
+      session.manager.fetchLiveChatBootstrap.mockReturnValue(page.promise)
+      const source = sourceFor(session.auth)
+
+      const connecting = source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      await source.disconnect()
+      page.resolve(undefined)
+      await connecting
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(chatPolls(client)).toHaveLength(0)
+      expect(source.status()).toEqual({ state: 'offline' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('decides again when someone signs in while the anonymous client is being built', async () => {
+    vi.useFakeTimers()
+    try {
+      const anonymous = fakeClient('cA')
+      const authed = fakeClient('cB')
+      const session = signedIn(undefined, 0) // nobody signed in yet
+      const building = deferred<unknown>()
+      const source = sourceFor(session.auth, () => building.promise)
+
+      const connecting = source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      session.changeLogin(authed)
+      building.resolve(anonymous)
+      await connecting
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(anonymous.getInfo).not.toHaveBeenCalled()
+      expect(anonymous.actions.execute).not.toHaveBeenCalled()
+      expect(authed.getInfo).toHaveBeenCalledTimes(1)
+      expect(session.manager.fetchLiveChatBootstrap.mock.calls[0]?.[1]).toBe(1)
+      expect(chatPolls(authed).length).toBeGreaterThan(0)
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops reading anonymously once someone has signed in', async () => {
+    vi.useFakeTimers()
+    try {
+      const anonymous = fakeClient('cA')
+      const authed = fakeClient('cB')
+      const session = signedIn(undefined, 0) // nobody signed in
+      const source = sourceFor(session.auth, () => Promise.resolve(anonymous))
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      const requests = anonymous.actions.execute.mock.calls.length
+      const statusPolls = anonymous.getBasicInfo.mock.calls.length
+      expect(chatPolls(anonymous).length).toBeGreaterThan(0)
+
+      session.changeLogin(authed)
+      await vi.advanceTimersByTimeAsync(45_000)
+
+      expect(anonymous.actions.execute).toHaveBeenCalledTimes(requests)
+      expect(anonymous.getBasicInfo).toHaveBeenCalledTimes(statusPolls)
+      expect(authed.actions.execute).not.toHaveBeenCalled()
+
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('asks for the page snapshot as the login the open saw, even if it changed', async () => {
+    vi.useFakeTimers()
+    try {
+      const old = fakeClient('cA')
+      const info = deferred<unknown>()
+      old.getInfo.mockReturnValue(info.promise)
+      const session = signedIn(old, 4)
+      const source = sourceFor(session.auth)
+
+      const connecting = source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      session.changeLogin(fakeClient('cB'))
+      info.resolve(liveInfo())
+      await connecting
+
+      // The auth manager refuses a page asked for as a login that is over.
+      expect(session.manager.fetchLiveChatBootstrap.mock.calls).toEqual([['c0', 4, 'aaaaaaaaaaa']])
 
       await source.disconnect()
     } finally {
@@ -693,6 +1058,7 @@ describe('YouTubeSource send-restriction probe races', () => {
     const first = deferred<string | undefined>()
     const second = deferred<string | undefined>()
     const localAuth = {
+      ...signedOut,
       sendMessage: vi.fn(),
       checkSendRestriction: vi
         .fn()
@@ -732,6 +1098,7 @@ describe('YouTubeSource send-restriction probe races', () => {
 describe('YouTubeSource send gating', () => {
   function authWith(sendMessage: ReturnType<typeof vi.fn>): YouTubeAuthManager {
     return {
+      ...signedOut,
       sendMessage,
       checkSendRestriction: vi.fn().mockResolvedValue(undefined),
       getEmojiCatalog: vi.fn().mockResolvedValue([]),
@@ -934,6 +1301,7 @@ describe('YouTubeSource emoji catalog refresh', () => {
       setYouTubeEmojis: vi.fn()
     } as unknown as EmoteEngine
     const localAuth = {
+      ...signedOut,
       sendMessage: vi.fn(),
       checkSendRestriction: vi.fn().mockResolvedValue(undefined),
       // Logged out when the chat connects (empty catalog); the post-login refresh sees emojis.
@@ -1498,20 +1866,136 @@ describe('YouTubeSource channelJoinedText', () => {
     await source.disconnect()
   })
 
-  it('tells signed out, refused, failed, not a panel and no text apart', async () => {
+  it('tells signed out, refused, failed, changed login, not a panel, no text apart', async () => {
     for (const [read, expected] of [
       // Signed out is not "this account doesn't moderate here": it gets its own notice.
       [{ kind: 'logged-out' }, { kind: 'logged-out' }],
       // YouTube answers 403 to every account that doesn't moderate the chat.
       [{ kind: 'refused' }, { kind: 'unavailable' }],
       [{ kind: 'failed' }, { kind: 'transient' }],
-      [{ kind: 'panel', data: { error: 'not allowed' } }, { kind: 'unavailable' }],
-      [{ kind: 'panel', data: panel([]) }, { kind: 'no-text' }]
+      // Was `transient`, which is remembered for 30 s: a read made as a login that has since
+      // changed is now told apart, so that nothing is remembered from it.
+      [{ kind: 'identity-changed' }, { kind: 'identity-changed' }],
+      // Was `unavailable`, which backs the whole column off for 5 minutes: a 200 that isn't the
+      // moderator panel proves nothing about whether this account moderates the chat.
+      [{ kind: 'panel', data: { error: 'not allowed' } }, { kind: 'unexpected-shape' }],
+      // Was `no-text`, which is remembered as "not found" for the account: an empty panel list
+      // doesn't show the author at all, so it says nothing about their join date.
+      [{ kind: 'panel', data: panel([]) }, { kind: 'unexpected-shape' }],
+      [
+        {
+          kind: 'panel',
+          data: panel([
+            { liveChatProfileIdentityViewModel: { channelName: { content: '@somechatter' } } }
+          ])
+        },
+        { kind: 'no-text' }
+      ]
     ] as const) {
       const { source } = await liveWith(read)
       await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual(expected)
       await source.disconnect()
     }
+  })
+})
+
+describe('YouTubeSource user card — panel requests share the scheduler', () => {
+  const CHANNEL = 'UCcccccccccccccccccccccc'
+  const AUTHOR = 'UCaaaaaaaaaaaaaaaaaaaaaa'
+
+  /** A connected live source on `panels` whose panel reads are recorded and answer "refused". */
+  async function liveOn(panels: PanelScheduler): Promise<{
+    source: YouTubeSource
+    reads: ReturnType<typeof vi.fn>
+  }> {
+    const reads = vi.fn(async (..._args: unknown[]) => ({ kind: 'refused' }))
+    const withPanel = {
+      ...(auth as unknown as Record<string, unknown>),
+      readChannelActivity: reads
+    } as unknown as YouTubeAuthManager
+    const info = {
+      basic_info: { is_live: true, channel_id: CHANNEL },
+      livechat: { continuation: 'c0', is_replay: false }
+    }
+    const yt = {
+      getInfo: vi.fn().mockResolvedValue(info),
+      getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+      actions: { execute: vi.fn().mockResolvedValue(emptyChatResponse()) }
+    }
+    const source = new YouTubeSource(
+      'aaaaaaaaaaa',
+      () => Promise.resolve(yt as never),
+      idleFetch,
+      emotes,
+      withPanel,
+      { panels }
+    )
+    await source.connect()
+    return { source, reads }
+  }
+
+  it('asks for a user card behind the request in flight, ahead of waiting lookups', async () => {
+    const panels = new PanelScheduler()
+    const { source, reads } = await liveOn(panels)
+    vi.useFakeTimers()
+    try {
+      const order: string[] = []
+      let finishFirst: () => void = () => {}
+      const lookup = (name: string) => async (): Promise<void> => {
+        order.push(name)
+      }
+      void panels.request(
+        { channelId: 'youtube:@other', columnEpoch: 1 },
+        () => {
+          order.push('lookup-1')
+          return new Promise<void>((resolve) => {
+            finishFirst = resolve
+          })
+        },
+        'background'
+      )
+      void panels.request(
+        { channelId: 'youtube:@other', columnEpoch: 1 },
+        lookup('lookup-2'),
+        'background'
+      )
+      reads.mockImplementationOnce(async () => {
+        order.push('card')
+        return { kind: 'refused' }
+      })
+      const card = source.getUserModerationHistory(AUTHOR)
+      await vi.advanceTimersByTimeAsync(10_000)
+      // One panel request at a time: the card waits for the lookup that is out.
+      expect(order).toEqual(['lookup-1'])
+      finishFirst()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(order).toEqual(['lookup-1', 'card'])
+      await expect(card).resolves.toBeUndefined()
+      expect(reads).toHaveBeenCalledWith(CHANNEL, 'aaaaaaaaaaa', AUTHOR)
+      // And spaced like any other panel request.
+      await vi.advanceTimersByTimeAsync(3999)
+      expect(order).toEqual(['lookup-1', 'card'])
+      await vi.advanceTimersByTimeAsync(1)
+      expect(order).toEqual(['lookup-1', 'card', 'lookup-2'])
+    } finally {
+      vi.useRealTimers()
+      await source.disconnect()
+    }
+  })
+
+  it('shows the card without the history when the column’s panel work is revoked', async () => {
+    const panels = new PanelScheduler()
+    const { source, reads } = await liveOn(panels)
+    void panels.request(
+      { channelId: 'youtube:@other', columnEpoch: 1 },
+      () => new Promise(() => undefined),
+      'background'
+    )
+    const card = source.getUserModerationHistory(AUTHOR)
+    panels.revoke(source.id)
+    await expect(card).resolves.toBeUndefined()
+    expect(reads).not.toHaveBeenCalled()
+    await source.disconnect()
   })
 })
 
@@ -1578,7 +2062,7 @@ describe('YouTubeSource live metadata — one request at a time', () => {
     }
   })
 
-  // The 15 s deadline stops waiting, not the request: the next one waits until the slow one has
+  // This request ignores the abort its 15 s deadline sends: the next one waits until it has
   // really ended (undici fails a silent request within 300 s), so two are never out at once.
   it('gives up on a slow request after 15 s, and asks again only once it has ended', async () => {
     vi.useFakeTimers()
@@ -1731,6 +2215,216 @@ describe('YouTubeSource live metadata — one request at a time', () => {
         { videoId: 'aaaaaaaaaaa', parse: false }
       ])
       await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('YouTubeSource stream target across a video change', () => {
+  const FIRST_VIDEO = 'ddddddddddd'
+  const NEXT_VIDEO = 'eeeeeeeeeee'
+  const FIRST_BROADCASTER = 'UCdddddddddddddddddddddd'
+  const NEXT_BROADCASTER = 'UCeeeeeeeeeeeeeeeeeeeeee'
+  const AUTHOR = 'UCaaaaaaaaaaaaaaaaaaaaaa'
+
+  /**
+   * A handle source that resolves `FIRST_VIDEO` with its chat not yet open (so it re-resolves after
+   * 60 s) and `NEXT_VIDEO` from then on; `nextInfo` answers the `getInfo` calls for `NEXT_VIDEO`.
+   * Sends and panel reads are recorded with the video and broadcaster they were made for.
+   */
+  function rollingSource(nextInfo: () => Promise<unknown>): {
+    source: YouTubeSource
+    sends: unknown[][]
+    panelReads: unknown[][]
+    resolved: Array<{ videoId: string; current: string | undefined; scope: string | undefined }>
+  } {
+    const sends: unknown[][] = []
+    const panelReads: unknown[][] = []
+    const recording = {
+      ...(auth as unknown as Record<string, unknown>),
+      sendMessage: vi.fn(async (videoId: string, broadcaster: string | undefined) => {
+        sends.push([videoId, broadcaster])
+      }),
+      readChannelActivity: vi.fn(async (...args: unknown[]) => {
+        panelReads.push(args)
+        return { kind: 'refused' }
+      })
+    } as unknown as YouTubeAuthManager
+    const firstInfo = { basic_info: { is_live: true, channel_id: FIRST_BROADCASTER } }
+    const yt = {
+      getInfo: vi.fn((videoId: string) =>
+        videoId === FIRST_VIDEO ? Promise.resolve(firstInfo) : nextInfo()
+      ),
+      getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+      actions: {
+        execute: vi.fn((endpoint: string) =>
+          Promise.resolve(endpoint === '/updated_metadata' ? { data: {} } : emptyChatResponse())
+        )
+      }
+    }
+    const page = (videoId: string): unknown => ({
+      ok: true,
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+      text: () => Promise.resolve('')
+    })
+    const pageFetch = vi
+      .fn()
+      .mockResolvedValueOnce(page(FIRST_VIDEO))
+      .mockResolvedValue(page(NEXT_VIDEO))
+    const source = new YouTubeSource(
+      '@pixelgardener',
+      () => Promise.resolve(yt as never),
+      pageFetch as unknown as typeof fetch,
+      emotes,
+      recording
+    )
+    const resolved: Array<{
+      videoId: string
+      current: string | undefined
+      scope: string | undefined
+    }> = []
+    source.on('resolved', (videoId) => {
+      resolved.push({
+        videoId,
+        current: source.resolvedVideoId(),
+        scope: source.emoteScope()?.channelId
+      })
+    })
+    return { source, sends, panelReads, resolved }
+  }
+
+  const nextLiveInfo = {
+    basic_info: { is_live: true, channel_id: NEXT_BROADCASTER },
+    livechat: { continuation: 'c0', is_replay: false }
+  }
+
+  it('offers no target while the next video is being read, then the next video with its own broadcaster', async () => {
+    vi.useFakeTimers()
+    try {
+      const reading = deferred<unknown>()
+      const { source, sends, panelReads, resolved } = rollingSource(() => reading.promise)
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(0)
+      await source.send('hello')
+      await source.channelJoinedText(AUTHOR)
+      expect(sends).toEqual([[FIRST_VIDEO, FIRST_BROADCASTER]])
+      expect(panelReads).toEqual([[FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR]])
+
+      // The re-resolve found the next video; its getInfo answer is still out.
+      await vi.advanceTimersByTimeAsync(60_000)
+      await expect(source.send('hello')).rejects.toThrow('No live video to send to')
+      await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual({ kind: 'transient' })
+      await expect(source.getUserModerationHistory(AUTHOR)).resolves.toBeUndefined()
+      expect(source.resolvedVideoId()).toBeUndefined()
+      expect(source.currentStream()).toBeUndefined()
+      expect(source.emoteScope()).toBeUndefined()
+      expect(sends).toHaveLength(1)
+      expect(panelReads).toHaveLength(1)
+
+      reading.resolve(nextLiveInfo)
+      await vi.advanceTimersByTimeAsync(0)
+      await source.send('hello')
+      await source.channelJoinedText(AUTHOR)
+      expect(sends).toEqual([
+        [FIRST_VIDEO, FIRST_BROADCASTER],
+        [NEXT_VIDEO, NEXT_BROADCASTER]
+      ])
+      expect(panelReads).toEqual([
+        [FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR],
+        [NEXT_BROADCASTER, NEXT_VIDEO, AUTHOR]
+      ])
+      // Each video is announced once, when the source already answers for it and its broadcaster.
+      expect(resolved).toEqual([
+        { videoId: FIRST_VIDEO, current: FIRST_VIDEO, scope: FIRST_BROADCASTER },
+        { videoId: NEXT_VIDEO, current: NEXT_VIDEO, scope: NEXT_BROADCASTER }
+      ])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the old target withdrawn while the next video cannot be read, and announces it only once read', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempts = 0
+      const { source, sends, resolved } = rollingSource(() => {
+        attempts += 1
+        return attempts === 1
+          ? Promise.reject(new Error('HTTP 500'))
+          : Promise.resolve(nextLiveInfo)
+      })
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(attempts).toBe(1)
+      await expect(source.send('hello')).rejects.toThrow()
+      expect(source.resolvedVideoId()).toBeUndefined()
+      expect(sends).toEqual([])
+      expect(resolved.map((entry) => entry.videoId)).toEqual([FIRST_VIDEO])
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      await source.send('hello')
+      expect(sends).toEqual([[NEXT_VIDEO, NEXT_BROADCASTER]])
+      expect(resolved.map((entry) => entry.videoId)).toEqual([FIRST_VIDEO, NEXT_VIDEO])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('YouTube sources reconnected by their manager after a login change', () => {
+  const STALLED_VIDEO = 'aaaaaaaaaaa'
+  const HEALTHY_VIDEO = 'bbbbbbbbbbb'
+
+  it('leaves no chat polling the old login while another reconnect is stalled', async () => {
+    vi.useFakeTimers()
+    try {
+      const old = fakeClient('old-next')
+      const next = fakeClient('new-next')
+      // As the new login, the first chat's stream info never arrives.
+      next.getInfo.mockImplementation((videoId: string) =>
+        videoId === STALLED_VIDEO ? new Promise(() => {}) : Promise.resolve(liveInfo('new-c0'))
+      )
+      const session = signedIn(old)
+      const manager = new SourceManager(() => {})
+      for (const videoId of [STALLED_VIDEO, HEALTHY_VIDEO]) {
+        const source = new YouTubeSource(
+          videoId,
+          vi.fn() as unknown as () => Promise<never>,
+          idleFetch,
+          emotes,
+          session.auth
+        )
+        await manager.add(source, videoId)
+      }
+      await vi.advanceTimersByTimeAsync(5000)
+      const chatPolls = (client: ReturnType<typeof fakeClient>): string[] =>
+        client.actions.execute.mock.calls
+          .filter((call) => call[0] === 'live_chat/get_live_chat')
+          .map((call) => (call[1] as { continuation: string }).continuation)
+      expect(chatPolls(old).filter((continuation) => continuation === 'c0')).toHaveLength(2)
+      const oldRequests = old.actions.execute.mock.calls.length
+      const oldStatus = old.getBasicInfo.mock.calls.length
+
+      // What the auth manager does on a login change: move the session, then tell its listener.
+      session.changeLogin(next)
+      void manager.reconnectByPlatform('youtube')
+      // The second chat is back, as the new login, without waiting for the stalled first one.
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(chatPolls(next)).toContain('new-c0')
+
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(old.actions.execute).toHaveBeenCalledTimes(oldRequests)
+      expect(old.getBasicInfo).toHaveBeenCalledTimes(oldStatus)
+      expect(next.getInfo.mock.calls.map((call) => call[0]).toSorted()).toEqual([
+        STALLED_VIDEO,
+        HEALTHY_VIDEO
+      ])
+      expect(chatPolls(next)).toContain('new-c0')
+
+      await manager.disposeAll()
     } finally {
       vi.useRealTimers()
     }

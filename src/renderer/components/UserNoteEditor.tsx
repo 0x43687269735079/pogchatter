@@ -1,8 +1,8 @@
 import { type ReactElement, useContext, useEffect, useRef, useState } from 'react'
 import { MAX_USER_NOTE_LENGTH, type Platform } from '@shared/model'
-import { isAccountId } from '@shared/accountId'
-import { type NotesStatus, RenderPrefsContext } from '@renderer/renderPrefs'
-import { noteKey } from '@renderer/userNotes'
+import { type IdentityVerification, identityProblem } from '@shared/identity'
+import { RenderPrefsContext } from '@renderer/renderPrefs'
+import { noteKey, type NotesStatus } from '@renderer/userNotes'
 
 interface UserNoteEditorProps {
   platform: Platform
@@ -11,25 +11,22 @@ interface UserNoteEditorProps {
   /** The account's current name, stored with the note for a human reading the file. */
   handle: string
   /**
-   * Whether the account id comes from a trusted source. A Twitch author seen only in third-party
-   * history (recent-messages) whose id no profile lookup has confirmed is not: a note must not be
-   * pinned to an id nobody has vouched for.
+   * Whether the account id can be trusted (see `verifyAuthorIdentity`): a note must not be pinned
+   * to a name, or to an id nobody has vouched for.
    */
-  verified: boolean
+  verification: IdentityVerification
 }
 
 /** Why the note can't be edited right now, or undefined when it can. */
 export function noteBlockedReason(input: {
-  platform: Platform
-  userId: string
-  verified: boolean
+  verification: IdentityVerification
   notesStatus: NotesStatus
+  /** What main said is wrong with the notes file, when it said so. */
+  notesProblem?: string | undefined
 }): string | undefined {
-  if (!isAccountId(input.platform, input.userId)) {
-    return 'This chatter has no account id, so a note can’t be kept for them.'
-  }
-  if (!input.verified) {
-    return 'Seen only in chat history from a third party — wait for a live message to add a note.'
+  const identity = identityProblem(input.verification)
+  if (identity !== undefined) {
+    return `${identity}.`
   }
   if (input.notesStatus === 'loading') {
     return 'Loading notes…'
@@ -37,7 +34,15 @@ export function noteBlockedReason(input: {
   if (input.notesStatus === 'failed') {
     return 'Notes couldn’t be loaded, so editing is off to avoid overwriting one.'
   }
+  if (input.notesStatus === 'blocked') {
+    return input.notesProblem ?? 'The notes file can’t be used, so notes are not saved.'
+  }
   return undefined
+}
+
+/** Whether asking main again could help: the request failed, or the notes file was unusable. */
+export function canRetryNotes(notesStatus: NotesStatus): boolean {
+  return notesStatus === 'failed' || notesStatus === 'blocked'
 }
 
 /**
@@ -50,10 +55,10 @@ export function UserNoteEditor({
   platform,
   userId,
   handle,
-  verified
+  verification
 }: UserNoteEditorProps): ReactElement {
-  const { notes, notesStatus, notesProblem } = useContext(RenderPrefsContext)
-  const blocked = noteBlockedReason({ platform, userId, verified, notesStatus })
+  const { notes, notesStatus, notesProblem, retryNotes } = useContext(RenderPrefsContext)
+  const blocked = noteBlockedReason({ verification, notesStatus, notesProblem })
   const saved = notes.get(noteKey(platform, userId))?.text ?? ''
   const [draft, setDraft] = useState(saved)
   const [busy, setBusy] = useState(false)
@@ -72,6 +77,10 @@ export function UserNoteEditor({
   }, [saved, platform, userId])
 
   async function save(text: string): Promise<void> {
+    // The buttons are off while blocked; nothing is saved then by any other route either.
+    if (blocked !== undefined) {
+      return
+    }
     setBusy(true)
     setError(undefined)
     try {
@@ -125,6 +134,11 @@ export function UserNoteEditor({
           </button>
         ) : null}
         {blocked !== undefined ? <span className="pc-ua-logstatus">{blocked}</span> : null}
+        {canRetryNotes(notesStatus) ? (
+          <button type="button" className="pc-mbtn" onClick={retryNotes}>
+            retry
+          </button>
+        ) : null}
         {tooLong ? (
           <span className="pc-ua-logstatus err">
             {draft.trim().length} / {MAX_USER_NOTE_LENGTH} characters
@@ -133,7 +147,8 @@ export function UserNoteEditor({
         {error !== undefined ? (
           <span className="pc-ua-logstatus err">could not save: {error}</span>
         ) : null}
-        {notesProblem !== undefined ? (
+        {/* While blocked, the problem is already the reason shown above: say it once. */}
+        {notesStatus === 'warned' && notesProblem !== undefined ? (
           <span className="pc-ua-logstatus err">{notesProblem}</span>
         ) : null}
       </div>

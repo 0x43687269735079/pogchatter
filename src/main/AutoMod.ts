@@ -1,62 +1,96 @@
-import type {
-  AccountAgeSettings,
-  BanRule,
-  ChatAction,
-  ChatEvent,
-  ChatMessage,
-  Platform,
-  PrebanSettings
+import {
+  type AccountAgeSettings,
+  type BanRule,
+  type ChatAction,
+  type ChatEvent,
+  type ChatMessage,
+  type Platform,
+  type PrebanSettings,
+  isHistoryMessage
 } from '@shared/model'
+import { isYouTubeMembershipCard } from '@shared/identity'
 import { matchesExactName, matchesPattern } from '@shared/patternMatch'
 import type { AccountAgeResolver, AgeUnknownReason } from '@main/accountAge/AccountAgeResolver'
 import { ageVerdict, type CreationWindow } from '@main/accountAge/ageEvidence'
+import type { UnattendedBanResult } from '@main/sources/ChatSource'
+import { isUndoActionLabel } from '@main/sources/youtube/liveChatActions'
 
 /**
- * Auto-actions (real or dry-run) allowed per rolling window. The cap exists so a bad rule (e.g. a
- * regex that matches everyone) can't mass-ban on a real account: when it trips, matches are skipped
- * (and retried after the window) instead of actioned.
+ * Real auto-actions allowed per rolling window (dry-run verdicts take no slot). The cap exists so a
+ * bad rule (e.g. a regex that matches everyone) can't mass-ban on a real account: when it trips,
+ * matches are skipped (and retried after the window) instead of actioned.
  */
 const RATE_CAP = 5
 const RATE_WINDOW_MS = 60_000
+/**
+ * How far behind its chat's newest line a line may be and still be acted on, in the platform's own
+ * time. A line older than that is a late delivery of old chat, whatever the local clock says.
+ *
+ * Known limit: no clock is read, so nothing checks the newest time itself. One live line carrying a
+ * platform time far in the future becomes its chat's newest, and every later line there is refused
+ * as old until the column closes (which forgets the chat's newest time).
+ */
+const STALE_AFTER_MS = 120_000
 /** Authors remembered as flagged, per chat, least recently active dropped first. */
 const AGE_MEMORY_CAP = 10_000
+/** Authors remembered as banned, or as given a verdict, per chat; the oldest dropped first. */
+const PREBAN_MEMORY_CAP = 10_000
+/**
+ * Menu reads pre-ban may start per rolling window, real or dry run. Separate from
+ * {@link RATE_CAP}: it keeps a rule that matches everyone from reading a menu per chat line.
+ */
+const MENU_READ_CAP = 30
 
 export interface AutoModDeps {
   /** The current pre-ban settings (read per message — edits apply immediately). */
   settings(): PrebanSettings
   /** The right-click actions available to the signed-in account for a message (role-gated). */
   getMessageActions(channelId: string, menuToken: string): Promise<ChatAction[]>
-  /** Run one of those actions. Throws a user-facing Error on failure. */
-  runMessageAction(channelId: string, menuToken: string, actionId: string): Promise<void>
+  /**
+   * Ban the message's author with nobody confirming it. The platform side picks the one item it
+   * can prove is the ban and calls `proceed` immediately before sending; it sends only on true.
+   * Throws a user-facing Error on failure.
+   */
+  runUnattendedBan(
+    channelId: string,
+    menuToken: string,
+    proceed: () => boolean
+  ): Promise<UnattendedBanResult>
   /** Sink for the audit trail: system notices flow to the column and the chat log like any event. */
   emit(event: ChatEvent): void
   /** The current account-age settings (read per message); absent = no account-age flagging. */
   accountAge?: () => AccountAgeSettings
   /** Where account creation times come from; absent = no account-age flagging. */
-  ages?: Pick<AccountAgeResolver, 'lookup' | 'cancelQueued'>
+  ages?: Pick<AccountAgeResolver, 'lookup' | 'disableFlagging'>
   /** Whether a column is still open (an age lookup can outlast it). Absent = always. */
   hasChannel?: (channelId: string) => boolean
 }
 
 /**
  * Whether a message may trigger any automatic action or flag. Never staff (the platform's or the
- * channel's), our own messages, system lines, history (Twitch recent-messages backlog, YouTube's
- * opening snapshot and replays: they predate this session — the same author's next live message
- * still counts, but history must not re-trigger anything on every connect), or messages without an
- * action menu.
+ * channel's), our own messages, system lines, YouTube membership and gift cards (announcements,
+ * not chat), history (Twitch recent-messages backlog, YouTube's opening snapshot and replays: they
+ * predate this session — the same author's next live message still counts, but history must not
+ * re-trigger anything on every connect), a line whose id was built from its content (it names no
+ * one line), or messages without an action menu. A caller also needs the line to be recent in its
+ * chat's own time (`AutoMod.#eligible`), which refuses history again and any line whose time is
+ * not the platform's.
  */
 function eligible(message: ChatMessage): boolean {
-  const roles = message.author.roles
   return !(
     message.system === true ||
+    isYouTubeMembershipCard(message) ||
     message.self === true ||
-    message.backlog === true ||
-    message.snapshot === true ||
-    roles.broadcaster ||
-    roles.moderator ||
-    roles.staff === true ||
+    isHistoryMessage(message) ||
+    message.syntheticId === true ||
+    isStaff(message.author.roles) ||
     message.menuToken === undefined
   )
+}
+
+/** The channel's broadcaster or a moderator, or the platform's own staff. */
+function isStaff(roles: ChatMessage['author']['roles']): boolean {
+  return roles.broadcaster || roles.moderator || roles.staff === true
 }
 
 /** Delete every entry of `map` whose key matches. */
@@ -66,6 +100,23 @@ function deleteWhere(map: Map<string, unknown>, matches: (key: string) => boolea
       map.delete(key)
     }
   }
+}
+
+/** Remember `key` for a chat, dropping that chat's oldest entry once it holds too many. */
+function remember(memory: Map<string, Set<string>>, channelId: string, key: string): void {
+  const keys = memory.get(channelId) ?? new Set<string>()
+  memory.set(channelId, keys)
+  keys.add(key)
+  if (keys.size > PREBAN_MEMORY_CAP) {
+    const oldest = keys.values().next().value
+    if (oldest !== undefined) {
+      keys.delete(oldest)
+    }
+  }
+}
+
+function remembered(memory: Map<string, Set<string>>, channelId: string, key: string): boolean {
+  return memory.get(channelId)?.has(key) === true
 }
 
 /** "1 day", "7 days". */
@@ -112,22 +163,67 @@ export function matchBanRule(message: ChatMessage, rules: BanRule[]): BanRule | 
 }
 
 /**
- * The "ban this user" action from a message's role-gated action menu: Twitch's stable `ban` id,
- * YouTube's "Hide user on this channel" (icon `REMOVE_CIRCLE`), then — robust to icon renames —
- * any destructive non-timeout action whose label reads like a ban. Undefined when the account
- * can't moderate there (the menu only offers report/block) or the menu shape drifted.
+ * The "ban this user" action from a message's role-gated action menu, for unattended use: on
+ * Twitch the stable `ban` id; on YouTube only "Hide user on this channel" as the moderator menu
+ * carries it — icon `REMOVE_CIRCLE` on an item that runs one direct moderation call. Labels never
+ * make an item eligible, so Remove, a timeout or a reworded item can't be taken for a ban; a label
+ * can only rule one out, when it reads like the undo ("Unhide user", "Unban"). On YouTube there
+ * must be exactly one such item: two leave no way to tell which is meant. Undefined when the
+ * account can't moderate there (the menu only offers report/block) or the menu shape drifted.
+ *
+ * This screens the first menu read, for verdicts and notices. The ban itself is chosen again by
+ * the platform side on a fresh read (see {@link AutoModDeps.runUnattendedBan}).
  */
-export function banAction(actions: ChatAction[]): ChatAction | undefined {
-  return (
-    actions.find((action) => action.id === 'ban') ??
-    actions.find((action) => action.id === 'REMOVE_CIRCLE') ??
-    actions.find(
-      (action) =>
-        action.destructive &&
-        action.timeoutDurations === undefined &&
-        /\b(ban|hide)\b/i.test(action.label)
-    )
+export function banAction(actions: ChatAction[], platform: Platform): ChatAction | undefined {
+  const eligible = actions.filter((action) => !isUndoActionLabel(action.label))
+  if (platform === 'twitch') {
+    return eligible.find((action) => action.id === 'ban')
+  }
+  const hides = eligible.filter(
+    (action) => action.id === 'REMOVE_CIRCLE' && action.directModerate === true
   )
+  return hides.length === 1 ? hides[0] : undefined
+}
+
+/**
+ * One pre-ban match and what held when it was made. The menu read takes time, so the match is
+ * checked against these again before anything is sent: a login change, a closed column, a paused
+ * channel, pre-ban switched off or the rule removed all abandon it.
+ */
+export interface PrebanDecision {
+  platform: Platform
+  channelId: string
+  /** `channelId|authorId`. */
+  key: string
+  /** The platform's login generation at match time (see `resetPermanentFailures`). */
+  authEpoch: number
+  /** Dry run was on at match time: this match may give a verdict but never acts. */
+  startedDryRun: boolean
+}
+
+/** Why a menu read or a ban failed, whatever was thrown. */
+interface ActionFailure {
+  detail: string
+  statusCode: number | undefined
+}
+
+/** A failure from anything a promise can reject with, including `null` and non-Errors. */
+function actionFailure(error: unknown): ActionFailure {
+  const fields: Record<string, unknown> =
+    typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : {}
+  const text = typeof error === 'string' ? error : fields['message']
+  const statusCode = fields['statusCode']
+  return {
+    detail: typeof text === 'string' && text !== '' ? text : 'unknown error',
+    statusCode: typeof statusCode === 'number' ? statusCode : undefined
+  }
+}
+
+/** `"Display" (handle) (rule "pattern" — note)`, as the audit lines name a match. */
+function matchLabel(message: ChatMessage, rule: BanRule): string {
+  const who = `"${message.author.displayName}" (${message.author.name})`
+  const why = `rule "${rule.pattern}"${rule.note !== undefined ? ` — ${rule.note}` : ''}`
+  return `${who} (${why})`
 }
 
 /**
@@ -146,13 +242,16 @@ export function banAction(actions: ChatAction[]): ChatAction | undefined {
  */
 export class AutoMod {
   readonly #deps: AutoModDeps
-  /** Authors actually banned this session, keyed `channelId|authorId`. */
-  readonly #actioned = new Set<string>()
+  /**
+   * Authors actually banned this session: chat → `channelId|authorId` keys, at most
+   * {@link PREBAN_MEMORY_CAP} per chat (oldest forgotten first), dropped when the column closes.
+   */
+  readonly #actioned = new Map<string, Set<string>>()
   /**
    * Authors given a dry-run verdict, consulted only while dry-run is on: the verdict isn't
    * repeated per message, but flipping dry-run off re-actions these authors for real.
    */
-  readonly #dryRunVerdicts = new Set<string>()
+  readonly #dryRunVerdicts = new Map<string, Set<string>>()
   /** Authors whose action is still in flight, so a message burst doesn't double-ban. */
   readonly #pending = new Set<string>()
   /** Channels already told "you can't moderate here", so a match doesn't spam the column. */
@@ -163,8 +262,14 @@ export class AutoMod {
    * shared rate cap — starving real bans everywhere — and spam an audit line per message.
    */
   readonly #permanentFailures = new Set<string>()
+  /** Login generation per platform; a match made under an earlier one is abandoned. */
+  readonly #authEpochs: Record<Platform, number> = { twitch: 0, youtube: 0 }
   #actionTimes: number[] = []
   #capNoticed = false
+  /** When pre-ban menu reads started, within the rolling window (see {@link MENU_READ_CAP}). */
+  #menuReadTimes: number[] = []
+  /** Whether the current run of skipped menu reads has been said; the next read resets it. */
+  #menuCapNoticed = false
   #noticeCount = 0
   /**
    * Authors flagged as new accounts, `channelId|authorId` → their creation window. Least recently
@@ -184,6 +289,11 @@ export class AutoMod {
   readonly #ageNoticed = new Set<string>()
   /** Whether age flagging was on at the last look, so switching it off forgets the flags. */
   #ageWasOn = false
+  /**
+   * Each open chat's newest platform time seen on a live line, by anyone (see {@link #eligible}).
+   * One number per chat, dropped when the column closes.
+   */
+  readonly #newestPlatformTs = new Map<string, number>()
 
   constructor(deps: AutoModDeps) {
     this.#deps = deps
@@ -192,9 +302,11 @@ export class AutoMod {
   /**
    * Forget a platform's 401/403 pauses (and its "can't moderate here" notices). Called when that
    * platform's auth changes: the pause exists because permission was gone, and the re-login the
-   * failure message prescribes may have just restored it — the next match must retry.
+   * failure message prescribes may have just restored it — the next match must retry. A match
+   * still waiting on its menu was made as the previous login and is abandoned.
    */
   resetPermanentFailures(platform: Platform): void {
+    this.#authEpochs[platform] += 1
     for (const channelId of this.#permanentFailures) {
       if (channelId.startsWith(`${platform}:`)) {
         this.#permanentFailures.delete(channelId)
@@ -225,10 +337,15 @@ export class AutoMod {
   /**
    * The open columns changed: forget the age-flagging state of every column not in `open` (flags,
    * notices, pending lookups), so a column reopened under the same id starts afresh and a lookup
-   * made for the closed one answers for nothing.
+   * made for the closed one answers for nothing. The authors remembered there as banned or given
+   * a verdict are forgotten too; a reopened column judges them afresh, under the rate cap.
    */
   retainChannels(open: readonly string[]): void {
     const kept = new Set(open)
+    const closedChannel = (channelId: string): boolean => !kept.has(channelId)
+    deleteWhere(this.#actioned, closedChannel)
+    deleteWhere(this.#dryRunVerdicts, closedChannel)
+    deleteWhere(this.#newestPlatformTs, closedChannel)
     const closed = (key: string): boolean => !kept.has(key.slice(0, key.indexOf('|')))
     deleteWhere(this.#ageFlags, closed)
     deleteWhere(this.#ageLookups, closed)
@@ -244,7 +361,7 @@ export class AutoMod {
    * event path fire-and-forget it.
    */
   onMessage(channelId: string, message: ChatMessage): Promise<void> {
-    if (!eligible(message)) {
+    if (!this.#eligible(channelId, message)) {
       return Promise.resolve()
     }
     const settings = this.#deps.settings()
@@ -253,79 +370,223 @@ export class AutoMod {
       return this.#onAge(channelId, message)
     }
     if (this.#permanentFailures.has(channelId)) {
+      // Pre-ban is paused here and decides nothing: a running age lookup may still flag.
       return Promise.resolve()
     }
     const key = `${channelId}|${message.author.id}`
-    if (this.#actioned.has(key) || this.#pending.has(key)) {
+    // A name rule decides about this author from here on: an age lookup still running for them
+    // answers for nothing, whatever becomes of the match.
+    this.#ageLookups.delete(key)
+    if (remembered(this.#actioned, channelId, key) || this.#pending.has(key)) {
       return Promise.resolve()
     }
-    if (settings.dryRun && this.#dryRunVerdicts.has(key)) {
+    if (settings.dryRun && remembered(this.#dryRunVerdicts, channelId, key)) {
       return Promise.resolve()
     }
-    if (this.#rateLimited()) {
-      // Not marked actioned: once the window clears, the author's next message retries.
-      this.#noticeCapOnce(channelId, message)
+    const decision: PrebanDecision = {
+      platform: message.platform,
+      channelId,
+      key,
+      authEpoch: this.#authEpochs[message.platform],
+      startedDryRun: settings.dryRun
+    }
+    if (!this.#admit(message, decision)) {
       return Promise.resolve()
     }
-    this.#capNoticed = false
     this.#pending.add(key)
-    return this.#act(channelId, message, rule, key)
+    return this.#act(message, decision, rule)
   }
 
-  async #act(channelId: string, message: ChatMessage, rule: BanRule, key: string): Promise<void> {
-    const menuToken = message.menuToken
-    const who = `"${message.author.displayName}" (${message.author.name})`
-    const why = `rule "${rule.pattern}"${rule.note !== undefined ? ` — ${rule.note}` : ''}`
-    try {
-      const actions = await this.#deps.getMessageActions(channelId, menuToken ?? '')
-      const action = banAction(actions)
-      if (action === undefined) {
-        // Role-gated empty/viewer menu: we can't moderate here. Say so once per channel. No rate
-        // slot is consumed and the author isn't marked, so gaining mod later re-actions them.
-        if (!this.#noPermsNoticed.has(channelId)) {
-          this.#noPermsNoticed.add(channelId)
-          this.#audit(
-            channelId,
-            message,
-            `matched ${who} (${why}) but this account can't moderate here — no action taken`
-          )
-        }
-        return
-      }
-      // The cap was checked before the menu await; a burst can pass it together, so re-check at
-      // claim time. The slot is claimed only here, when an action (real or dry-run) will run.
+  /**
+   * Whether a line may trigger anything here: it is recent in its chat's own time, and its author
+   * and kind allow it (see {@link eligible}). Recent means a live line with a platform time no more
+   * than {@link STALE_AFTER_MS} behind the newest such time this chat has shown. Every live line
+   * with a platform time moves that newest time forward, whoever wrote it, eligible or not. The
+   * local clock is not read.
+   */
+  #eligible(channelId: string, message: ChatMessage): boolean {
+    if (isHistoryMessage(message) || message.platformTimestamp !== true) {
+      return false
+    }
+    const seen = this.#newestPlatformTs.get(channelId) ?? Number.NEGATIVE_INFINITY
+    const newest = Math.max(seen, message.timestamp)
+    this.#newestPlatformTs.set(channelId, newest)
+    return newest - message.timestamp <= STALE_AFTER_MS && eligible(message)
+  }
+
+  /**
+   * Whether a new match may start its menu read now: a real one needs room under the action cap,
+   * and any one needs room under the menu-read bound, which it then uses. A match turned away is
+   * not remembered, so the author's next message after the window tries again.
+   */
+  #admit(message: ChatMessage, decision: PrebanDecision): boolean {
+    if (!decision.startedDryRun) {
       if (this.#rateLimited()) {
-        this.#noticeCapOnce(channelId, message)
+        this.#noticeCapOnce(decision.channelId, message)
+        return false
+      }
+      this.#capNoticed = false
+    }
+    const now = Date.now()
+    this.#menuReadTimes = this.#menuReadTimes.filter((at) => now - at < RATE_WINDOW_MS)
+    if (this.#menuReadTimes.length >= MENU_READ_CAP) {
+      if (!this.#menuCapNoticed) {
+        this.#menuCapNoticed = true
+        const who = `"${message.author.displayName}"`
+        const limit = `too many matches to check at once (${MENU_READ_CAP}/min)`
+        this.#audit(decision.channelId, message, `${limit} — ${who} was skipped for now`)
+      }
+      return false
+    }
+    this.#menuCapNoticed = false
+    this.#menuReadTimes.push(now)
+    return true
+  }
+
+  /**
+   * Carry out one match. Everything it does after the menu read is decided on how things stand
+   * then, not when the message arrived; `matched` only names the rule if the menu read fails.
+   */
+  async #act(message: ChatMessage, decision: PrebanDecision, matched: BanRule): Promise<void> {
+    const { channelId, key } = decision
+    const menuToken = message.menuToken ?? ''
+    let label = matchLabel(message, matched)
+    try {
+      const actions = await this.#deps.getMessageActions(channelId, menuToken)
+      const rule = this.#standingRule(message, decision)
+      if (rule === undefined) {
         return
       }
-      this.#actionTimes.push(Date.now())
-      if (this.#deps.settings().dryRun) {
-        this.#dryRunVerdicts.add(key)
-        this.#audit(channelId, message, `DRY RUN — would ban ${who} (${why})`)
+      label = matchLabel(message, rule)
+      if (banAction(actions, decision.platform) === undefined) {
+        this.#noticeNoPermsOnce(channelId, message, label)
         return
       }
-      await this.#deps.runMessageAction(channelId, menuToken ?? '', action.id)
-      this.#actioned.add(key)
-      this.#audit(channelId, message, `banned ${who} (${why})`)
+      if (decision.startedDryRun || this.#deps.settings().dryRun) {
+        // A match made in dry run stays a verdict even if dry run was switched off since; one made
+        // for real becomes a verdict if dry run was switched on. Verdicts take no rate slot.
+        remember(this.#dryRunVerdicts, channelId, key)
+        this.#audit(channelId, message, `DRY RUN — would ban ${label}`)
+        return
+      }
+      await this.#sendBan(message, decision, label)
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      const statusCode = (error as { statusCode?: unknown }).statusCode
-      if (statusCode === 401 || statusCode === 403) {
-        // Permission is gone for good (until a re-login): stop retrying in this channel so a
-        // chatty matched author can't saturate the rate cap or flood the column. Audited once.
-        this.#permanentFailures.add(channelId)
-        this.#audit(
-          channelId,
-          message,
-          `failed to ban ${who} (${why}): ${detail} — auto-mod is paused for this channel until re-login or restart`
-        )
-        return
-      }
-      // Not marked actioned: a transient failure retries on the author's next message.
-      this.#audit(channelId, message, `failed to ban ${who} (${why}): ${detail}`)
+      this.#onActionFailure(message, decision, label, actionFailure(error))
     } finally {
       this.#pending.delete(key)
     }
+  }
+
+  /**
+   * The rule the author matches now, if the match may still be acted on: the same login as when it
+   * was made, the column still open, the channel not paused and pre-ban still on. Undefined
+   * abandons the match silently; the author isn't marked, so their next message is judged afresh.
+   */
+  #standingRule(message: ChatMessage, decision: PrebanDecision): BanRule | undefined {
+    const settings = this.#deps.settings()
+    if (
+      !settings.enabled ||
+      this.#authEpochs[decision.platform] !== decision.authEpoch ||
+      this.#deps.hasChannel?.(decision.channelId) === false ||
+      this.#permanentFailures.has(decision.channelId)
+    ) {
+      return undefined
+    }
+    return matchBanRule(message, settings.rules)
+  }
+
+  /**
+   * The menu offers no ban that is safe to run unattended: a role-gated viewer menu (the account
+   * can't moderate here), or a moderator menu whose ban item is missing, doubled or not carried
+   * the expected way. Say so once per channel. No rate slot is consumed and the author isn't
+   * marked, so gaining mod later re-actions them.
+   */
+  #noticeNoPermsOnce(channelId: string, message: ChatMessage, label: string): void {
+    if (this.#noPermsNoticed.has(channelId)) {
+      return
+    }
+    this.#noPermsNoticed.add(channelId)
+    const why = 'found no ban action that is safe to run here'
+    const hint = 'this account may not moderate this chat'
+    this.#audit(channelId, message, `matched ${label} but ${why} (${hint}) — no action taken`)
+  }
+
+  /**
+   * Send the ban for a match that passed the first menu read. The platform side reads the menu
+   * again and asks the permit at the last moment, so nothing goes out on a stale match.
+   */
+  async #sendBan(message: ChatMessage, decision: PrebanDecision, label: string): Promise<void> {
+    const { channelId, key } = decision
+    // The cap was checked before the menu await; a burst can pass it together, so it is checked
+    // again here and once more, with the slot claimed, when the ban is about to be sent.
+    if (this.#rateLimited()) {
+      this.#noticeCapOnce(channelId, message)
+      return
+    }
+    if (this.#standingRule(message, decision) === undefined) {
+      return
+    }
+    const result = await this.#deps.runUnattendedBan(
+      channelId,
+      message.menuToken ?? '',
+      this.#sendPermit(message, decision)
+    )
+    if (result === 'refused') {
+      this.#noticeNoPermsOnce(channelId, message, label)
+    }
+    if (result === 'sent') {
+      remember(this.#actioned, channelId, key)
+      this.#audit(channelId, message, `banned ${label}`)
+    }
+  }
+
+  /**
+   * The last word before a ban is sent: true only while the match still stands and a rate slot is
+   * free, which it then claims. Asked again for the same ban (a retried request) it re-checks the
+   * match but takes no second slot.
+   */
+  #sendPermit(message: ChatMessage, decision: PrebanDecision): () => boolean {
+    let claimed = false
+    return () => {
+      if (this.#standingRule(message, decision) === undefined) {
+        return false
+      }
+      if (claimed) {
+        return true
+      }
+      if (this.#rateLimited()) {
+        this.#noticeCapOnce(decision.channelId, message)
+        return false
+      }
+      this.#actionTimes.push(Date.now())
+      claimed = true
+      return true
+    }
+  }
+
+  #onActionFailure(
+    message: ChatMessage,
+    decision: PrebanDecision,
+    label: string,
+    failure: ActionFailure
+  ): void {
+    const { channelId } = decision
+    const refused = failure.statusCode === 401 || failure.statusCode === 403
+    // A refusal answers for the login that asked: after a login change it says nothing about the
+    // current one, so it must not pause the channel.
+    if (refused && this.#authEpochs[decision.platform] === decision.authEpoch) {
+      // Permission is gone for good (until a re-login): stop retrying in this channel so a
+      // chatty matched author can't saturate the rate cap or flood the column. Audited once.
+      this.#permanentFailures.add(channelId)
+      this.#audit(
+        channelId,
+        message,
+        `failed to ban ${label}: ${failure.detail} — auto-mod is paused for this channel until re-login or restart`
+      )
+      return
+    }
+    // Not marked actioned: a transient failure retries on the author's next message.
+    this.#audit(channelId, message, `failed to ban ${label}: ${failure.detail}`)
   }
 
   /**
@@ -351,7 +612,7 @@ export class AutoMod {
 
   /**
    * The current age settings when flagging is on. Switching it off forgets every flag, notice and
-   * pending lookup, and drops the resolver's queued lookups.
+   * pending lookup, and has the resolver drop its queued lookups and abort the ones in flight.
    */
   #syncAge(): AccountAgeSettings | undefined {
     const settings = this.#deps.accountAge?.()
@@ -360,7 +621,7 @@ export class AutoMod {
       this.#ageFlags.clear()
       this.#ageNoticed.clear()
       this.#ageLookups.clear()
-      this.#deps.ages?.cancelQueued()
+      this.#deps.ages?.disableFlagging()
     }
     this.#ageWasOn = on
     return on ? settings : undefined
@@ -396,14 +657,16 @@ export class AutoMod {
   ): Promise<void> {
     try {
       const lookup = await ages.lookup(message.platform, channelId, message.author.id)
-      // Settings, the login or the chat may have changed while the lookup ran (each of which
-      // revokes its token), or pre-ban may have acted on the author: decide on how things are now.
+      // Settings, the login or the chat may have changed while the lookup ran, or a name rule may
+      // have matched the author (each of which revokes its token); pre-ban may be acting on the
+      // author right now, or have banned them: decide on how things are now.
       const settings = this.#syncAge()
       if (
         settings === undefined ||
         this.#ageLookups.get(key) !== token ||
         this.#deps.hasChannel?.(channelId) === false ||
-        this.#actioned.has(key)
+        this.#pending.has(key) ||
+        remembered(this.#actioned, channelId, key)
       ) {
         return
       }

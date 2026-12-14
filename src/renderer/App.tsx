@@ -20,9 +20,10 @@ import {
   type HighlightRule,
   type ModerationRule,
   type Platform,
-  type SendResult
+  type SendResult,
+  type SettingsSaveResult
 } from '@shared/model'
-import { type NotesStatus, type RenderPrefs, RenderPrefsContext } from '@renderer/renderPrefs'
+import { type RenderPrefs, RenderPrefsContext } from '@renderer/renderPrefs'
 import { AddChannelModal } from '@renderer/components/AddChannelModal'
 import { AddColumn } from '@renderer/components/AddColumn'
 import { ChannelColumn } from '@renderer/components/ChannelColumn'
@@ -30,7 +31,7 @@ import { CombinedColumn } from '@renderer/components/CombinedColumn'
 import { TabContextMenu, type TabContextMenuItem } from '@renderer/components/TabContextMenu'
 import { ChatterStatsModal } from '@renderer/components/ChatterStatsModal'
 import { statsAuthor } from '@renderer/chatterStatsView'
-import { applyNoteEvents, mergeLoadedNotes, type NoteMap } from '@renderer/userNotes'
+import { INITIAL_NOTES_VIEW, NotesLoader, type NotesView } from '@renderer/userNotes'
 import { DonationThreadModal } from '@renderer/components/DonationThreadModal'
 import { DonationsPanel } from '@renderer/components/DonationsPanel'
 import {
@@ -46,20 +47,21 @@ import { SearchModal } from '@renderer/components/SearchModal'
 import { ModalShell } from '@renderer/components/ModalShell'
 import { MonitorComposer } from '@renderer/components/MonitorComposer'
 import { UserActivityModal } from '@renderer/components/UserActivityModal'
-import { SettingsModal } from '@renderer/components/SettingsModal'
+import {
+  keysToRollBack,
+  nextSaveError,
+  rollBackSettings,
+  SettingsModal
+} from '@renderer/components/SettingsModal'
 import { StatusBar } from '@renderer/components/StatusBar'
 import { Titlebar } from '@renderer/components/Titlebar'
 import { TwitchLoginModal } from '@renderer/components/TwitchLoginModal'
 import { YouTubeChannelModal } from '@renderer/components/YouTubeChannelModal'
 import { YouTubeLoginModal } from '@renderer/components/YouTubeLoginModal'
-import { processEvents, seenIdCapacity, SeenMessageIds } from '@renderer/chatEvents'
+import { seenIdCapacity, SeenMessageIds } from '@renderer/chatEvents'
+import { ingestChatBatch, type IngestResult } from '@renderer/chatIngestion'
 import { BacklogGate } from '@renderer/backlogGate'
-import {
-  applyEventsToChannels,
-  applyEventsToMessages,
-  type MessageMap,
-  resolveHeldMessage
-} from '@renderer/chatState'
+import { applyEventsToChannels, type MessageMap, resolveHeldMessage } from '@renderer/chatState'
 import {
   DONATIONS_COLUMN_ID,
   FLAGGED_COLUMN_ID,
@@ -74,12 +76,15 @@ import { isOnline } from '@renderer/status'
 import { streamsTargetFor } from '@renderer/tabMenu'
 import { composerFor, focusContext, routesToComposer } from '@renderer/typeToFocus'
 import { flaggedViewVisible } from '@renderer/moderation'
-import { clearUnread, foldUnread, type UnreadLevel } from '@renderer/unread'
+import { clearUnread, type UnreadLevel } from '@renderer/unread'
 import type { JumpTarget } from '@renderer/useColumnFollow'
 import { TabBar } from '@renderer/components/TabBar'
 import { THEME_PALETTES } from '@renderer/theme'
 
 const DEFAULT_COL_WIDTH = 340
+// A save main didn't answer (rejected, or refused unanswered): whether the file changed is
+// unknown, so nothing is rolled back.
+const UNCONFIRMED_SAVE = "Couldn't confirm that settings were saved; they may not last."
 const INITIAL_AUTH: AuthState = {
   twitch: { configured: false, loggedIn: false },
   youtube: { loggedIn: false, channels: [] },
@@ -143,6 +148,12 @@ export function App(): ReactElement {
   // pin the whole session to defaults).
   const hydratedRef = useRef(false)
   const preHydrationEditsRef = useRef(new Set<string>())
+  // Each settings save gets the next number, and each key remembers the save that last carried
+  // it: a failed save rolls a key back only while no later edit has touched it.
+  const settingsSaveSeqRef = useRef(0)
+  const settingsEditSeqRef = useRef(new Map<keyof AppSettings, number>())
+  // Why the last failed settings save failed; shown until the user dismisses it.
+  const [settingsSaveError, setSettingsSaveError] = useState<string | undefined>(undefined)
   // Per-channel timestamp of the last highlight, so a column can flash when one of its users pings.
   const [pingedAt, setPingedAt] = useState<Record<string, number>>({})
   const autoPromptedRef = useRef(false)
@@ -161,32 +172,18 @@ export function App(): ReactElement {
   const [tabMenu, setTabMenu] = useState<
     { channel: ChannelInfo; anchor: { x: number; y: number } } | undefined
   >(undefined)
+  // Moderator notes by account, with where loading them stands. The loader owns the state (one
+  // request at a time, events folded in); the editor stays off until the notes are known, so it
+  // can't save over one unseen. It asks main only when told to: at mount, when a card is opened
+  // while the notes are unavailable, and from the editor's Retry button.
+  const [notesView, setNotesView] = useState<NotesView>(INITIAL_NOTES_VIEW)
+  const [notesLoader] = useState(
+    () => new NotesLoader(() => window.chat.getUserNotes(), setNotesView)
+  )
+  const retryNotes = useCallback((): void => {
+    notesLoader.load()
+  }, [notesLoader])
   // The YouTube column whose creator's chatter stats are open, if any.
-  // Moderator notes by account; `notesTouchedRef` holds the keys events changed before the initial
-  // load returned, so that load can't undo a newer save.
-  const [notes, setNotes] = useState<NoteMap>(new Map())
-  // Released once the initial load has been merged: only that load can be overtaken by events.
-  const notesTouchedRef = useRef<Set<string> | undefined>(new Set<string>())
-  // The note editor stays read-only until the notes are known, so it can't save over one unseen.
-  const [notesStatus, setNotesStatus] = useState<NotesStatus>('loading')
-  // What went wrong loading the notes file (a copy kept aside, saving off), shown in the editor.
-  const [notesProblem, setNotesProblem] = useState<string | undefined>(undefined)
-  // Load (or, after a failure, load again) the stored notes; a failure keeps editing off.
-  const loadNotes = useCallback((): void => {
-    setNotesStatus('loading')
-    window.chat
-      .getUserNotes()
-      .then((loaded) => {
-        const touched = notesTouchedRef.current ?? new Set<string>()
-        notesTouchedRef.current = undefined
-        setNotes((prev) => mergeLoadedNotes(prev, loaded.notes, touched))
-        setNotesProblem(loaded.problem)
-        setNotesStatus('ready')
-      })
-      .catch(() => {
-        setNotesStatus('failed')
-      })
-  }, [])
   const [chatterStatsFor, setChatterStatsFor] = useState<
     { channelId: string; label: string } | undefined
   >(undefined)
@@ -224,6 +221,93 @@ export function App(): ReactElement {
     }
   }, [])
 
+  // Latched by the first row to review (held, or flagged for account age) and kept for the
+  // session, so the flagged view doesn't unmount mid-review once that row ages out of the buffers.
+  const [heldSeen, setHeldSeen] = useState(false)
+  // Whether the settings load has settled (loaded, or failed and left on the defaults).
+  const [settingsSettled, setSettingsSettled] = useState(false)
+
+  // The buffers, tab levels, age-alert record and review latch as last committed. A batch is
+  // folded in the event callback that delivers it, against these refs, and React is handed the
+  // resulting values, never an updater function: StrictMode calls updaters and renders twice, and
+  // a batch folded there would count, sound, flash and notify twice. Every writer of `messages`
+  // and `unread` goes through the two commit functions, so the refs never fall behind the state.
+  // Those touch only refs and state setters, so any render's copy of them is correct.
+  const messagesRef = useRef<MessageMap>({})
+  const unreadRef = useRef<ReadonlyMap<string, UnreadLevel>>(new Map())
+  const ageAlertedRef = useRef<ReadonlySet<string>>(new Set())
+  const reviewLatchedRef = useRef(false)
+  function commitMessages(next: MessageMap): void {
+    messagesRef.current = next
+    setMessages(next)
+  }
+  function commitUnread(next: ReadonlyMap<string, UnreadLevel>): void {
+    unreadRef.current = next
+    setUnread(next)
+  }
+
+  // Fold one batch into the buffers and commit what it changed, once: drop already-delivered
+  // messages, then let ingestChatBatch apply the rest and derive the alerts from the rows that
+  // changed. A replay (main's backlog) restores rows and the review latch and alerts nothing.
+  const ingest = useCallback(
+    (events: ChatEvent[], replay: boolean): { fresh: ChatEvent[]; result: IngestResult } => {
+      const current = settingsRef.current
+      const fresh = seenIdsRef.current.filter(events, seenIdCapacity(current.bufferSize))
+      const result = ingestChatBatch(messagesRef.current, fresh, {
+        settings: current,
+        paused: new Set([...pausedByColumnRef.current.values()].flat()),
+        prevUnread: unreadRef.current,
+        activeId: activeIdRef.current,
+        flaggedColumnId: FLAGGED_COLUMN_ID,
+        // The latch counts before the render that shows the view, so the next batch's review
+        // items still raise its tab.
+        wasFlaggedVisible: flaggedVisibleRef.current || reviewLatchedRef.current,
+        ageAlerted: ageAlertedRef.current,
+        suppressSideEffects: replay
+      })
+      commitMessages(result.messages)
+      commitUnread(result.unread)
+      ageAlertedRef.current = result.ageAlerted
+      if (result.latchReviewPanel) {
+        reviewLatchedRef.current = true
+        setHeldSeen(true)
+      }
+      return { fresh, result }
+    },
+    []
+  )
+
+  // A live batch: commit it, then fire its effects here in the callback, once per batch.
+  const applyLive = useCallback(
+    (events: ChatEvent[]): void => {
+      const { fresh, result } = ingest(events, false)
+      if (result.auth !== undefined) {
+        setAuth(result.auth)
+      }
+      messageCountRef.current += result.added
+      setChannels((prev) => applyEventsToChannels(prev, fresh))
+      setDonations((prev) => applyDonationEvents(prev, fresh))
+      notesLoader.applyEvents(fresh)
+      if (result.flashed.size > 0) {
+        const now = Date.now()
+        setPingedAt((prev) => {
+          const next = { ...prev }
+          for (const id of result.flashed) {
+            next[id] = now
+          }
+          return next
+        })
+      }
+      if (result.sound) {
+        playPing()
+      }
+      if (result.notify !== undefined) {
+        showPing(result.notify.title, result.notify.body)
+      }
+    },
+    [ingest, notesLoader]
+  )
+
   useEffect(() => {
     let active = true
     void window.chat.listChannels().then((list) => {
@@ -237,99 +321,44 @@ export function App(): ReactElement {
         setAuth(state)
       }
     })
-    void window.chat.getSettings().then((loaded) => {
-      // Adopt the persisted settings, but keep any key the user already edited while the load
-      // was in flight — a slow load must never clobber an early edit (e.g. unticking a
-      // highlight's sound right after launch).
-      if (active) {
-        hydratedRef.current = true
-        setSettings((prev) => {
-          const merged = { ...loaded } as unknown as Record<string, unknown>
-          const edited = prev as unknown as Record<string, unknown>
-          for (const key of preHydrationEditsRef.current) {
-            merged[key] = edited[key]
-          }
-          return merged as unknown as AppSettings
-        })
-      }
-    })
-
-    const applyLive = (events: ChatEvent[]): void => {
-      // Drop already-delivered messages first, then tag highlights/flags and collect alerts (the
-      // policy lives in chatEvents.ts), fold the batch into state, and fire the side effects.
-      const fresh = seenIdsRef.current.filter(
-        events,
-        seenIdCapacity(settingsRef.current.bufferSize)
-      )
-      const batch = processEvents(fresh, settingsRef.current)
-      // Something to review (a held message, an account-age flag) shows the flagged view from this
-      // batch on, so its tab alert isn't lost to the render that latches it.
-      const reviewArrived = fresh.some(
-        (event) =>
-          event.kind === 'authorFlag' ||
-          (event.kind === 'message' && event.message.held !== undefined)
-      )
-      if (reviewArrived) {
-        setHeldSeen(true)
-      }
-      // Tab bar unread/alert (tabs layout only): fold the already-tagged batch into per-column levels.
-      if (layoutRef.current === 'tabs') {
-        setUnread((prev) =>
-          foldUnread({
-            prev,
-            events: fresh,
-            activeId: activeIdRef.current,
-            flaggedColumnId: FLAGGED_COLUMN_ID,
-            flaggedVisible: flaggedVisibleRef.current || reviewArrived
+    void window.chat.getSettings().then(
+      (loaded) => {
+        // Adopt the persisted settings, but keep any key the user already edited while the load
+        // was in flight — a slow load must never clobber an early edit (e.g. unticking a
+        // highlight's sound right after launch).
+        if (active) {
+          hydratedRef.current = true
+          setSettings((prev) => {
+            const merged = { ...loaded } as unknown as Record<string, unknown>
+            const edited = prev as unknown as Record<string, unknown>
+            for (const key of preHydrationEditsRef.current) {
+              merged[key] = edited[key]
+            }
+            return merged as unknown as AppSettings
           })
-        )
-      }
-      if (batch.auth !== undefined) {
-        setAuth(batch.auth)
-      }
-      messageCountRef.current += batch.added
-      const paused = new Set<string>()
-      for (const ids of pausedByColumnRef.current.values()) {
-        for (const id of ids) {
-          paused.add(id)
+          setSettingsSettled(true)
         }
+      },
+      (error: unknown) => {
+        // The stored settings are unavailable: chat still has to flow, on the defaults. The
+        // failure itself stays unhandled, as it was, so it is reported and not swallowed.
+        if (active) {
+          setSettingsSettled(true)
+        }
+        throw error
       }
-      setMessages((prev) =>
-        applyEventsToMessages(prev, fresh, settingsRef.current.bufferSize, paused)
-      )
-      setChannels((prev) => applyEventsToChannels(prev, fresh))
-      setDonations((prev) => applyDonationEvents(prev, fresh))
-      setNotes((prev) => applyNoteEvents(prev, fresh, notesTouchedRef.current))
-      if (batch.flashed.size > 0) {
-        const now = Date.now()
-        setPingedAt((prev) => {
-          const next = { ...prev }
-          for (const id of batch.flashed) {
-            next[id] = now
-          }
-          return next
-        })
-      }
-      if (batch.sound) {
-        playPing()
-      }
-      if (batch.notify !== undefined) {
-        showPing(batch.notify.title, batch.notify.body)
-      }
-    }
+    )
 
-    // Hold live batches until main's backlog has been folded, so replayed history fills the
-    // buffers first and live messages append after it; the seen-id filter absorbs any overlap.
+    // Hold live batches until the settings have loaded and main's backlog has been folded (the
+    // effect below), so replayed history fills the buffers first and live messages append after
+    // it; the seen-id filter absorbs any overlap.
     const gate = backlogGateRef.current
     const unsubscribe = window.chat.onEvents((events) => {
       gate.deliver(events, applyLive)
     })
 
-    // Refill the buffers from main's replay ring (startup backlog, crash-reload history) without
-    // firing alert side effects — these lines were alerted on first delivery, or predate this
-    // renderer. Tagging still runs so highlights and the flagged review view survive a reload.
     // The donations panel opens from main's durable store, not from the chat buffers.
-    loadNotes()
+    notesLoader.load()
     void window.chat
       .getDonations()
       .then((snapshot) => {
@@ -340,35 +369,55 @@ export function App(): ReactElement {
       .catch(() => {
         // Panel opens empty; live donations still arrive as events.
       })
+
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [notesLoader, applyLive])
+
+  // First processing waits for the settings load to settle and for the render that adopts it
+  // (`settingsRef` is current by the time this effect runs), so the backlog and the batches held
+  // meanwhile are tagged and alerted by the stored rules, not the defaults.
+  useEffect(() => {
+    if (!settingsSettled) {
+      return
+    }
+    let active = true
+    const gate = backlogGateRef.current
+    // Refill the buffers from main's replay ring (startup backlog, crash-reload history) without
+    // firing alert side effects — these lines were alerted on first delivery, or predate this
+    // renderer. Tagging still runs so highlights and the flagged review view survive a reload.
     void window.chat
       .getBacklog()
       .then((events) => {
-        if (!active) {
-          return
+        if (active) {
+          ingest(events, true)
         }
-        const fresh = seenIdsRef.current.filter(
-          events,
-          seenIdCapacity(settingsRef.current.bufferSize)
-        )
-        processEvents(fresh, settingsRef.current)
-        setMessages((prev) => applyEventsToMessages(prev, fresh, settingsRef.current.bufferSize))
       })
       .catch(() => {
         // No replay available; live events still flow once released below.
       })
       .finally(() => {
-        // After cleanup the gate stays armed, so a StrictMode remount releases the held batches.
+        // After cleanup the gate stays armed, so a remount releases the held batches.
         if (active) {
           gate.release(applyLive)
         }
       })
-
     return () => {
       active = false
-      unsubscribe()
       gate.rearm()
     }
-  }, [loadNotes])
+  }, [settingsSettled, ingest, applyLive])
+
+  // Turning account-age flagging off forgets who was alerted, so flags raised after it is turned
+  // back on alert again. (While it is off, ingestion records nobody.)
+  const ageFlagging = settings.accountAge.enabled
+  useEffect(() => {
+    if (!ageFlagging) {
+      ageAlertedRef.current = new Set()
+    }
+  }, [ageFlagging])
 
   useEffect(() => {
     if (auth.twitch.loggedIn) {
@@ -411,25 +460,9 @@ export function App(): ReactElement {
   // review" message has appeared (only moderators receive those).
   const alwaysShowModeration = settings.alwaysShowModerationPanel
   const hasModerationRules = settings.moderation.rules.some((rule) => rule.pattern.trim() !== '')
-  // Latch on the first held message and stay visible for the session, rather than recomputing from
-  // current buffer contents — otherwise the column would unmount mid-review once the last held row
-  // ages out of the buffers (and mirrors how it stays open while rules exist). The scan runs only
-  // until it latches and only while no watchlist term shows the view. It still runs while the
-  // setting shows it, so turning the setting off later keeps a panel that had something to review.
-  const [heldSeen, setHeldSeen] = useState(false)
-  useEffect(() => {
-    if (heldSeen || hasModerationRules) {
-      return
-    }
-    // Held-for-review messages, and authors an account-age rule flagged, both need the panel.
-    if (
-      Object.values(messages).some((list) =>
-        list.some((message) => message.held !== undefined || message.flagReason !== undefined)
-      )
-    ) {
-      setHeldSeen(true)
-    }
-  }, [messages, heldSeen, hasModerationRules])
+  // `heldSeen` latches when a batch commits a row to review (see `ingest`) and stays for the
+  // session, whatever shows the view meanwhile, so turning the setting off or removing the last
+  // watchlist term later keeps a panel that had something to review.
   const flaggedVisible = flaggedViewVisible({
     alwaysShow: alwaysShowModeration,
     hasRules: hasModerationRules,
@@ -442,20 +475,13 @@ export function App(): ReactElement {
     () => ({
       embedGifs: settings.embedGifs,
       theme: settings.theme,
-      notes,
-      notesStatus,
-      ...(notesProblem !== undefined ? { notesProblem } : {})
+      notes: notesView.notes,
+      notesStatus: notesView.status,
+      ...(notesView.problem !== undefined ? { notesProblem: notesView.problem } : {}),
+      retryNotes
     }),
-    [settings.embedGifs, settings.theme, notes, notesStatus, notesProblem]
+    [settings.embedGifs, settings.theme, notesView, retryNotes]
   )
-  // Opening a user card after the notes failed to load asks for them again, so one failure doesn't
-  // keep note editing off for the rest of the session.
-  const cardOpen = userActivity !== undefined
-  useEffect(() => {
-    if (cardOpen && notesStatus === 'failed') {
-      loadNotes()
-    }
-  }, [cardOpen, notesStatus, loadNotes])
 
   const monitorIds = useMemo(
     () => new Set(settings.monitors.map((monitor) => monitor.id)),
@@ -529,7 +555,7 @@ export function App(): ReactElement {
   // arrive (every column was visible in scroll mode).
   useEffect(() => {
     if (settings.layout === 'tabs') {
-      setUnread(new Map())
+      commitUnread(new Map())
     }
   }, [settings.layout])
 
@@ -665,7 +691,7 @@ export function App(): ReactElement {
   /** Select a tab, clear its unread indicator, and remember it across restarts (tabs reopen it). */
   function selectTab(id: string): void {
     setActiveId(id)
-    setUnread((prev) => clearUnread(prev, id))
+    commitUnread(clearUnread(unreadRef.current, id))
     updateSettings({ activeTabId: id })
   }
 
@@ -693,6 +719,9 @@ export function App(): ReactElement {
   const modalOpen =
     prompt !== undefined ||
     authError !== undefined ||
+    // The save error shows as its own overlay only while the settings dialog is closed, and
+    // `settingsOpen` below covers it otherwise.
+    settingsSaveError !== undefined ||
     youtubeModalOpen ||
     // Mirrors the render condition below: the picker only exists while logged in, and a gate
     // term with no visible overlay would silently disable every global shortcut.
@@ -820,22 +849,58 @@ export function App(): ReactElement {
     }
   }
 
-  // Apply the change immediately for a responsive toggle, then persist; main returns the merged truth.
+  // Apply the change immediately for a responsive toggle, then persist.
   function updateSettings(patch: Partial<AppSettings>): void {
-    // Optimistic, then persist fire-and-forget. We deliberately do NOT reconcile from the persisted
+    // Optimistic, then persist. A successful save is deliberately NOT reconciled from main's
     // result: the highlights editor makes rapid edits (a freshly-added rule starts with an empty
     // pattern, and patterns are typed character by character), and overwriting state from the async
     // round-trip would drop the in-progress empty rule and could revert in-flight keystrokes. The
-    // store sanitizes on its side; local state is the session's source of truth.
+    // store sanitizes on its side. A failed save rolls back the keys nothing has edited since.
+    const keys = Object.keys(patch) as (keyof AppSettings)[]
     if (!hydratedRef.current) {
-      for (const key of Object.keys(patch)) {
+      for (const key of keys) {
         preHydrationEditsRef.current.add(key)
       }
     }
+    settingsSaveSeqRef.current += 1
+    const saveSeq = settingsSaveSeqRef.current
+    for (const key of keys) {
+      settingsEditSeqRef.current.set(key, saveSeq)
+    }
     setSettings((prev) => ({ ...prev, ...patch }))
-    void window.chat.setSettings(patch).catch(() => {
-      // A failed persist shouldn't disrupt editing; settings retry on the next change.
-    })
+    window.chat.setSettings(patch).then(
+      // Main answers nothing at all to a sender it doesn't trust.
+      (result: SettingsSaveResult | undefined) => {
+        if (result === undefined) {
+          showSettingsSaveError(UNCONFIRMED_SAVE)
+        } else if (!result.ok) {
+          rollBackFailedSave(keys, saveSeq, result.settings)
+          showSettingsSaveError(result.error)
+        }
+      },
+      () => {
+        showSettingsSaveError(UNCONFIRMED_SAVE)
+      }
+    )
+  }
+
+  // A restart warning still on screen stays until dismissed, whatever fails after it.
+  function showSettingsSaveError(error: string): void {
+    setSettingsSaveError((shown) => nextSaveError(shown, error))
+  }
+
+  // Put the keys of a failed save that nothing has edited since back to what main holds.
+  function rollBackFailedSave(
+    keys: readonly (keyof AppSettings)[],
+    saveSeq: number,
+    saved: AppSettings
+  ): void {
+    const stale = keysToRollBack(keys, saveSeq, settingsEditSeqRef.current)
+    for (const key of stale) {
+      // The edit never landed, so a load still in flight should adopt the stored value.
+      preHydrationEditsRef.current.delete(key)
+    }
+    setSettings((prev) => rollBackSettings(prev, saved, stale))
   }
 
   // Apply a highlights edit against the latest rules (settingsRef is current as of the last render),
@@ -900,14 +965,20 @@ export function App(): ReactElement {
     el?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
   }, [])
 
-  // Open the user card for a message's author in its chat. Stable for the memoized rows.
-  const openUserActivity = useCallback((message: ChatMessage): void => {
-    setUserActivity({
-      channelId: message.channelId,
-      platform: message.platform,
-      author: message.author
-    })
-  }, [])
+  // Open the user card for a message's author in its chat. Stable for the memoized rows. Opening a
+  // card is also when notes that couldn't be loaded are asked for again, so one failure doesn't
+  // keep note editing off for the rest of the session.
+  const openUserActivity = useCallback(
+    (message: ChatMessage): void => {
+      notesLoader.retryIfUnavailable()
+      setUserActivity({
+        channelId: message.channelId,
+        platform: message.platform,
+        author: message.author
+      })
+    },
+    [notesLoader]
+  )
 
   // Open the reply thread of the Super Chat a message replies to. Stable for the memoized rows.
   const openDonationThread = useCallback((message: ChatMessage): void => {
@@ -954,7 +1025,7 @@ export function App(): ReactElement {
     ): Promise<SendResult> => {
       const result = await window.chat.runHeldAction(channelId, token)
       if (result.ok) {
-        setMessages((prev) => resolveHeldMessage(prev, channelId, messageId, hides))
+        commitMessages(resolveHeldMessage(messagesRef.current, channelId, messageId, hides))
       }
       return result
     },
@@ -1283,6 +1354,7 @@ export function App(): ReactElement {
             onOpenUser={(chatter) => {
               // Opened above the stats, which keep their filter, sort and scroll beneath the card.
               const channelId = chatterStatsFor.channelId
+              notesLoader.retryIfUnavailable()
               setUserActivity({
                 channelId,
                 platform: 'youtube',
@@ -1404,10 +1476,40 @@ export function App(): ReactElement {
             onPrebanChange={updatePrebanRules}
             onPrebanToggle={setPrebanToggles}
             onAccountAgeChange={updateAccountAge}
+            saveError={settingsSaveError}
+            onDismissSaveError={() => {
+              setSettingsSaveError(undefined)
+            }}
             onClose={() => {
               setSettingsOpen(false)
             }}
           />
+        ) : settingsSaveError !== undefined ? (
+          // Saves also come from outside the settings dialog (column order, the active tab).
+          <ModalShell
+            onClose={() => {
+              setSettingsSaveError(undefined)
+            }}
+          >
+            <div className="mh">
+              <span className="tag acc">CFG</span>
+              settings not saved
+            </div>
+            <div className="mb">
+              <div className="pc-modal-err">{settingsSaveError}</div>
+            </div>
+            <div className="mf">
+              <button
+                type="button"
+                className="pc-mbtn"
+                onClick={() => {
+                  setSettingsSaveError(undefined)
+                }}
+              >
+                close
+              </button>
+            </div>
+          </ModalShell>
         ) : null}
         {youtubeModalOpen ? (
           <YouTubeLoginModal

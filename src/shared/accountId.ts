@@ -8,9 +8,13 @@ const ACCOUNT_ID: Record<Platform, RegExp> = {
 }
 
 /**
- * Whether `id` is an account id in the platform's own format — never a login, handle, display
- * name or a placeholder such as "Unknown" (a YouTube author without a channel id falls back to
- * its name). Only such an id may key persistent per-account data or an account lookup.
+ * Whether `id` has the platform's own account-id format — never a login, handle, display name or
+ * a placeholder. A YouTube author without a channel id is keyed `name:<name>` (see
+ * `authorNameKey`), which never has this format. Only such an id may key persistent per-account
+ * data or an account lookup.
+ *
+ * The format says nothing about where the id came from: a Twitch id supplied by a third-party
+ * history service has it too. Whether an id can be trusted is `verifyAuthorIdentity`'s answer.
  */
 export function isAccountId(platform: Platform, id: unknown): id is string {
   return typeof id === 'string' && ACCOUNT_ID[platform].test(id)

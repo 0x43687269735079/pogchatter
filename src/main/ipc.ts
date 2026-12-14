@@ -20,6 +20,7 @@ import {
   type PrebanImport,
   type RawLogStatus,
   type SendResult,
+  type SettingsSaveResult,
   type TwitchLoginPrompt,
   type UserNotesLoad
 } from '@shared/model'
@@ -68,11 +69,15 @@ export interface IpcDeps {
   donationsSnapshot(): DonationsSnapshot
   /** Chatter statistics for the creator a YouTube column belongs to. */
   chatterStats(channelId: string): ChatterStatsResult
-  /** Every moderator note on a user. */
-  /** The stored notes and any load problem; throws while the store isn't open yet. */
-  userNotes(): UserNotesLoad
+  /** The stored notes and how their file loaded; rejects while the store isn't open yet. */
+  userNotes(): Promise<UserNotesLoad>
   /** Save (or, empty, delete) one account's note; resolved once on disk. */
-  setUserNote(platform: Platform, userId: string, text: string, handle?: string): SendResult
+  setUserNote(
+    platform: Platform,
+    userId: string,
+    text: string,
+    handle?: string
+  ): Promise<SendResult>
   /** Search the chat logs for one account's messages (cancels any search in flight). */
   searchUserHistory(
     platform: Platform,
@@ -144,19 +149,22 @@ export function registerIpc(deps: IpcDeps): void {
   handle('chat:getBacklog', () => deps.backlogSnapshot())
   handle('chat:getDonations', () => deps.donationsSnapshot())
   handle('chat:getUserNotes', () => deps.userNotes())
-  handle('chat:setUserNote', (_event, platform, userId, text, handle): SendResult => {
-    // The store checks the id format and the length; here only the types (untrusted renderer).
-    if (
-      !isPlatform(platform) ||
-      typeof userId !== 'string' ||
-      typeof text !== 'string' ||
-      text.length > 10 * MAX_USER_NOTE_LENGTH ||
-      (handle !== undefined && typeof handle !== 'string')
-    ) {
-      return { ok: false, error: 'Invalid note' }
+  handle(
+    'chat:setUserNote',
+    async (_event, platform, userId, text, handle): Promise<SendResult> => {
+      // The store checks the id format and the length; here only the types (untrusted renderer).
+      if (
+        !isPlatform(platform) ||
+        typeof userId !== 'string' ||
+        typeof text !== 'string' ||
+        text.length > 10 * MAX_USER_NOTE_LENGTH ||
+        (handle !== undefined && typeof handle !== 'string')
+      ) {
+        return { ok: false, error: 'Invalid note' }
+      }
+      return deps.setUserNote(platform, userId, text, handle)
     }
-    return deps.setUserNote(platform, userId, text, handle)
-  })
+  )
   handle('chat:getChatterStats', (_event, channelId): ChatterStatsResult => {
     if (typeof channelId !== 'string' || !activeManager.has(channelId)) {
       return { ok: false, error: 'Unknown chat' }
@@ -437,41 +445,23 @@ export function registerIpc(deps: IpcDeps): void {
     'chat:getSettings',
     (): AppSettings => deps.getConfigStore()?.settings() ?? DEFAULT_SETTINGS
   )
-  handle('chat:setSettings', (_event, patch): AppSettings => {
+  handle('chat:setSettings', (_event, patch): SettingsSaveResult => {
     const configStore = deps.getConfigStore()
-    if (configStore === undefined || typeof patch !== 'object' || patch === null) {
-      return configStore?.settings() ?? DEFAULT_SETTINGS
+    if (configStore === undefined) {
+      const error = "Couldn't save settings while the app is starting; try again."
+      return { ok: false, error, settings: DEFAULT_SETTINGS }
     }
-    const merged = configStore.setSettings(patch as Partial<AppSettings>)
-    deps.applyChatLog(merged.chatLog)
-    deps.applyKeepAwake(merged.keepAwake)
-    if ('accountAge' in patch) {
-      deps.applyAccountAge()
+    if (typeof patch !== 'object' || patch === null) {
+      const error = "Couldn't save settings: the change wasn't valid."
+      return { ok: false, error, settings: configStore.settings() }
     }
-    if ('emoteProviders' in patch) {
-      // Drop/re-fetch third-party emotes and stop/restart the 7TV socket to match the toggles.
-      void deps.getEmoteEngine()?.applyProviderSettings()
+    const result = configStore.setSettings(patch as Partial<AppSettings>)
+    // A failed save left the settings as last saved (a pre-ban switch-off aside, which the store
+    // already holds in memory and auto-ban reads from there), so there is nothing to apply.
+    if (result.ok) {
+      applySavedSettings(deps, patch, result.settings)
     }
-    if ('baseCurrency' in patch) {
-      // Tell the panel the new base right away, so it follows the setting even if rates can't be
-      // fetched (offline) — the base must not stay on the currency the panel opened with.
-      deps.broadcastBaseCurrency()
-      // Rates are fetched for one base and conversion refuses a table built for another, so without
-      // this every donation would read as an unrecognised currency until the next daily refresh.
-      deps.refreshRates()
-    }
-    if ('allowPlaintextCredentials' in patch) {
-      // Apply the new policy now (write or scrub the plaintext store) and tell the UI.
-      deps.getAuthStore()?.refreshPersistence()
-      deps.broadcastAuth()
-    }
-    if ('spelling' in patch) {
-      deps.applySpelling(merged.spelling)
-    }
-    if ('rawLog' in patch || 'chatLog' in patch) {
-      deps.applyRawLog(merged)
-    }
-    return merged
+    return result
   })
   handle('chat:defaultLogDir', (): string => deps.defaultLogDir())
   handle('chat:pickLogDir', async (): Promise<string | undefined> => {
@@ -597,6 +587,48 @@ export function registerIpc(deps: IpcDeps): void {
   })
   handle('chat:rawLogStatus', (): Promise<RawLogStatus> => deps.rawLogStatus())
   handle('chat:openRawLogDir', () => deps.openRawLogDir())
+}
+
+/** Act on a saved settings patch: run each hook its keys need, with the saved values. */
+function applySavedSettings(deps: IpcDeps, patch: object, saved: AppSettings): void {
+  deps.applyChatLog(saved.chatLog)
+  deps.applyKeepAwake(saved.keepAwake)
+  applyFeatureSettings(deps, patch)
+  applySystemSettings(deps, patch, saved)
+}
+
+/** Credential storage, spelling and the raw log: the hooks that reach the OS. */
+function applySystemSettings(deps: IpcDeps, patch: object, saved: AppSettings): void {
+  if ('allowPlaintextCredentials' in patch) {
+    // Apply the new policy now (write or scrub the plaintext store) and tell the UI.
+    deps.getAuthStore()?.refreshPersistence()
+    deps.broadcastAuth()
+  }
+  if ('spelling' in patch) {
+    deps.applySpelling(saved.spelling)
+  }
+  if ('rawLog' in patch || 'chatLog' in patch) {
+    deps.applyRawLog(saved)
+  }
+}
+
+/** Account age, emote providers and the base currency: the hooks that reach other services. */
+function applyFeatureSettings(deps: IpcDeps, patch: object): void {
+  if ('accountAge' in patch) {
+    deps.applyAccountAge()
+  }
+  if ('emoteProviders' in patch) {
+    // Drop/re-fetch third-party emotes and stop/restart the 7TV socket to match the toggles.
+    void deps.getEmoteEngine()?.applyProviderSettings()
+  }
+  if ('baseCurrency' in patch) {
+    // Tell the panel the new base right away, so it follows the setting even if rates can't be
+    // fetched (offline) — the base must not stay on the currency the panel opened with.
+    deps.broadcastBaseCurrency()
+    // Rates are fetched for one base and conversion refuses a table built for another, so without
+    // this every donation would read as an unrecognised currency until the next daily refresh.
+    deps.refreshRates()
+  }
 }
 
 /** File marker for pre-ban exports (see the export handler). */

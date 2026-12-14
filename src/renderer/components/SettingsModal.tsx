@@ -14,6 +14,7 @@ import {
   type HighlightRule,
   type LinuxKeyringBackend,
   type ModerationRule,
+  PREBAN_RESTART_NOTE,
   type RawLogStatus
 } from '@shared/model'
 
@@ -124,7 +125,67 @@ interface SettingsModalProps {
   onPrebanChange: (apply: (rules: BanRule[]) => BanRule[]) => void
   onPrebanToggle: (patch: { enabled?: boolean; dryRun?: boolean }) => void
   onAccountAgeChange: (patch: Partial<AccountAgeConfig>) => void
+  /** Why the last failed settings save failed, until the user dismisses it. */
+  saveError: string | undefined
+  onDismissSaveError: () => void
   onClose: () => void
+}
+
+/**
+ * The keys a failed save carried that nothing has edited since. A later edit is newer than what
+ * main holds, so it stays; its own save reports its own outcome.
+ */
+export function keysToRollBack(
+  keys: readonly (keyof AppSettings)[],
+  saveSeq: number,
+  lastEditSeq: ReadonlyMap<keyof AppSettings, number>
+): (keyof AppSettings)[] {
+  return keys.filter((key) => lastEditSeq.get(key) === saveSeq)
+}
+
+/** `current` with each of `keys` set back to main's value (a key main lacks is dropped). */
+export function rollBackSettings(
+  current: AppSettings,
+  saved: AppSettings,
+  keys: readonly (keyof AppSettings)[]
+): AppSettings {
+  const next: Partial<AppSettings> = { ...current }
+  for (const key of keys) {
+    if (key in saved) {
+      Object.assign(next, { [key]: saved[key] })
+    } else {
+      Reflect.deleteProperty(next, key)
+    }
+  }
+  return next as AppSettings
+}
+
+/**
+ * The save error to show after `incoming`: it replaces what is shown, except that a restart
+ * warning still on screen stays (after the new error) until the user dismisses it.
+ */
+export function nextSaveError(shown: string | undefined, incoming: string): string {
+  const keepNote =
+    shown?.endsWith(PREBAN_RESTART_NOTE) === true && !incoming.endsWith(PREBAN_RESTART_NOTE)
+  return keepNote ? `${incoming} ${PREBAN_RESTART_NOTE}` : incoming
+}
+
+/** A failed save's reason, shown until dismissed. */
+function SettingsSaveError({
+  error,
+  onDismiss
+}: {
+  error: string
+  onDismiss: () => void
+}): ReactElement {
+  return (
+    <div className="pc-warnbox" role="alert">
+      {error}
+      <button type="button" className="pc-x" aria-label="Dismiss" onClick={onDismiss}>
+        ✕
+      </button>
+    </div>
+  )
 }
 
 /**
@@ -142,6 +203,8 @@ export function SettingsModal({
   onPrebanChange,
   onPrebanToggle,
   onAccountAgeChange,
+  saveError,
+  onDismissSaveError,
   onClose
 }: SettingsModalProps): ReactElement {
   const log = settings.chatLog
@@ -192,6 +255,9 @@ export function SettingsModal({
         settings
       </div>
       <div className="mb">
+        {saveError !== undefined ? (
+          <SettingsSaveError error={saveError} onDismiss={onDismissSaveError} />
+        ) : null}
         <label className="pc-setting">
           <span className="pc-setting-meta">
             <span className="pc-setting-name">message history per chat</span>
@@ -635,7 +701,7 @@ export function SettingsModal({
             <div className="pc-setting-group-title">Developer</div>
             <p className="pc-setting-note">
               Experimental features and debug modes will appear here. Some verbose tracing is still
-              set with environment variables at launch:
+              set with environment variables at launch, in development builds only:
             </p>
             <ul className="pc-setting-flags">
               <li>

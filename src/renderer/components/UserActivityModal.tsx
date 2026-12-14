@@ -6,7 +6,7 @@ import type {
   UserModerationActivity,
   UserProfile
 } from '@shared/model'
-import { isAccountId } from '@shared/accountId'
+import { identityProblem, verifyAuthorIdentity } from '@shared/identity'
 import { atName, monthYear } from '@renderer/format'
 import { Avatar } from '@renderer/components/Avatar'
 import { MessageContextMenu } from '@renderer/components/MessageContextMenu'
@@ -39,32 +39,6 @@ interface UserActivityModalProps {
   /** Jump to a message in the source chat's column (also closes this view). */
   onJump: (channelId: string, messageId?: string) => void
   onClose: () => void
-}
-
-/**
- * Whether the card's account id can be trusted for something kept about it (a note). A Twitch id
- * is vouched for by a live message from it under the same login, or by the platform profile, looked
- * up by that id, carrying the same login; one seen only in third-party history (recent-messages) or
- * on a card opened without messages is not.
- */
-export function identityVerified(
-  platform: Platform,
-  author: Pick<Author, 'name'>,
-  messages: readonly ChatMessage[],
-  profile: Pick<UserProfile, 'handle'> | undefined
-): boolean {
-  if (platform !== 'twitch') {
-    return true
-  }
-  const login = author.name.toLowerCase()
-  if (
-    messages.some(
-      (message) => message.backlog !== true && message.author.name.toLowerCase() === login
-    )
-  ) {
-    return true
-  }
-  return profile?.handle?.toLowerCase() === login
 }
 
 interface ContextMenuState {
@@ -104,6 +78,10 @@ export function UserActivityModal({
   // The chat-log search, run only when a button asks: this chat's logs, or every chat's.
   const history = useUserHistory(platform, author.id, channelId)
   const found = shownResult(history.state)
+  // One check gates everything kept or looked up under this account id: the note, switching
+  // monitoring on, and the search of its logged history.
+  const verification = verifyAuthorIdentity(platform, author, messages, profile)
+  const unverified = identityProblem(verification)
 
   // Show the latest activity on open, and keep following it as new lines arrive while pinned. Also
   // re-pins when the fetched moderation or logged history lands (it grows the list above).
@@ -218,12 +196,15 @@ export function UserActivityModal({
           title={
             monitored
               ? 'Stop highlighting this user’s messages'
-              : isAccountId(platform, author.id)
-                ? 'Highlight all of this user’s messages across columns'
-                : 'This author arrived without an account id, so they can’t be monitored'
+              : (unverified ?? 'Highlight all of this user’s messages across columns')
           }
-          disabled={!monitored && !isAccountId(platform, author.id)}
-          onClick={onToggleMonitor}
+          disabled={!monitored && unverified !== undefined}
+          onClick={() => {
+            // Switching monitoring on needs a verified identity; switching it off never does.
+            if (monitored || unverified === undefined) {
+              onToggleMonitor()
+            }
+          }}
         >
           {monitored ? '👁 stop monitoring' : '👁 monitor'}
         </button>
@@ -232,7 +213,7 @@ export function UserActivityModal({
         platform={platform}
         userId={author.id}
         handle={author.name}
-        verified={identityVerified(platform, author, messages, profile)}
+        verification={verification}
       />
       {modActivity !== undefined && modActivity.counts.length > 0 ? (
         <div className="pc-ua-modcounts">
@@ -251,11 +232,7 @@ export function UserActivityModal({
       ) : null}
       <UserHistoryControls
         history={history}
-        disabledReason={
-          isAccountId(platform, author.id)
-            ? undefined
-            : 'This chatter has no account id, so their logged messages can’t be looked up.'
-        }
+        disabledReason={unverified}
         status={
           found === undefined || history.state.status === 'idle'
             ? undefined

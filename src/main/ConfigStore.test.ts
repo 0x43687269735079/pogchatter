@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -11,19 +20,21 @@ const userData = await vi.hoisted(async () => {
 })
 vi.mock('electron', () => ({ app: { getPath: () => userData } }))
 
-const { ConfigStore, sanitizeAccountAge } = await import('@main/ConfigStore')
+const { ConfigStore, sanitizeAccountAge, writeOrLog } = await import('@main/ConfigStore')
 const CONFIG = join(userData, 'config.json')
+const TEMP = `${CONFIG}.tmp`
+const BACKUP = `${CONFIG}.bad`
+const POSIX = process.platform !== 'win32'
 
+// The write-failure tests leave directories where files go, so each test starts from an empty
+// folder.
 beforeEach(() => {
+  rmSync(userData, { recursive: true, force: true })
   mkdirSync(userData, { recursive: true })
-  if (existsSync(CONFIG)) {
-    rmSync(CONFIG)
-  }
 })
 afterEach(() => {
-  if (existsSync(CONFIG)) {
-    rmSync(CONFIG)
-  }
+  rmSync(userData, { recursive: true, force: true })
+  vi.restoreAllMocks()
 })
 
 const DEFAULTS = {
@@ -55,28 +66,33 @@ const DEFAULTS = {
   alwaysShowModerationPanel: false
 }
 
+// setSettings now answers with a save result (written, or why not) around the settings it holds;
+// the tests below that read the merged settings read them from `.settings`.
 describe('ConfigStore settings', () => {
   it('returns the defaults when no config exists', () => {
     expect(new ConfigStore().settings()).toEqual(DEFAULTS)
   })
 
   it('persists a setting and a fresh instance reads it back', () => {
-    expect(new ConfigStore().setSettings({ devMode: true })).toEqual({ ...DEFAULTS, devMode: true })
+    expect(new ConfigStore().setSettings({ devMode: true })).toEqual({
+      ok: true,
+      settings: { ...DEFAULTS, devMode: true }
+    })
     expect(new ConfigStore().settings()).toEqual({ ...DEFAULTS, devMode: true })
   })
 
   it('clamps the buffer size to the supported range and rounds it', () => {
     const store = new ConfigStore()
-    expect(store.setSettings({ bufferSize: 999999 }).bufferSize).toBe(5000)
-    expect(store.setSettings({ bufferSize: 1 }).bufferSize).toBe(100)
-    expect(store.setSettings({ bufferSize: 750.6 }).bufferSize).toBe(751)
-    expect(store.setSettings({ bufferSize: Number.NaN } as never).bufferSize).toBe(751)
+    expect(store.setSettings({ bufferSize: 999999 }).settings.bufferSize).toBe(5000)
+    expect(store.setSettings({ bufferSize: 1 }).settings.bufferSize).toBe(100)
+    expect(store.setSettings({ bufferSize: 750.6 }).settings.bufferSize).toBe(751)
+    expect(store.setSettings({ bufferSize: Number.NaN } as never).settings.bufferSize).toBe(751)
   })
 
   it('ignores unknown keys and wrong types (renderer cannot inject arbitrary config)', () => {
     const store = new ConfigStore()
-    expect(store.setSettings({ devMode: 'yes', secret: 'x' } as never)).toEqual(DEFAULTS)
-    expect(store.setSettings({ devMode: true })).toEqual({ ...DEFAULTS, devMode: true })
+    expect(store.setSettings({ devMode: 'yes', secret: 'x' } as never).settings).toEqual(DEFAULTS)
+    expect(store.setSettings({ devMode: true }).settings).toEqual({ ...DEFAULTS, devMode: true })
   })
 
   it('accepts the two chat layouts and the active tab id, rejecting anything else', () => {
@@ -84,14 +100,18 @@ describe('ConfigStore settings', () => {
     // Default is the side-by-side layout, with no remembered tab.
     expect(store.settings().layout).toBe('scroll')
     expect(store.settings().activeTabId).toBeUndefined()
-    expect(store.setSettings({ layout: 'tabs' }).layout).toBe('tabs')
-    expect(store.setSettings({ layout: 'scroll' }).layout).toBe('scroll')
+    expect(store.setSettings({ layout: 'tabs' }).settings.layout).toBe('tabs')
+    expect(store.setSettings({ layout: 'scroll' }).settings.layout).toBe('scroll')
     // An unknown value is dropped from the patch, so the prior value is kept (merge semantics).
-    expect(store.setSettings({ layout: 'grid' } as never).layout).toBe('scroll')
-    expect(store.setSettings({ activeTabId: 'youtube:@foo' }).activeTabId).toBe('youtube:@foo')
+    expect(store.setSettings({ layout: 'grid' } as never).settings.layout).toBe('scroll')
+    expect(store.setSettings({ activeTabId: 'youtube:@foo' }).settings.activeTabId).toBe(
+      'youtube:@foo'
+    )
     // Empty / wrong-typed active tab ids are ignored, leaving the last valid one in place.
-    expect(store.setSettings({ activeTabId: '' }).activeTabId).toBe('youtube:@foo')
-    expect(store.setSettings({ activeTabId: 42 } as never).activeTabId).toBe('youtube:@foo')
+    expect(store.setSettings({ activeTabId: '' }).settings.activeTabId).toBe('youtube:@foo')
+    expect(store.setSettings({ activeTabId: 42 } as never).settings.activeTabId).toBe(
+      'youtube:@foo'
+    )
   })
 
   it('keeps only valid highlight rules', () => {
@@ -103,7 +123,7 @@ describe('ConfigStore settings', () => {
         { pattern: 'x', isRegex: false, target: 'nope' }, // bad target → dropped
         'garbage'
       ]
-    } as never)
+    } as never).settings
     expect(result.highlights).toEqual([
       { pattern: 'alice', isRegex: false, target: 'user', sound: true, notify: true },
       { pattern: 'bob', isRegex: false, target: 'user' }
@@ -118,7 +138,7 @@ describe('ConfigStore settings', () => {
         { id: 'm2', label: 'bad members', members: 'nope' }, // members not an array → dropped
         'garbage'
       ]
-    } as never)
+    } as never).settings
     expect(result.monitors).toEqual([
       { id: 'm1', label: 'Watch', members: ['youtube:aaa', 'youtube:bbb'] }
     ])
@@ -134,7 +154,7 @@ describe('ConfigStore settings', () => {
         ],
         notify: true
       }
-    } as never)
+    } as never).settings
     expect(result.moderation).toEqual({
       rules: [{ pattern: 'scam', isRegex: false }],
       sound: true, // missing → default on
@@ -145,7 +165,7 @@ describe('ConfigStore settings', () => {
   it('sanitizes chat-log settings, coercing types', () => {
     const result = new ConfigStore().setSettings({
       chatLog: { enabled: 'yes', directory: 42 }
-    } as never)
+    } as never).settings
     expect(result.chatLog).toEqual({ enabled: false, directory: '' })
   })
 
@@ -283,28 +303,28 @@ describe('ConfigStore channel identity', () => {
 describe('ConfigStore donation settings', () => {
   it('accepts an ISO code, normalises its case, and keeps empty as "follow the system"', () => {
     const store = new ConfigStore()
-    expect(store.setSettings({ baseCurrency: 'gbp' }).baseCurrency).toBe('GBP')
-    expect(store.setSettings({ baseCurrency: '' }).baseCurrency).toBe('')
+    expect(store.setSettings({ baseCurrency: 'gbp' }).settings.baseCurrency).toBe('GBP')
+    expect(store.setSettings({ baseCurrency: '' }).settings.baseCurrency).toBe('')
   })
 
   it('rejects a currency that is not a three-letter code', () => {
     const store = new ConfigStore()
     store.setSettings({ baseCurrency: 'GBP' })
     // A garbage value must never reach the rate request — the previous good value stands.
-    expect(store.setSettings({ baseCurrency: 'pounds' } as never).baseCurrency).toBe('GBP')
-    expect(store.setSettings({ baseCurrency: 42 } as never).baseCurrency).toBe('GBP')
+    expect(store.setSettings({ baseCurrency: 'pounds' } as never).settings.baseCurrency).toBe('GBP')
+    expect(store.setSettings({ baseCurrency: 42 } as never).settings.baseCurrency).toBe('GBP')
   })
 })
 
 describe('ConfigStore spelling and raw-log settings', () => {
   it('accepts a known dialect and rejects anything else, leaving the default in place', () => {
     const store = new ConfigStore()
-    expect(store.setSettings({ spelling: 'fr' } as never).spelling).toBe('en-US')
-    expect(store.setSettings({ spelling: 'en-GB' }).spelling).toBe('en-GB')
+    expect(store.setSettings({ spelling: 'fr' } as never).settings.spelling).toBe('en-US')
+    expect(store.setSettings({ spelling: 'en-GB' }).settings.spelling).toBe('en-GB')
   })
 
   it('sanitizes raw-log settings, coercing types', () => {
-    const result = new ConfigStore().setSettings({ rawLog: { enabled: 'yes' } } as never)
+    const result = new ConfigStore().setSettings({ rawLog: { enabled: 'yes' } } as never).settings
     expect(result.rawLog).toEqual({ enabled: false })
   })
 
@@ -312,34 +332,35 @@ describe('ConfigStore spelling and raw-log settings', () => {
     writeFileSync(CONFIG, JSON.stringify({ channels: [], settings: {} }))
     const store = new ConfigStore()
     expect(store.settings().embedGifs).toBe(true)
-    expect(store.setSettings({ embedGifs: 'no' } as never).embedGifs).toBe(true)
-    expect(store.setSettings({ embedGifs: false }).embedGifs).toBe(false)
+    expect(store.setSettings({ embedGifs: 'no' } as never).settings.embedGifs).toBe(true)
+    expect(store.setSettings({ embedGifs: false }).settings.embedGifs).toBe(false)
   })
 
   it('records chatter stats unless switched off, ignoring a non-boolean', () => {
     const store = new ConfigStore()
     expect(store.settings().chatterStats).toBe(true)
-    expect(store.setSettings({ chatterStats: 'no' } as never).chatterStats).toBe(true)
-    expect(store.setSettings({ chatterStats: false }).chatterStats).toBe(false)
+    expect(store.setSettings({ chatterStats: 'no' } as never).settings.chatterStats).toBe(true)
+    expect(store.setSettings({ chatterStats: false }).settings.chatterStats).toBe(false)
   })
 
   it('keeps the moderation panel to its usual rule unless switched on, ignoring a non-boolean', () => {
     const store = new ConfigStore()
     expect(store.settings().alwaysShowModerationPanel).toBe(false)
     expect(
-      store.setSettings({ alwaysShowModerationPanel: 'yes' } as never).alwaysShowModerationPanel
+      store.setSettings({ alwaysShowModerationPanel: 'yes' } as never).settings
+        .alwaysShowModerationPanel
     ).toBe(false)
-    expect(store.setSettings({ alwaysShowModerationPanel: true }).alwaysShowModerationPanel).toBe(
-      true
-    )
+    expect(
+      store.setSettings({ alwaysShowModerationPanel: true }).settings.alwaysShowModerationPanel
+    ).toBe(true)
   })
 
   it('shows the donations panel unless told otherwise, and keeps its streamer list to distinct keys', () => {
     const store = new ConfigStore()
-    expect(store.setSettings({ donationsPanel: 'no' } as never).donationsPanel).toBe(true)
-    expect(store.setSettings({ donationsPanel: false }).donationsPanel).toBe(false)
+    expect(store.setSettings({ donationsPanel: 'no' } as never).settings.donationsPanel).toBe(true)
+    expect(store.setSettings({ donationsPanel: false }).settings.donationsPanel).toBe(false)
     expect(
-      store.setSettings({ donationStreamers: ['some_one', 'someone', 7, ''] } as never)
+      store.setSettings({ donationStreamers: ['some_one', 'someone', 7, ''] } as never).settings
         .donationStreamers
     ).toEqual(['someone'])
   })
@@ -353,23 +374,41 @@ describe('ConfigStore spelling and raw-log settings', () => {
 })
 
 describe('sanitizeAccountAge', () => {
-  // The earlier rule-list shape did nothing when its list was empty; switched on with an empty
-  // list it must not wake up as 7-day flagging.
-  it('keeps an earlier rule-list setting off unless it had rules', () => {
-    expect(sanitizeAccountAge({ enabled: true, dryRun: true, rules: [] })).toEqual({
-      enabled: false,
-      underDays: 7
-    })
-    expect(
-      sanitizeAccountAge({ enabled: true, rules: [{ underDays: 1, action: 'ban' }] })?.enabled
-    ).toBe(true)
+  // The earlier shape listed rules (with their own thresholds, actions and a dry run) instead of
+  // one threshold. A list with rules used to stay switched on, as 7-day flagging its owner never
+  // chose; no setting of that shape switches lookups on now, with rules or without.
+  it('turns every earlier rule-list setting into flagging off at the default threshold', () => {
+    for (const earlier of [
+      { enabled: true, dryRun: true, rules: [] },
+      { enabled: true, rules: [{ underDays: 1, action: 'ban' }] },
+      { enabled: true, dryRun: false, rules: [{ underDays: 1, action: { kind: 'ban' } }] },
+      { enabled: true, rules: 'all' }
+    ]) {
+      expect(sanitizeAccountAge(earlier)).toEqual({ enabled: false, underDays: 7 })
+    }
   })
 
   it('is off unless explicitly on, with the default threshold', () => {
     expect(sanitizeAccountAge({})).toEqual({ enabled: false, underDays: 7 })
     expect(sanitizeAccountAge({ enabled: 'yes' })).toEqual({ enabled: false, underDays: 7 })
-    expect(sanitizeAccountAge(null)).toBeUndefined()
-    expect(sanitizeAccountAge('x')).toBeUndefined()
+  })
+
+  // `null` and a string used to count as "no setting", which left whatever was set before in
+  // place; a value that is there but isn't these settings is now flagging off.
+  it('reads anything that is not these settings as off; a missing value as nothing', () => {
+    for (const malformed of [null, 'x', 7, true, [], [{ enabled: true, underDays: 3 }]]) {
+      expect(sanitizeAccountAge(malformed)).toEqual({ enabled: false, underDays: 7 })
+    }
+    expect(sanitizeAccountAge(undefined)).toBeUndefined()
+  })
+
+  it('keeps the setting when a save leaves it out; a malformed one switches it off', () => {
+    const store = new ConfigStore()
+    store.setSettings({ accountAge: { enabled: true, underDays: 3 } })
+    store.setSettings({ devMode: true })
+    expect(store.settings().accountAge).toEqual({ enabled: true, underDays: 3 })
+    store.setSettings({ accountAge: [] as never })
+    expect(store.settings().accountAge).toEqual({ enabled: false, underDays: 7 })
   })
 
   it('keeps a whole number of days in 1–365 and replaces anything else with the default', () => {
@@ -383,14 +422,10 @@ describe('sanitizeAccountAge', () => {
     }
   })
 
-  it('drops fields from the old rule-list shape', () => {
+  it('keeps a setting that has a threshold, dropping fields it does not know', () => {
     expect(
-      sanitizeAccountAge({
-        enabled: true,
-        dryRun: false,
-        rules: [{ underDays: 1, action: { kind: 'ban' } }]
-      })
-    ).toEqual({ enabled: true, underDays: 7 })
+      sanitizeAccountAge({ enabled: true, underDays: 3, dryRun: false, rules: [], extra: 1 })
+    ).toEqual({ enabled: true, underDays: 3 })
   })
 
   it('is persisted and restored with the settings', () => {
@@ -415,9 +450,355 @@ describe('ConfigStore — monitored users', () => {
         { platform: 'youtube', userId: 'name:Another', addedAt: 4 }
       ]
     })
-    expect(next.monitoredUsers.map((user) => user.userId)).toEqual([
+    expect(next.settings.monitoredUsers.map((user) => user.userId)).toEqual([
       'name:Some Viewer',
       '123456789'
     ])
+  })
+
+  type Stored = { platform: string; userId: string; addedAt: number; handle?: string }
+  function loaded(monitoredUsers: Stored[]): Stored[] {
+    writeFileSync(CONFIG, JSON.stringify({ channels: [], settings: { monitoredUsers } }))
+    return new ConfigStore().settings().monitoredUsers
+  }
+  const ACCOUNT = 'UCviewer000000000000001a'
+
+  it('loads a YouTube user saved under a bare name under their `name:` key', () => {
+    expect(
+      loaded([
+        { platform: 'youtube', userId: 'Some Viewer', addedAt: 1, handle: '@someviewer' },
+        { platform: 'youtube', userId: ACCOUNT, addedAt: 2 },
+        { platform: 'twitch', userId: 'somelogin', addedAt: 3 },
+        { platform: 'twitch', userId: '123456789', addedAt: 4 }
+      ])
+    ).toEqual([
+      { platform: 'youtube', userId: 'name:Some Viewer', addedAt: 1, handle: '@someviewer' },
+      { platform: 'youtube', userId: ACCOUNT, addedAt: 2 },
+      { platform: 'twitch', userId: 'somelogin', addedAt: 3 },
+      { platform: 'twitch', userId: '123456789', addedAt: 4 }
+    ])
+  })
+
+  it('loads two entries for one user as the one added first, in any stored order', () => {
+    const bare = { platform: 'youtube', userId: 'Some Viewer', addedAt: 7, handle: 'later' }
+    const named = { platform: 'youtube', userId: 'name:Some Viewer', addedAt: 3, handle: 'first' }
+    const other = { platform: 'youtube', userId: ACCOUNT, addedAt: 5 }
+    const repeat = { ...other, addedAt: 9 }
+    for (const stored of [
+      [bare, named, other, repeat],
+      [repeat, other, named, bare],
+      [named, repeat, bare, other]
+    ]) {
+      const users = loaded(stored)
+      expect(users).toHaveLength(2)
+      expect(users).toEqual(expect.arrayContaining([named, other]))
+    }
+  })
+
+  it('at the same add time keeps the same entry in any stored order', () => {
+    const plain = { platform: 'youtube', userId: 'Some Viewer', addedAt: 3 }
+    const handled = { platform: 'youtube', userId: 'name:Some Viewer', addedAt: 3, handle: '@sv' }
+    expect(loaded([plain, handled])).toEqual([handled])
+    expect(loaded([handled, plain])).toEqual([handled])
+  })
+
+  it('a bare-name monitor loaded under its key is saved under it, and stays removable', () => {
+    loaded([{ platform: 'youtube', userId: 'Some Viewer', addedAt: 1 }])
+    const store = new ConfigStore()
+    const kept = store.settings().monitoredUsers
+    // A save that echoes the list back (as any settings change does) keeps it, once.
+    expect(store.setSettings({ monitoredUsers: kept }).settings.monitoredUsers).toEqual([
+      { platform: 'youtube', userId: 'name:Some Viewer', addedAt: 1 }
+    ])
+    expect(store.setSettings({ monitoredUsers: [] }).settings.monitoredUsers).toEqual([])
+    expect(new ConfigStore().settings().monitoredUsers).toEqual([])
+  })
+
+  it('a bare YouTube name is no way to add a new monitor', () => {
+    const next = new ConfigStore().setSettings({
+      monitoredUsers: [
+        { platform: 'youtube', userId: 'Some Viewer', addedAt: 1 },
+        { platform: 'youtube', userId: 'name:Some Viewer', addedAt: 2 }
+      ]
+    })
+    expect(next.settings.monitoredUsers).toEqual([])
+  })
+})
+
+const CHANNEL = { platform: 'twitch' as const, target: 'somechannel', id: 'twitch:somechannel' }
+const OTHER = { platform: 'twitch' as const, target: 'otherchannel', id: 'twitch:otherchannel' }
+const LIVE_PREBAN = {
+  enabled: true,
+  dryRun: false,
+  rules: [{ pattern: 'spammer', isRegex: false }]
+}
+
+/** Make every later write fail: the temp path is a directory, which a save can't replace. */
+function breakWrites(): void {
+  mkdirSync(TEMP)
+}
+
+/** Make every later rename fail after the temp file is written: the config is a directory. */
+function breakRenames(): void {
+  mkdirSync(join(CONFIG, 'occupied'), { recursive: true })
+}
+
+function silenceErrors(): void {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+}
+
+describe('ConfigStore saves to disk before memory', () => {
+  it('holds exactly what a fresh load reads after every successful save', () => {
+    const store = new ConfigStore()
+    const patches = [
+      { devMode: true },
+      { bufferSize: 750.6, fontSize: 99 },
+      { highlights: [{ pattern: 'x', isRegex: false, target: 'nope' }] },
+      { layout: 'tabs', activeTabId: 'youtube:@foo' },
+      { accountAge: { enabled: true, underDays: 3 } },
+      { preban: LIVE_PREBAN },
+      { monitoredUsers: [{ platform: 'twitch', userId: 'Unknown', addedAt: 1 }] }
+    ]
+    for (const patch of patches) {
+      const result = store.setSettings(patch as never)
+      const fresh = new ConfigStore().settings()
+      expect(result).toEqual({ ok: true, settings: fresh })
+      expect(store.settings()).toEqual(fresh)
+    }
+  })
+
+  it('on a failed write answers with the error and the last saved settings, unchanged', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ fontSize: 15 })
+    const store = new ConfigStore()
+    breakWrites()
+    const result = store.setSettings({ devMode: true, fontSize: 14 })
+    const saved = { ...DEFAULTS, fontSize: 15 }
+    expect(result).toEqual({ ok: false, error: expect.any(String), settings: saved })
+    expect(store.settings()).toEqual(saved)
+    expect(new ConfigStore().settings()).toEqual(saved)
+  })
+
+  it('names the error code but never the file path in the error the renderer sees', () => {
+    silenceErrors()
+    const store = new ConfigStore()
+    breakRenames()
+    const result = store.setSettings({ devMode: true })
+    expect(result.ok).toBe(false)
+    const error = result.ok ? '' : result.error
+    expect(error).toMatch(/^Couldn't write the settings file \([A-Z0-9_]+\); /u)
+    expect(error).toContain('the last saved settings are back')
+    expect(error).not.toContain(userData)
+    expect(error).not.toContain('config.json')
+  })
+
+  it('removes its temp file when the rename fails', () => {
+    silenceErrors()
+    const store = new ConfigStore()
+    breakRenames()
+    store.setSettings({ devMode: true })
+    expect(existsSync(TEMP)).toBe(false)
+  })
+
+  it('a later successful save does not carry an earlier change whose own save failed', () => {
+    silenceErrors()
+    const store = new ConfigStore()
+    breakWrites()
+    store.setSettings({ devMode: true })
+    rmSync(TEMP, { recursive: true })
+    expect(store.setSettings({ fontSize: 16 })).toEqual({
+      ok: true,
+      settings: { ...DEFAULTS, fontSize: 16 }
+    })
+    expect(new ConfigStore().settings()).toEqual({ ...DEFAULTS, fontSize: 16 })
+  })
+})
+
+describe('ConfigStore pre-ban switch-off when the save fails', () => {
+  for (const [label, wanted] of [
+    ['disabled', { ...LIVE_PREBAN, enabled: false }],
+    ['dry run', { ...LIVE_PREBAN, dryRun: true }]
+  ] as const) {
+    it(`keeps pre-ban switched off (${label}) in memory and says a restart may undo it`, () => {
+      silenceErrors()
+      new ConfigStore().setSettings({ preban: LIVE_PREBAN })
+      const store = new ConfigStore()
+      breakWrites()
+      const result = store.setSettings({ preban: wanted, devMode: true })
+      const suspended = { ...DEFAULTS, preban: wanted }
+      expect(result).toEqual({
+        ok: false,
+        error: expect.stringContaining('a restart may turn it back on'),
+        settings: suspended
+      })
+      expect(store.settings()).toEqual(suspended)
+      expect(new ConfigStore().settings().preban).toEqual(LIVE_PREBAN)
+    })
+  }
+
+  it('applies only the switch-off from a failed save, not its rule changes', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ preban: LIVE_PREBAN })
+    const store = new ConfigStore()
+    breakWrites()
+    store.setSettings({ preban: { enabled: false, dryRun: false, rules: [] } })
+    expect(store.settings().preban).toEqual({ ...LIVE_PREBAN, enabled: false })
+  })
+
+  it('never switches pre-ban on, or out of dry run, from a failed save', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ preban: { ...LIVE_PREBAN, enabled: false, dryRun: true } })
+    const store = new ConfigStore()
+    breakWrites()
+    const result = store.setSettings({ preban: LIVE_PREBAN })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.error).not.toContain('restart')
+    expect(store.settings().preban).toEqual({ ...LIVE_PREBAN, enabled: false, dryRun: true })
+  })
+
+  it('a failed save that leaves pre-ban as it was says nothing about a restart', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ preban: LIVE_PREBAN })
+    const store = new ConfigStore()
+    breakWrites()
+    const result = store.setSettings({ preban: LIVE_PREBAN, devMode: true })
+    expect(result.ok ? '' : result.error).not.toContain('restart')
+    expect(store.settings()).toEqual(new ConfigStore().settings())
+  })
+
+  // Pre-ban that wasn't acting for real has nothing to stop: memory stays equal to the file.
+  for (const [label, before, wanted] of [
+    [
+      'off, then dry run',
+      { ...LIVE_PREBAN, enabled: false },
+      { ...LIVE_PREBAN, enabled: false, dryRun: true }
+    ],
+    [
+      'dry run, then off',
+      { ...LIVE_PREBAN, dryRun: true },
+      { ...LIVE_PREBAN, enabled: false, dryRun: true }
+    ]
+  ] as const) {
+    it(`a failed save of pre-ban that was not live (${label}) changes nothing`, () => {
+      silenceErrors()
+      new ConfigStore().setSettings({ preban: before })
+      const store = new ConfigStore()
+      breakWrites()
+      const result = store.setSettings({ preban: wanted })
+      expect(result.ok ? '' : result.error).not.toContain('restart')
+      expect(store.settings().preban).toEqual(before)
+      expect(store.settings()).toEqual(new ConfigStore().settings())
+    })
+  }
+})
+
+describe('ConfigStore channel and visitor-data writes', () => {
+  it('throws on a failed write and keeps the channels and visitor data as saved', () => {
+    silenceErrors()
+    const seed = new ConfigStore()
+    seed.addChannel(CHANNEL)
+    seed.setVisitorData('visitor-token')
+    const store = new ConfigStore()
+    breakWrites()
+    expect(() => store.addChannel(OTHER)).toThrow(/^Couldn't write the settings file/u)
+    expect(() => store.updateChannel(CHANNEL.id, { streamerKey: 'somechannel' })).toThrow()
+    expect(() => store.removeChannel(CHANNEL.id)).toThrow()
+    expect(() => store.setVisitorData('other-token')).toThrow()
+    expect(store.channels()).toEqual([CHANNEL])
+    expect(store.visitorData()).toBe('visitor-token')
+    const fresh = new ConfigStore()
+    expect(fresh.channels()).toEqual(store.channels())
+    expect(fresh.visitorData()).toBe('visitor-token')
+  })
+
+  it('a later save does not carry a channel change whose own save failed', () => {
+    silenceErrors()
+    const store = new ConfigStore()
+    breakWrites()
+    expect(() => store.addChannel(OTHER)).toThrow()
+    rmSync(TEMP, { recursive: true })
+    store.setSettings({ devMode: true })
+    expect(new ConfigStore().channels()).toEqual([])
+  })
+})
+
+// The composition root's channel add/remove, identity callback and visitor-data capture run their
+// writes through writeOrLog, so a failed write is logged there and never escapes to the caller.
+describe('writeOrLog', () => {
+  it('logs a failed write with its operation and error code, and lets the caller carry on', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const store = new ConfigStore()
+    store.setSettings({ preban: LIVE_PREBAN })
+    breakWrites()
+    errors.mockClear()
+    let after = false
+    expect(() => {
+      writeOrLog(`add channel ${OTHER.id}`, () => {
+        store.addChannel(OTHER)
+      })
+      writeOrLog(`streamer key for ${OTHER.id}`, () => {
+        store.updateChannel(OTHER.id, { streamerKey: 'otherchannel' })
+      })
+      after = true
+    }).not.toThrow()
+    expect(after).toBe(true)
+    expect(store.channels()).toEqual([])
+    // One line for the one failed write (the streamer key of a channel that isn't stored writes
+    // nothing), with no path and no settings anywhere in what was logged.
+    const logged = errors.mock.calls.map((call) => call.map(String).join(' '))
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toMatch(
+      /^Config not saved \(add channel twitch:otherchannel\): .*\([A-Z0-9_]+\)$/u
+    )
+    expect(logged[0]).not.toContain(userData)
+    expect(logged[0]).not.toContain('spammer')
+  })
+
+  it('a failed settings save logs one line, without the file path', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const store = new ConfigStore()
+    breakWrites()
+    store.setSettings({ devMode: true })
+    expect(errors).toHaveBeenCalledOnce()
+    expect(errors.mock.calls.flat().map(String).join(' ')).not.toContain(userData)
+  })
+
+  it('writes and logs nothing when the write succeeds', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const store = new ConfigStore()
+    writeOrLog(`add channel ${CHANNEL.id}`, () => {
+      store.addChannel(CHANNEL)
+    })
+    expect(new ConfigStore().channels()).toEqual([CHANNEL])
+    expect(errors).not.toHaveBeenCalled()
+  })
+})
+
+describe.skipIf(!POSIX)('ConfigStore file modes on POSIX', () => {
+  const modeOf = (path: string): number => statSync(path).mode & 0o777
+
+  it('writes config.json private (0600), even over a world-readable file', () => {
+    writeFileSync(CONFIG, JSON.stringify({ channels: [], settings: {} }))
+    chmodSync(CONFIG, 0o644)
+    new ConfigStore().setSettings({ devMode: true })
+    expect(modeOf(CONFIG)).toBe(0o600)
+  })
+
+  it('replaces a stale temp file instead of reusing its mode', () => {
+    writeFileSync(TEMP, 'half-written junk')
+    chmodSync(TEMP, 0o644)
+    new ConfigStore().addChannel(CHANNEL)
+    expect(modeOf(CONFIG)).toBe(0o600)
+    expect(readdirSync(userData)).toEqual(['config.json'])
+  })
+
+  it('backs up a corrupt config private (0600), replacing an older world-readable copy', () => {
+    writeFileSync(BACKUP, 'older corrupt bytes')
+    chmodSync(BACKUP, 0o644)
+    writeFileSync(CONFIG, '{ not json')
+    chmodSync(CONFIG, 0o644)
+    new ConfigStore()
+    expect(readFileSync(BACKUP, 'utf8')).toBe('{ not json')
+    expect(modeOf(BACKUP)).toBe(0o600)
   })
 })

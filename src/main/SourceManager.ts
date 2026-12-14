@@ -12,7 +12,7 @@ import type {
 } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
 import { legacyStreamerKey } from '@shared/streamerKey'
-import type { ChatSource, CurrentStream } from '@main/sources/ChatSource'
+import type { ChatSource, CurrentStream, UnattendedBanResult } from '@main/sources/ChatSource'
 import { channelId } from '@main/sources/channelId'
 import type { JoinedTextResult } from '@main/accountAge/ageEvidence'
 
@@ -22,11 +22,75 @@ export interface EmoteScope {
   channelId: string
 }
 
-/** Owns the set of active chat sources and fans their events out to one sink. */
+/**
+ * How long a source's lifecycle queue waits for one `connect()` or `disconnect()` before it moves
+ * on without it. A YouTube connect is the anonymous client, the video resolution, `getInfo` and
+ * the page snapshot (6 s at most per fetch), so a healthy one ends well inside this.
+ */
+const LIFECYCLE_BOUND_MS = 30_000
+
+/** How a bounded lifecycle call ended. */
+type Outcome = { kind: 'done' } | { kind: 'failed'; error: unknown } | { kind: 'timed-out' }
+
+/**
+ * `work`'s outcome, or `timed-out` once `ms` have passed. Never rejects. The timeout does not
+ * stop the work: its late outcome is ignored here (a late rejection does not go unhandled).
+ */
+function within(work: Promise<void>, ms: number): Promise<Outcome> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ kind: 'timed-out' })
+    }, ms)
+    timer.unref()
+    work.then(
+      () => {
+        clearTimeout(timer)
+        resolve({ kind: 'done' })
+      },
+      (error: unknown) => {
+        clearTimeout(timer)
+        resolve({ kind: 'failed', error })
+      }
+    )
+  })
+}
+
+/**
+ * Owns the set of active chat sources and fans their events out to one sink.
+ *
+ * Source lifecycles:
+ * - Each source has its own queue. A `connect()` starts only once the connect before it and every
+ *   `disconnect()` asked of that source have settled, or have run past
+ *   {@link LIFECYCLE_BOUND_MS}; one source's stalled step never delays another source.
+ * - A stop is never queued: a reconnect or a removal calls `disconnect()` at once, also over a
+ *   connect still in flight, because that is what cancels it. {@link reconnectByPlatform} and
+ *   {@link reconnectAll} stop every affected source before the call returns and before any of
+ *   them connects again, so none keeps reading with the old session while another is slow.
+ * - At most one reconnect waits per source: asking again while it waits joins it.
+ * - Once a removal has been asked for, the source is not connected again (unless the removal
+ *   fails).
+ * - A connect that fails, or has not settled within the bound, is shown as an error on its column
+ *   unless the source was stopped, connected again or removed meanwhile. The bound is per step,
+ *   so a reconnect can take three of them (90 s) before it is given up on: waiting for a stalled
+ *   earlier connect, then for the stop, then for its own connect.
+ */
 export class SourceManager {
   readonly #sources = new Map<string, ChatSource>()
   readonly #labels = new Map<string, string>()
   readonly #detachers = new Map<string, () => void>()
+  /** Per source, the last lifecycle step queued; absent while the queue is idle. */
+  readonly #queueTails = new WeakMap<ChatSource, Promise<void>>()
+  /** Per source, the reconnect that is waiting for its turn (its connect has not started). */
+  readonly #reconnectsWaiting = new WeakMap<ChatSource, Promise<void>>()
+  /** Per source, the latest `disconnect()` asked of it, bounded. */
+  readonly #stops = new WeakMap<ChatSource, Promise<Outcome>>()
+  /**
+   * Per source, a count of its stops and connects: a connect's failure or timeout is still its
+   * own while the count is unchanged.
+   */
+  readonly #lifecycleSeq = new WeakMap<ChatSource, number>()
+  /** Sources whose removal has been asked for and has not failed: never connected again. */
+  readonly #removing = new WeakSet<ChatSource>()
   readonly #onEvent: (event: ChatEvent) => void
   readonly #onDuplicate: (channelId: string) => void
   readonly #onScopeReleased: (scope: EmoteScope) => void
@@ -113,20 +177,90 @@ export class SourceManager {
     this.#onEvent({ kind: 'channels', channels: this.list() })
     // Connect in the background: a slow handshake (or a stalled debug proxy) must not
     // block add() and thus startup restore or the add-channel form. Failures surface as status.
-    void source.connect().catch((error: unknown) => {
-      // The source may have been removed (and the id possibly re-added with a new source)
-      // while connect was pending; don't report a stale failure against the current channel.
-      if (this.#sources.get(source.id) !== source) {
-        return
+    void this.#enqueue(source, () => this.#connect(source, 'Failed to connect'))
+  }
+
+  /**
+   * Run `step` for `source` after the steps already queued for it: at once when there are none.
+   * `step` must not reject.
+   */
+  #enqueue(source: ChatSource, step: () => Promise<void>): Promise<void> {
+    const previous = this.#queueTails.get(source)
+    const run = previous === undefined ? step() : previous.then(step)
+    const tail = run.finally(() => {
+      if (this.#queueTails.get(source) === tail) {
+        this.#queueTails.delete(source)
       }
-      this.#onEvent({
-        kind: 'status',
-        channelId: source.id,
-        status: {
-          state: 'error',
-          message: error instanceof Error ? error.message : 'Failed to connect'
-        }
-      })
+    })
+    this.#queueTails.set(source, tail)
+    return tail
+  }
+
+  /** Count one more stop or connect of `source`; returns the new count. */
+  #nextLifecycle(source: ChatSource): number {
+    const seq = (this.#lifecycleSeq.get(source) ?? 0) + 1
+    this.#lifecycleSeq.set(source, seq)
+    return seq
+  }
+
+  /**
+   * Connect `source` and wait for it, at most {@link LIFECYCLE_BOUND_MS}. Never rejects: a
+   * failure (also one that arrives after the bound) and reaching the bound are each shown on the
+   * column if this connect is still the source's latest lifecycle step. A connect that comes up
+   * after the bound replaces the error with the source's own status.
+   */
+  async #connect(source: ChatSource, fallbackMessage: string): Promise<void> {
+    const seq = this.#nextLifecycle(source)
+    const connecting = (async () => source.connect())().catch((error: unknown) => {
+      if (this.#lifecycleSeq.get(source) === seq) {
+        this.#reportFailure(source, error, fallbackMessage)
+      }
+    })
+    const outcome = await within(connecting, LIFECYCLE_BOUND_MS)
+    if (outcome.kind === 'timed-out' && this.#lifecycleSeq.get(source) === seq) {
+      this.#reportFailure(source, new Error('Connecting timed out'), fallbackMessage)
+    }
+  }
+
+  /**
+   * Call `source.disconnect()` now, whatever is queued or in flight for it, and remember it as
+   * the source's latest stop. The returned outcome is bounded and never rejects.
+   */
+  #stop(source: ChatSource): Promise<Outcome> {
+    this.#nextLifecycle(source)
+    const stopping = within((async () => source.disconnect())(), LIFECYCLE_BOUND_MS)
+    this.#stops.set(source, stopping)
+    return stopping
+  }
+
+  /** The outcome of the latest stop asked of `source`, including one asked while waiting. */
+  async #latestStop(source: ChatSource): Promise<Outcome> {
+    for (;;) {
+      const stopping = this.#stops.get(source)
+      if (stopping === undefined) {
+        return { kind: 'done' }
+      }
+      const outcome = await stopping
+      if (this.#stops.get(source) === stopping) {
+        return outcome
+      }
+    }
+  }
+
+  /** Show a lifecycle failure on the source's column, unless the source is no longer registered. */
+  #reportFailure(source: ChatSource, error: unknown, fallbackMessage: string): void {
+    // The source may have been removed (and the id possibly re-added with a new source)
+    // meanwhile; don't report a stale failure against the current channel.
+    if (this.#sources.get(source.id) !== source) {
+      return
+    }
+    this.#onEvent({
+      kind: 'status',
+      channelId: source.id,
+      status: {
+        state: 'error',
+        message: error instanceof Error ? error.message : fallbackMessage
+      }
     })
   }
 
@@ -250,14 +384,30 @@ export class SourceManager {
     }
   }
 
-  /** Disconnect and remove a single source, then tell the renderer the new channel list. */
+  /**
+   * Disconnect and remove a single source, then tell the renderer the new channel list. The source
+   * is stopped at once and never connected again, whatever was queued for it; a `disconnect()`
+   * that does not settle within {@link LIFECYCLE_BOUND_MS} is not waited for. Rejects, leaving the
+   * source registered, when its `disconnect()` fails.
+   */
   async remove(sourceId: string): Promise<void> {
     const source = this.#sources.get(sourceId)
     if (source === undefined) {
       return
     }
     const scope = source.emoteScope?.()
-    await source.disconnect()
+    // From here on no reconnect connects this source, also one asked for while this stop is out.
+    this.#removing.add(source)
+    const stopped = await this.#stop(source)
+    if (stopped.kind === 'failed') {
+      this.#removing.delete(source)
+      throw stopped.error
+    }
+    if (this.#sources.get(sourceId) !== source) {
+      // Another removal of this source (or a dispose) finished while this one waited; the id may
+      // already belong to a new source.
+      return
+    }
     this.#detachers.get(sourceId)?.()
     this.#detachers.delete(sourceId)
     this.#sources.delete(sourceId)
@@ -290,9 +440,13 @@ export class SourceManager {
     }
   }
 
-  /** Disconnect and reconnect every source of a platform (e.g. after Twitch login/logout). */
-  async reconnectByPlatform(platform: Platform): Promise<void> {
-    await this.#reconnectSources(
+  /**
+   * Disconnect and reconnect every source of a platform (after a login, logout or channel
+   * switch). Every one of them is stopped before this returns; each then connects on its own.
+   * Resolves once every reconnect has settled or run past its bound.
+   */
+  reconnectByPlatform(platform: Platform): Promise<void> {
+    return this.#reconnectSources(
       [...this.#sources.values()].filter((source) => source.platform === platform)
     )
   }
@@ -301,36 +455,44 @@ export class SourceManager {
    * Reconnect every registered source — the wake/watchdog recovery path (see {@link KeepAlive}). After
    * a sleep, both connectors' sockets are half-open and silently dead, so reconnecting discards them.
    */
-  async reconnectAll(): Promise<void> {
-    await this.#reconnectSources([...this.#sources.values()])
+  reconnectAll(): Promise<void> {
+    return this.#reconnectSources([...this.#sources.values()])
   }
 
-  async #reconnectSources(sources: ChatSource[]): Promise<void> {
-    for (const source of sources) {
-      try {
-        await source.disconnect()
-        // The source may have been removed (remove() awaits its own disconnect) while this one was
-        // disconnecting — don't reconnect a channel the user closed and leak its connection.
-        if (this.#sources.get(source.id) !== source) {
-          continue
-        }
-        await source.connect()
-      } catch (error) {
-        // One channel's failed handshake must not abandon the rest of the reconnects; surface the
-        // failure on that column (unless it was removed meanwhile).
-        if (this.#sources.get(source.id) !== source) {
-          continue
-        }
-        this.#onEvent({
-          kind: 'status',
-          channelId: source.id,
-          status: {
-            state: 'error',
-            message: error instanceof Error ? error.message : 'Failed to reconnect'
-          }
-        })
-      }
+  #reconnectSources(sources: ChatSource[]): Promise<void> {
+    // Stop them all first, in this turn: #reconnect calls disconnect() before anything is awaited.
+    const reconnects = sources.map((source) => this.#reconnect(source))
+    return Promise.all(reconnects).then(() => undefined)
+  }
+
+  /**
+   * Stop `source` now and connect it again when its turn comes. While a reconnect is already
+   * waiting for its turn this one joins it: the connect it leads to starts after this stop too.
+   * One source's failure is shown on its column and never abandons the others.
+   */
+  #reconnect(source: ChatSource): Promise<void> {
+    void this.#stop(source)
+    const waiting = this.#reconnectsWaiting.get(source)
+    if (waiting !== undefined) {
+      return waiting
     }
+    const reconnect = this.#enqueue(source, async () => {
+      const stopped = await this.#latestStop(source)
+      this.#reconnectsWaiting.delete(source)
+      // Removed meanwhile, or being removed (its removal may still be waiting for an earlier stop
+      // than the one this waited for): don't reconnect a channel the user closed and leak its
+      // connection.
+      if (this.#sources.get(source.id) !== source || this.#removing.has(source)) {
+        return
+      }
+      if (stopped.kind === 'failed') {
+        this.#reportFailure(source, stopped.error, 'Failed to reconnect')
+        return
+      }
+      await this.#connect(source, 'Failed to reconnect')
+    })
+    this.#reconnectsWaiting.set(source, reconnect)
+    return reconnect
   }
 
   async send(channelId: string, text: string, reply?: SendReply): Promise<void> {
@@ -357,6 +519,23 @@ export class SourceManager {
       throw new Error('No chat actions available for this channel')
     }
     await source.runMessageAction(menuToken, actionId, timeoutSeconds)
+  }
+
+  /**
+   * Ban a message's author with nobody confirming it (pre-ban); see
+   * {@link ChatSource.runUnattendedBan}. Only a source's own strict path is used; a source without
+   * one is refused on every platform: the manual action path is never used unattended.
+   */
+  async runUnattendedBan(
+    channelId: string,
+    menuToken: string,
+    proceed: () => boolean
+  ): Promise<UnattendedBanResult> {
+    const source = this.#sources.get(channelId)
+    if (source?.runUnattendedBan === undefined) {
+      throw new Error('No unattended ban available for this channel')
+    }
+    return source.runUnattendedBan(menuToken, proceed)
   }
 
   async runHeldAction(channelId: string, token: string): Promise<void> {

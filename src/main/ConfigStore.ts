@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 import {
@@ -18,10 +18,13 @@ import {
   type MonitoredUser,
   type MonitorView,
   type Platform,
+  PREBAN_RESTART_NOTE,
   type PrebanSettings,
-  type RawLogSettings
+  type RawLogSettings,
+  type SettingsSaveResult
 } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
+import { canonicalAuthorId } from '@shared/identity'
 import { MAX_PATTERN_LENGTH } from '@shared/patternMatch'
 import { normaliseStreamerKey } from '@shared/streamerKey'
 import { channelId, isPlatform } from '@main/sources/channelId'
@@ -176,7 +179,11 @@ export function sanitizeBanRule(value: unknown): BanRule | undefined {
   return rule
 }
 
-/** One monitored user from untrusted JSON, or undefined if it isn't a valid entry. */
+/**
+ * One monitored user from untrusted JSON, or undefined if it isn't a valid entry. A YouTube user
+ * saved under a bare name by an earlier build comes back under the `name:` key their lines carry
+ * today, so the entry keeps highlighting them and can still be removed.
+ */
 function sanitizeMonitoredUser(value: unknown): MonitoredUser | undefined {
   if (typeof value !== 'object' || value === null) {
     return undefined
@@ -188,7 +195,7 @@ function sanitizeMonitoredUser(value: unknown): MonitoredUser | undefined {
   }
   const entry: MonitoredUser = {
     platform: input['platform'],
-    userId,
+    userId: canonicalAuthorId(input['platform'], userId),
     addedAt:
       typeof input['addedAt'] === 'number' && Number.isFinite(input['addedAt'])
         ? input['addedAt']
@@ -198,6 +205,33 @@ function sanitizeMonitoredUser(value: unknown): MonitoredUser | undefined {
     entry.handle = input['handle']
   }
   return entry
+}
+
+/**
+ * The valid monitored users of a stored or submitted list, one per account. Two entries for the
+ * same user (a bare name and its `name:` form, or a plain repeat) become the one added first, in
+ * the place of the first of them; which survives does not depend on their order in the list.
+ */
+function sanitizeMonitoredUsers(values: readonly unknown[]): MonitoredUser[] {
+  const byKey = new Map<string, MonitoredUser>()
+  for (const value of values) {
+    const user = sanitizeMonitoredUser(value)
+    if (user === undefined) {
+      continue
+    }
+    const key = `${user.platform}:${user.userId}`
+    const kept = byKey.get(key)
+    byKey.set(key, kept === undefined ? user : firstAdded(kept, user))
+  }
+  return [...byKey.values()]
+}
+
+/** Of two entries for one user, the one added first; at the same time, the one with a handle. */
+function firstAdded(a: MonitoredUser, b: MonitoredUser): MonitoredUser {
+  if (a.addedAt !== b.addedAt) {
+    return a.addedAt < b.addedAt ? a : b
+  }
+  return (b.handle ?? '') > (a.handle ?? '') ? b : a
 }
 
 /** Pre-ban settings from untrusted JSON, or undefined if not a valid object. */
@@ -215,25 +249,30 @@ function sanitizePreban(value: unknown): PrebanSettings | undefined {
 }
 
 /**
- * Account-age settings from untrusted JSON, or undefined if not a valid object. Off unless
- * explicitly on; a threshold that isn't a whole number of days in 1–365 becomes the default.
+ * Account-age settings from untrusted JSON; undefined only when there is no value at all (the key
+ * is absent, so nothing is to change). Off unless explicitly on; a threshold that isn't a whole
+ * number of days in 1–365 becomes the default. Anything that isn't these settings — not an
+ * object, an array, or the earlier shape that listed rules instead of a threshold — is flagging
+ * off at the default threshold: it never switches lookups on.
  */
 export function sanitizeAccountAge(value: unknown): AccountAgeSettings | undefined {
-  if (typeof value !== 'object' || value === null) {
+  if (value === undefined) {
     return undefined
   }
+  const off: AccountAgeSettings = { enabled: false, underDays: DEFAULT_AGE_DAYS }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return off
+  }
   const input = value as Record<string, unknown>
+  if (!('underDays' in input) && 'rules' in input) {
+    return off
+  }
   const days = input['underDays']
   const underDays =
     typeof days === 'number' && Number.isInteger(days) && days >= 1 && days <= 365
       ? days
       : DEFAULT_AGE_DAYS
-  // The earlier shape listed rules and did nothing with an empty list: only one with rules was in
-  // use, so only that one stays switched on.
-  const rules = input['rules']
-  const earlierShape = !('underDays' in input) && 'rules' in input
-  const inUse = !earlierShape || (Array.isArray(rules) && rules.length > 0)
-  return { enabled: input['enabled'] === true && inUse, underDays }
+  return { enabled: input['enabled'] === true, underDays }
 }
 
 /** Moderation settings from untrusted JSON, or undefined if not a valid object. */
@@ -314,9 +353,7 @@ function sanitizeSettings(value: unknown): Partial<AppSettings> {
     settings.preban = preban
   }
   if (Array.isArray(input['monitoredUsers'])) {
-    settings.monitoredUsers = input['monitoredUsers']
-      .map(sanitizeMonitoredUser)
-      .filter((user): user is MonitoredUser => user !== undefined)
+    settings.monitoredUsers = sanitizeMonitoredUsers(input['monitoredUsers'])
   }
   if (input['theme'] === 'ice' || input['theme'] === 'midnight') {
     settings.theme = input['theme']
@@ -404,7 +441,47 @@ function sanitizeSettings(value: unknown): Partial<AppSettings> {
   return settings
 }
 
-/** Plain-JSON persistence for non-sensitive settings (the channel list). */
+/**
+ * A failed config write as an error naming only the error code: the filesystem's own message
+ * carries the file path (inside the user's home folder), and this text can reach the renderer.
+ * The original error stays as the cause.
+ */
+function saveFailure(error: unknown): Error {
+  const code = (error as { code?: unknown } | null)?.code
+  const detail = typeof code === 'string' && /^[A-Z0-9_]+$/u.test(code) ? ` (${code})` : ''
+  return new Error(`Couldn't write the settings file${detail}`, { cause: error })
+}
+
+/**
+ * Run a config write for a caller that carries on whatever happens: a failed write is logged with
+ * `operation` (what was being saved, and for which channel) and the error's code-only message,
+ * never the settings, and goes no further. The store still holds what the file holds.
+ */
+export function writeOrLog(operation: string, write: () => void): void {
+  try {
+    write()
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'unknown error'
+    console.error(`Config not saved (${operation}): ${reason}`)
+  }
+}
+
+/** Whether pre-ban acts for real: switched on and not in dry run. */
+function prebanIsLive(preban: PrebanSettings): boolean {
+  return preban.enabled && !preban.dryRun
+}
+
+/** True when `current` pre-ban is live and `wanted` is not (disabled, or a dry run). */
+function switchesPrebanOff(current: PrebanSettings, wanted: PrebanSettings): boolean {
+  return prebanIsLive(current) && !prebanIsLive(wanted)
+}
+
+/**
+ * Plain-JSON persistence for non-sensitive settings (the channel list). Every change is written
+ * to disk first and adopted in memory only once the new file is in place, so memory never holds
+ * a change the file lacks — except a pre-ban switch-off, which takes effect even when its save
+ * fails.
+ */
 export class ConfigStore {
   readonly #path: string
   readonly #firstRun: boolean
@@ -425,24 +502,25 @@ export class ConfigStore {
     return this.#config.channels
   }
 
+  /** Throws when the file can't be written, leaving the channel list as it was. */
   addChannel(channel: PersistedChannel): void {
     if (!this.#config.channels.some((existing) => existing.id === channel.id)) {
-      this.#config.channels.push(channel)
-      this.#save()
+      this.#commit({ ...this.#config, channels: [...this.#config.channels, channel] })
     }
   }
 
+  /** Throws when the file can't be written, leaving the channel list as it was. */
   removeChannel(id: string): void {
     const next = this.#config.channels.filter((channel) => channel.id !== id)
     if (next.length !== this.#config.channels.length) {
-      this.#config.channels = next
-      this.#save()
+      this.#commit({ ...this.#config, channels: next })
     }
   }
 
   /**
    * Patch a persisted channel's resolved streamer identity (streamerKey/creatorId). A no-op for an
-   * unknown id, and saves only when the patch actually changes something.
+   * unknown id, and saves only when the patch actually changes something. Throws when the file
+   * can't be written, leaving the channel as it was.
    */
   updateChannel(id: string, patch: { streamerKey?: string; creatorId?: string }): void {
     const index = this.#config.channels.findIndex((channel) => channel.id === id)
@@ -463,8 +541,7 @@ export class ConfigStore {
     if (!changed) {
       return
     }
-    this.#config.channels[index] = next
-    this.#save()
+    this.#commit({ ...this.#config, channels: this.#config.channels.with(index, next) })
   }
 
   /** The persisted YouTube visitor_data, for a durable browser identity across restarts. */
@@ -472,10 +549,10 @@ export class ConfigStore {
     return this.#config.visitorData
   }
 
+  /** Throws when the file can't be written, leaving the stored value as it was. */
   setVisitorData(value: string): void {
     if (this.#config.visitorData !== value) {
-      this.#config.visitorData = value
-      this.#save()
+      this.#commit({ ...this.#config, visitorData: value })
     }
   }
 
@@ -485,10 +562,12 @@ export class ConfigStore {
   }
 
   /**
-   * Merge a settings patch (known keys only), persist, and return the new settings. A newly
-   * monitored user must have an account id; one already monitored stays as it was saved.
+   * Merge a settings patch (known keys only) and persist it. A newly monitored user must have an
+   * account id; one already monitored stays as it was saved. When the file can't be written the
+   * settings stay as last saved, except that a pre-ban switch-off (disabled, or dry run) still
+   * takes effect in memory so auto-ban stops; the error then says a restart may undo it.
    */
-  setSettings(patch: Partial<AppSettings>): AppSettings {
+  setSettings(patch: Partial<AppSettings>): SettingsSaveResult {
     const clean = sanitizeSettings(patch)
     if (clean.monitoredUsers !== undefined) {
       const key = (user: MonitoredUser): string => `${user.platform}:${user.userId}`
@@ -497,17 +576,42 @@ export class ConfigStore {
         (user) => known.has(key(user)) || isAccountId(user.platform, user.userId)
       )
     }
-    this.#config.settings = { ...this.#config.settings, ...clean }
-    this.#save()
-    return this.settings()
+    const settings: AppSettings = { ...this.#config.settings, ...clean }
+    try {
+      this.#commit({ ...this.#config, settings })
+      return { ok: true, settings: this.settings() }
+    } catch (error) {
+      // The write throws only saveFailure errors, whose message names the code, never the path.
+      const reason = error instanceof Error ? error.message : 'unknown error'
+      console.error('Failed to save config:', reason)
+      let text = `${reason}; the last saved settings are back.`
+      if (switchesPrebanOff(this.#config.settings.preban, settings.preban)) {
+        this.#suspendPreban(settings.preban)
+        text += ` ${PREBAN_RESTART_NOTE}`
+      }
+      return { ok: false, error: text, settings: this.settings() }
+    }
+  }
+
+  /** Apply only the de-escalating part of `wanted` (off, dry run) to the pre-ban in memory. */
+  #suspendPreban(wanted: PrebanSettings): void {
+    const current = this.#config.settings.preban
+    const preban: PrebanSettings = {
+      ...current,
+      enabled: current.enabled && wanted.enabled,
+      dryRun: current.dryRun || wanted.dryRun
+    }
+    this.#config = { ...this.#config, settings: { ...this.#config.settings, preban } }
   }
 
   #load(): Config {
     if (!existsSync(this.#path)) {
       return { channels: [], settings: { ...DEFAULT_SETTINGS } }
     }
+    let bytes: Buffer | undefined
     try {
-      const parsed = JSON.parse(readFileSync(this.#path, 'utf8')) as Partial<Config>
+      bytes = readFileSync(this.#path)
+      const parsed = JSON.parse(bytes.toString('utf8')) as Partial<Config>
       const config: Config = {
         channels: Array.isArray(parsed.channels)
           ? recomputeChannelIds(
@@ -522,23 +626,50 @@ export class ConfigStore {
       return config
     } catch {
       // Corrupt config: keep a backup for inspection rather than silently overwriting it.
-      try {
-        copyFileSync(this.#path, `${this.#path}.bad`)
-      } catch {
-        // ignore backup failure
+      if (bytes !== undefined) {
+        this.#backUp(bytes)
       }
       return { channels: [], settings: { ...DEFAULT_SETTINGS } }
     }
   }
 
-  #save(): void {
-    // Temp-file + rename: a crash mid-write must not truncate the only copy of the
-    // channel list and settings.
+  /** Copy a corrupt file's bytes to `config.json.bad`, private (0600), replacing an older copy. */
+  #backUp(bytes: Buffer): void {
+    const backup = `${this.#path}.bad`
     try {
-      writeFileSync(`${this.#path}.tmp`, JSON.stringify(this.#config, null, 2))
-      renameSync(`${this.#path}.tmp`, this.#path)
+      // A new file, so it never keeps an older copy's (possibly wider) mode.
+      rmSync(backup, { force: true })
+      writeFileSync(backup, bytes, { mode: 0o600, flag: 'wx' })
     } catch (error) {
-      console.error('Failed to save config:', error)
+      console.error('Failed to back up the unreadable config:', error)
+    }
+  }
+
+  /** Write `next` to disk, then adopt it; on a failed write memory keeps what the file holds. */
+  #commit(next: Config): void {
+    this.#write(next)
+    this.#config = next
+  }
+
+  /**
+   * Temp file, then rename: a crash mid-write must not truncate the only copy of the channel list
+   * and settings. The temp file is created fresh and private (0600), so the renamed config is too.
+   * A failure throws a path-free error for the caller to report (setSettings, or writeOrLog).
+   */
+  #write(config: Config): void {
+    const temp = `${this.#path}.tmp`
+    try {
+      // A leftover temp file (a crash mid-save) would keep its own mode: start from none.
+      rmSync(temp, { force: true })
+      writeFileSync(temp, JSON.stringify(config, null, 2), { mode: 0o600, flag: 'wx' })
+      renameSync(temp, this.#path)
+    } catch (error) {
+      try {
+        rmSync(temp, { force: true })
+      } catch {
+        // Nothing more to do: the write already failed and is reported to the caller below.
+      }
+      throw saveFailure(error)
     }
   }
 }

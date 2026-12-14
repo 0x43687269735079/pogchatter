@@ -9,11 +9,16 @@ import type {
   UserProfile
 } from '@shared/model'
 import { streamerKeyOf } from '@shared/streamerKey'
-import { BaseChatSource, type CurrentStream } from '@main/sources/ChatSource'
+import {
+  BaseChatSource,
+  type CurrentStream,
+  type UnattendedBanResult
+} from '@main/sources/ChatSource'
 import { channelId, normalizeTarget } from '@main/sources/channelId'
+import { debugLog, devFlag } from '@main/debugLog'
 import type { EmoteEngine } from '@main/emotes/EmoteEngine'
 import { isAuthError } from '@main/sources/youtube/authError'
-import { LiveChatReader } from '@main/sources/youtube/liveChatReader'
+import { type LiveChatHandlers, LiveChatReader } from '@main/sources/youtube/liveChatReader'
 import { parseChannelActivity, parseReplyThread } from '@main/sources/youtube/normalize'
 import { liveUrl } from '@main/sources/youtube/urls'
 import { emojiSendMap, toResolvedEmotes } from '@main/sources/youtube/youtubeEmoji'
@@ -21,13 +26,15 @@ import { YouTubeSignaler } from '@main/sources/youtube/YouTubeSignaler'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 import { parseUpdatedMetadata } from '@main/sources/youtube/updatedMetadata'
 import { type JoinedTextResult, readJoinedText } from '@main/accountAge/ageEvidence'
+import { PanelRequestSkipped, PanelScheduler } from '@main/accountAge/PanelScheduler'
 import { buildLiveStatus } from '@main/sources/liveStatus'
-import { withDeadline } from '@main/withDeadline'
+import { withRequestSignal } from '@main/net/requestSignal'
+import { RequestSlot } from '@main/RequestSlot'
 
 // The reverse-engineered push "signaler" drives a live chat's updates in real time, with
 // adaptive polling as the fallback. On by default; it's best-effort, so any failure just leaves the
-// poller in charge. Set POGCHATTER_YT_SIGNALER_DEBUG=1 to log its lifecycle to stdout.
-const SIGNALER_DEBUG = process.env['POGCHATTER_YT_SIGNALER_DEBUG'] === '1'
+// poller in charge. Set POGCHATTER_YT_SIGNALER_DEBUG=1 to log its lifecycle to stdout (dev builds
+// only; see devFlag).
 
 const OFFLINE_POLL_MS = 60_000
 const ENDED_POLL_MS = 120_000
@@ -54,8 +61,10 @@ const METADATA_JITTER_MS = 3_000
 const METADATA_RETRY_MS = 60_000
 /** The longest wait between metadata requests, whatever the server suggests. */
 const METADATA_MAX_DELAY_MS = 5 * 60_000
-/** A metadata request that hasn't answered by then counts as failed. */
+/** A metadata request that hasn't answered by then is aborted and counts as failed. */
 const METADATA_DEADLINE_MS = 15_000
+/** How long an aborted metadata request has to end before it is reported as not stopping. */
+const METADATA_ABORT_GRACE_MS = 2_000
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
 /** Longest description kept on a user-card profile; channel descriptions can run to pages. */
 const PROFILE_DESCRIPTION_MAX = 300
@@ -70,6 +79,16 @@ interface LiveMeta {
 }
 
 /**
+ * Who a lifecycle reads as: the login (the auth manager's identity epoch) that was current when
+ * it was opened, and the anonymous client when nobody was signed in then. Signed in, the client
+ * is not kept here: it is asked from the auth manager for each request.
+ */
+interface Reading {
+  epoch: number
+  anonymous?: Innertube
+}
+
+/**
  * Reads a YouTube channel's (or a specific video's) live chat, wrapped in a
  * lifecycle state machine: offline → waiting room → live → ended, plus replay.
  * Chat is read via {@link LiveChatReader} (raw InnerTube), not youtubei.js's
@@ -78,9 +97,14 @@ interface LiveMeta {
  * A monotonic generation token guards the async lifecycle: `connect()`/`disconnect()`
  * bump it and every awaited step re-checks it, so a disconnect (e.g. channel removal)
  * while a `/live` resolve, `getInfo`, or reader poll is in flight can never start or
- * keep a reader behind the UI. The reader InnerTube is acquired lazily inside `connect()` (the
- * authenticated session when logged in — so moderator-only held messages arrive — else anonymous)
- * so creating it never blocks adding the channel.
+ * keep a reader behind the UI.
+ *
+ * Every open decides who it reads as (see {@link Reading}): the login current at that moment, so
+ * moderator-only held messages arrive, or the anonymous client when nobody is signed in. The
+ * anonymous client is built lazily inside `connect()`, so creating it never blocks adding the
+ * channel. The chat reader, the status poll and the metadata poll ask for the client per request:
+ * a cookie refresh of the same login is picked up by the next request, and once that login is
+ * over they get no client at all until the source is reconnected.
  */
 export class YouTubeSource extends BaseChatSource {
   readonly id: string
@@ -97,13 +121,23 @@ export class YouTubeSource extends BaseChatSource {
   readonly #persistedCreatorId: string | undefined
   /** Fed every raw InnerTube action, before normalisation, for the raw connector-payload logger. */
   readonly #rawSink: ((action: unknown) => void) | undefined
-  #yt: Innertube | undefined
+  /** Where every moderator-panel request of this column takes its turn. */
+  readonly #panels: PanelScheduler
+  /** Set by #open, dropped on disconnect and re-bootstrap; see {@link #clientOf}. */
+  #reading: Reading | undefined
   #reader: LiveChatReader | undefined
   #signaler: YouTubeSignaler | undefined
+  /**
+   * The stream this column acts on: the video and its broadcaster channel, set together from one
+   * `getInfo` answer (see #commitTarget) and withdrawn together while a different video is being
+   * resolved, so a send or a panel request never pairs one stream's video with another's channel.
+   */
   #videoId: string | undefined
   #channelId: string | undefined
   /** The creator channel this chat belongs to, once `basic_info` resolves both id and name. */
   #creator: { channelId: string; name: string; handle?: string } | undefined
+  /** The video last announced with `emitResolved`, so a video is announced once per change. */
+  #announcedVideoId: string | undefined
   /** Last stream title announced as the label, so a re-poll only re-emits it when it actually changes. */
   #title: string | undefined
   /** The video {@link #title} was read for. */
@@ -115,8 +149,21 @@ export class YouTubeSource extends BaseChatSource {
   #resolveTimer: ReturnType<typeof setTimeout> | undefined
   #statusTimer: ReturnType<typeof setTimeout> | undefined
   #metadataTimer: ReturnType<typeof setTimeout> | undefined
-  /** The generation whose metadata request is in flight, so no second one starts beside it. */
-  #metadataRequest: number | undefined
+  /**
+   * The one metadata request this source may have out, whatever the generation: a reconnect or a
+   * new video waits for the previous request to end instead of asking beside it.
+   */
+  readonly #metadataSlot = new RequestSlot({
+    deadlineMs: METADATA_DEADLINE_MS,
+    abortGraceMs: METADATA_ABORT_GRACE_MS,
+    onFault: (why) => {
+      debugLog('youtube', 'metadata request did not stop', { channelId: this.id, why })
+    }
+  })
+  /** A metadata request is out; when it has ended, #pollMetadata schedules the next one. */
+  #metadataOut = false
+  /** The generation that wanted a metadata request while one was out, to be served when it ends. */
+  #metadataWaiting: number | undefined
   /** The live broadcast's viewers and likes, for the video they were read for (see #pollMetadata). */
   #liveMeta: LiveMeta | undefined
   #generation = 0
@@ -144,9 +191,12 @@ export class YouTubeSource extends BaseChatSource {
       persistedStreamerKey?: string
       persistedCreatorId?: string
       rawSink?: (action: unknown) => void
+      /** The app's one panel scheduler; a source given none paces its own panel requests. */
+      panels?: PanelScheduler
     }
   ) {
     super()
+    this.#panels = options?.panels ?? new PanelScheduler()
     this.#target = normalizeTarget('youtube', target)
     this.#getReader = getReader
     this.#fetch = fetchFn
@@ -176,9 +226,9 @@ export class YouTubeSource extends BaseChatSource {
     this.#generation += 1
     this.#stopChat()
     this.#clearTimers()
-    // Drop the cached reader instance so the next connect re-acquires it — a reconnect on YouTube
-    // login/logout must switch the poll between the authenticated and anonymous sessions.
-    this.#yt = undefined
+    // The next connect decides afresh who it reads as — a reconnect on YouTube login/logout must
+    // switch the poll between the authenticated and anonymous sessions.
+    this.#reading = undefined
     this.setStatus({ state: 'offline' })
   }
 
@@ -271,6 +321,10 @@ export class YouTubeSource extends BaseChatSource {
     return this.#auth.runMessageAction(menuToken, actionId, timeoutSeconds)
   }
 
+  runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
+    return this.#auth.runUnattendedHide(menuToken, proceed)
+  }
+
   runHeldAction(token: string): Promise<void> {
     return this.#auth.runHeldAction(token)
   }
@@ -281,7 +335,7 @@ export class YouTubeSource extends BaseChatSource {
    * anonymous like the live chat, so it works without login. Emotes are tokenized as in the live feed.
    */
   async getReplyThread(threadToken: string): Promise<ChatMessage[]> {
-    const yt = this.#yt
+    const yt = this.#clientOf(this.#reading)
     if (yt === undefined) {
       return []
     }
@@ -306,7 +360,7 @@ export class YouTubeSource extends BaseChatSource {
    */
   async getUserProfile(userId: string): Promise<UserProfile | undefined> {
     try {
-      const yt = this.#yt ?? (await this.#getReader())
+      const yt = this.#clientOf(this.#reading) ?? (await this.#getReader())
       const channel = await yt.getChannel(userId)
       return profileFromChannel(userId, channel)
     } catch {
@@ -320,17 +374,31 @@ export class YouTubeSource extends BaseChatSource {
    * the request, and the signed-in authed session (routed through the auth manager). Returns
    * undefined when those aren't available or the panel can't be read; history emotes are tokenized
    * like the live feed.
+   *
+   * The request takes its turn in the panel scheduler shared with the account-age lookups (one
+   * panel request at a time, spaced), ahead of every lookup still waiting, and asks about the
+   * stream the column is on when that turn comes.
    */
   async getUserModerationHistory(userId: string): Promise<UserModerationActivity | undefined> {
-    const videoId = this.#videoId
-    const broadcaster = this.#channelId
-    if (videoId === undefined || broadcaster === undefined) {
+    if (this.#videoId === undefined || this.#channelId === undefined) {
       return undefined
     }
+    const outcome = await this.#panels.request(
+      { channelId: this.id, columnEpoch: this.#generation },
+      () => {
+        const videoId = this.#videoId
+        const broadcaster = this.#channelId
+        if (videoId === undefined || broadcaster === undefined) {
+          throw new PanelRequestSkipped()
+        }
+        return this.#auth.readChannelActivity(broadcaster, videoId, userId)
+      },
+      'interactive'
+    )
     const activity = parseChannelActivity(
       this.id,
       userId,
-      await this.#auth.getChannelActivity(broadcaster, videoId, userId)
+      outcome.ok && outcome.value.kind === 'panel' ? outcome.value.data : undefined
     )
     if (activity === undefined) {
       return undefined
@@ -351,10 +419,12 @@ export class YouTubeSource extends BaseChatSource {
    * When an author joined YouTube, as the moderator channel-activity panel words it ("Joined 15
    * years ago"), for account-age flagging. The same signed-in request as the user card's moderation
    * history, so it is only answered where the account moderates. `transient` while the column has
-   * no live video yet or the request failed; `logged-out` without a YouTube session; `unavailable`
-   * when YouTube refuses the panel (it does for every account that doesn't moderate the chat) or
-   * the response isn't the moderator panel; `no-text` when the panel has no join text for this
-   * author.
+   * no live video yet or the request failed; `identity-changed` when the YouTube login changed
+   * while it was read; `logged-out` without a YouTube session; `unavailable` when YouTube refuses
+   * the panel (it does for every account that doesn't moderate the chat); `unexpected-shape` when
+   * the answer isn't the moderator panel or holds two join texts; `no-text` when the panel has no
+   * join text for this author. The caller (the account-age resolver) runs it as one turn of the
+   * panel scheduler, whose request signal it follows.
    */
   async channelJoinedText(userId: string): Promise<JoinedTextResult> {
     const videoId = this.#videoId
@@ -370,10 +440,10 @@ export class YouTubeSource extends BaseChatSource {
         return { kind: 'unavailable' }
       case 'failed':
         return { kind: 'transient' }
-      case 'panel': {
-        const joined = readJoinedText(read.data)
-        return joined.kind === 'no-panel' ? { kind: 'unavailable' } : joined
-      }
+      case 'identity-changed':
+        return { kind: 'identity-changed' }
+      case 'panel':
+        return readJoinedText(read.data)
     }
   }
 
@@ -447,24 +517,9 @@ export class YouTubeSource extends BaseChatSource {
     if (this.#isStale(generation)) {
       return
     }
-    let yt = this.#yt
-    if (yt === undefined) {
-      // Acquiring the reader can fail (e.g. an offline launch) — every #open retries it, so the
-      // re-resolve chain keeps running until YouTube is reachable instead of dying silently.
-      try {
-        yt = await this.#getReader()
-      } catch {
-        if (this.#isStale(generation)) {
-          return
-        }
-        this.setStatus({ state: 'error', message: 'Could not reach YouTube' })
-        this.#scheduleResolve(generation)
-        return
-      }
-      if (this.#isStale(generation)) {
-        return
-      }
-      this.#yt = yt
+    const reading = await this.#decideReading(generation)
+    if (reading === undefined) {
+      return
     }
     const videoId = await this.#resolveVideoId()
     if (this.#isStale(generation)) {
@@ -475,26 +530,18 @@ export class YouTubeSource extends BaseChatSource {
       this.#scheduleResolve(generation)
       return
     }
-    const videoChanged = this.#videoId !== videoId
-    this.#videoId = videoId
-    // Tell the manager which video this column now follows (first resolve or a roll to the next
-    // stream), so a standalone column for the same video can be removed to avoid a duplicate chat.
-    if (videoChanged) {
-      this.emitResolved(videoId)
+    if (this.#videoId !== undefined && this.#videoId !== videoId) {
+      this.#withdrawTarget()
     }
     let info: YT.VideoInfo
     try {
-      info = await yt.getInfo(videoId)
+      info = await this.#requireClient(reading).getInfo(videoId)
     } catch (error) {
       if (this.#isStale(generation)) {
         return
       }
       if (isAuthError(error)) {
-        // A stale authed session 401'd before the live-chat reader exists to recover it on its own.
-        // Drop the cached (stale) instance and rotate/rebuild/reconnect so the next open re-acquires
-        // the rebuilt authed reader instead of looping offline on the dead instance.
-        this.#yt = undefined
-        void this.#auth.recoverReads()
+        this.#refusedBeforeReader(reading)
       }
       this.#setStreamStatus({ state: 'offline' })
       this.#scheduleResolve(generation)
@@ -503,28 +550,131 @@ export class YouTubeSource extends BaseChatSource {
     if (this.#isStale(generation)) {
       return
     }
-    this.#applyInfo(info, generation)
+    await this.#applyInfo(videoId, info, generation)
   }
 
-  #applyInfo(info: YT.VideoInfo, generation: number): void {
+  /**
+   * Who this lifecycle reads as: the reading already decided if the login it was decided for is
+   * still current, else a new one for the login current now (signed in: that login; nobody signed
+   * in: the anonymous client from the reader factory). Undefined when the generation went stale,
+   * or the anonymous client could not be built: an error is shown and the open is retried, so the
+   * re-resolve chain keeps running until YouTube is reachable instead of dying silently.
+   */
+  async #decideReading(generation: number): Promise<Reading | undefined> {
+    const epoch = this.#auth.identityEpoch
+    if (this.#reading?.epoch === epoch) {
+      return this.#reading
+    }
+    this.#reading = undefined
+    if (this.#auth.clientForEpoch(epoch) !== undefined) {
+      this.#reading = { epoch }
+      return this.#reading
+    }
+    let anonymous: Innertube
+    try {
+      anonymous = await this.#getReader()
+    } catch {
+      if (!this.#isStale(generation)) {
+        this.setStatus({ state: 'error', message: 'Could not reach YouTube' })
+        this.#scheduleResolve(generation)
+      }
+      return undefined
+    }
     if (this.#isStale(generation)) {
+      return undefined
+    }
+    if (this.#auth.identityEpoch !== epoch) {
+      // The login changed while the client was being built, so what the factory returned may
+      // belong to either side of the change: decide again for the login current now.
+      return this.#decideReading(generation)
+    }
+    this.#reading = { epoch, anonymous }
+    return this.#reading
+  }
+
+  /**
+   * The client to make a request with as `reading`, asked for each request: the anonymous client,
+   * or the auth manager's current client for that login (a cookie refresh swaps it). Undefined
+   * once the login has changed since `reading` was decided: nothing is read as a login that is
+   * over, nor anonymously while someone is signed in.
+   */
+  #clientOf(reading: Reading | undefined): Innertube | undefined {
+    if (reading === undefined || reading.epoch !== this.#auth.identityEpoch) {
+      return undefined
+    }
+    return reading.anonymous ?? this.#auth.clientForEpoch(reading.epoch)
+  }
+
+  /** {@link #clientOf}, for a request that fails when there is no client. */
+  #requireClient(reading: Reading): Innertube {
+    const client = this.#clientOf(reading)
+    if (client === undefined) {
+      throw new Error('The YouTube login changed while the stream was being opened')
+    }
+    return client
+  }
+
+  /**
+   * `getInfo` was refused with HTTP 401/403 before the live-chat reader exists. Anyone may read a
+   * video's info, so signed in this means the session's rotating cookie aged out: have the auth
+   * manager refresh it (shared with every other caller, rate-limited there), and the retried open
+   * asks for the client again. An anonymous client that is refused is dropped and built again.
+   */
+  #refusedBeforeReader(reading: Reading): void {
+    if (reading.anonymous !== undefined) {
+      this.#reading = undefined
       return
     }
+    void this.#auth.recoverSession(reading.epoch)
+  }
+
+  /**
+   * The source is moving to a different video: stop offering the old stream as a target until the
+   * new one's `getInfo` answer sets video and channel together, and stop asking about the old one.
+   * The creator stays: it identifies the column, not the stream.
+   */
+  #withdrawTarget(): void {
+    this.#videoId = undefined
+    this.#channelId = undefined
+    this.#stopMetadata()
+  }
+
+  /**
+   * Take `videoId` and what its `getInfo` answer says about the broadcaster as the stream this
+   * column acts on, in one step, then tell the manager which video the column now follows (first
+   * resolve or a roll to the next stream) so a standalone column for it can be removed.
+   */
+  #commitTarget(videoId: string, info: YT.VideoInfo): void {
     const basic = info.basic_info
-    this.#updateTitle(basic.title)
-    this.#channelId = basic.channel_id ?? undefined
-    if (this.#channelId !== undefined) {
-      this.#emotes.ensureChannel('youtube', this.#channelId)
-    }
-    if (this.#channelId !== undefined && basic.author !== undefined && basic.author !== '') {
+    const broadcaster = basic.channel_id ?? undefined
+    this.#videoId = videoId
+    this.#channelId = broadcaster
+    if (broadcaster !== undefined && basic.author !== undefined && basic.author !== '') {
       // The owner link on the watch page carries the channel's canonical URL, which for a channel
       // with a handle is `/@handle` — the username itself, without a second request.
       const handle = handleFromChannelUrl(info.secondary_info?.owner?.author?.url)
       this.#creator = {
-        channelId: this.#channelId,
+        channelId: broadcaster,
         name: basic.author,
         ...(handle !== undefined ? { handle } : {})
       }
+    }
+    if (this.#announcedVideoId !== videoId) {
+      this.#announcedVideoId = videoId
+      this.emitResolved(videoId)
+    }
+  }
+
+  /** Take one `getInfo` answer; resolves once the chat reader it calls for has been started. */
+  async #applyInfo(videoId: string, info: YT.VideoInfo, generation: number): Promise<void> {
+    if (this.#isStale(generation)) {
+      return
+    }
+    this.#commitTarget(videoId, info)
+    const basic = info.basic_info
+    this.#updateTitle(basic.title)
+    if (this.#channelId !== undefined) {
+      this.#emotes.ensureChannel('youtube', this.#channelId)
     }
 
     if (basic.is_live === true) {
@@ -553,7 +703,6 @@ export class YouTubeSource extends BaseChatSource {
     if (info.livechat) {
       // A replay's chat can't be posted to, so only live/upcoming chats carry a send restriction.
       this.#chatContinuation = info.livechat.is_replay ? undefined : info.livechat.continuation
-      this.#startChat(info.livechat.continuation, info.livechat.is_replay, generation)
       if (this.#chatContinuation !== undefined) {
         void this.#probeSendRestriction(generation)
         void this.#loadEmojis(generation)
@@ -561,6 +710,8 @@ export class YouTubeSource extends BaseChatSource {
       if (basic.is_live === true || basic.is_upcoming === true) {
         this.#scheduleStatus(generation)
       }
+      // Last: the reader waits for the page snapshot, which nothing above depends on.
+      await this.#startChat(info.livechat.continuation, info.livechat.is_replay, generation)
     } else {
       // Live/upcoming but chat isn't open yet — retry shortly.
       this.#scheduleResolve(generation)
@@ -631,9 +782,20 @@ export class YouTubeSource extends BaseChatSource {
     await this.#loadEmojis(this.#generation)
   }
 
-  #startChat(continuation: string, isReplay: boolean, generation: number): void {
-    const yt = this.#yt
-    if (yt === undefined || this.#reader !== undefined || this.#isStale(generation)) {
+  /**
+   * Read the chat at `continuation` as the lifecycle's {@link Reading}. The `live_chat` page
+   * snapshot is fetched first and the reader built only once it has answered (or given up, see
+   * {@link #pageSnapshot}), so a session refresh the page fetch caused is in place before the
+   * first poll; the reader then asks for its client per poll. A disconnect or a roll while the
+   * page was being fetched starts no reader.
+   */
+  async #startChat(continuation: string, isReplay: boolean, generation: number): Promise<void> {
+    const reading = this.#reading
+    if (reading === undefined || this.#reader !== undefined || this.#isStale(generation)) {
+      return
+    }
+    const initial = await this.#pageSnapshot(reading, continuation, isReplay)
+    if (this.#reader !== undefined || this.#isStale(generation)) {
       return
     }
     // A stall belongs to the reader that reported it; a fresh reader (e.g. after a re-bootstrap)
@@ -642,7 +804,26 @@ export class YouTubeSource extends BaseChatSource {
       this.#chatStalled = false
       this.#refreshStatus()
     }
-    const reader = new LiveChatReader(yt.actions, this.id, continuation, isReplay, {
+    const reader = new LiveChatReader(
+      () => this.#clientOf(reading)?.actions,
+      this.id,
+      continuation,
+      isReplay,
+      this.#readerHandlers(reading, generation)
+    )
+    this.#reader = reader
+    reader.start(initial)
+    if (!isReplay && this.#videoId !== undefined) {
+      this.#startSignaler(this.#videoId, generation)
+    }
+  }
+
+  /**
+   * What a reader opened as `reading` in lifecycle `generation` does with what it reads: nothing
+   * once that lifecycle is over.
+   */
+  #readerHandlers(reading: Reading, generation: number): LiveChatHandlers {
+    return {
       onMessages: (messages) => {
         if (this.#isStale(generation)) {
           return
@@ -685,10 +866,12 @@ export class YouTubeSource extends BaseChatSource {
         }
       },
       onAuthError: () => {
-        // The authed read session's rotating cookie aged out: recover it (rotate/rebuild) and
-        // reconnect so this reader re-binds to the rebuilt instance. Debounced inside the manager.
+        // Anyone may read live chat, so a poll refused with 401/403 means the session's rotating
+        // cookie aged out: have the auth manager refresh it (shared with every other caller, and
+        // rate-limited there), for the login this reader was opened under: a no-op when the login
+        // has changed since, or nobody was signed in.
         if (!this.#isStale(generation)) {
-          void this.#auth.recoverReads()
+          void this.#auth.recoverSession(reading.epoch)
         }
       },
       onDegraded: (degraded) => {
@@ -703,42 +886,26 @@ export class YouTubeSource extends BaseChatSource {
         }
       },
       ...(this.#rawSink !== undefined && { rawSink: this.#rawSink })
-    })
-    this.#reader = reader
-    void this.#startReader(reader, continuation, isReplay, generation)
-    if (!isReplay && this.#videoId !== undefined) {
-      this.#startSignaler(this.#videoId, generation)
     }
   }
 
   /**
-   * Start the reader, seeding it with the `live_chat` page snapshot when signed in: that page
-   * carries the standing automod "held for review" queue the `get_live_chat` POST API omits (see
-   * {@link YouTubeAuthManager.fetchLiveChatBootstrap}). Best-effort — a logged-out session or any
-   * fetch/parse failure yields undefined, and the reader just polls the API as before. Replays have
-   * no held queue, so they skip the fetch.
+   * The `live_chat` page snapshot to seed a reader with, fetched as the login of `reading`: that
+   * page carries the standing automod "held for review" queue the `get_live_chat` POST API omits
+   * (see {@link YouTubeAuthManager.fetchLiveChatBootstrap}, which bounds the fetch). Best-effort —
+   * nobody signed in, a login that changed meanwhile or any fetch/parse failure yields undefined,
+   * and the reader just polls the API. Replays have no held queue, so they skip the fetch.
    */
-  async #startReader(
-    reader: LiveChatReader,
-    continuation: string,
-    isReplay: boolean,
-    generation: number
-  ): Promise<void> {
-    let initial: unknown
+  async #pageSnapshot(reading: Reading, continuation: string, isReplay: boolean): Promise<unknown> {
+    if (isReplay) {
+      return undefined
+    }
     try {
-      initial = isReplay
-        ? undefined
-        : await this.#auth.fetchLiveChatBootstrap(continuation, this.#videoId)
+      return await this.#auth.fetchLiveChatBootstrap(continuation, reading.epoch, this.#videoId)
     } catch {
       // The page snapshot is a best-effort enhancement; never let it block ordinary polling.
-      initial = undefined
+      return undefined
     }
-    // A disconnect/roll (or a replaced reader) while the page fetch was in flight must not start a
-    // reader behind the current lifecycle.
-    if (this.#isStale(generation) || this.#reader !== reader) {
-      return
-    }
-    reader.start(initial)
   }
 
   /**
@@ -785,7 +952,7 @@ export class YouTubeSource extends BaseChatSource {
   }
 
   #log(message: string): void {
-    if (!SIGNALER_DEBUG) {
+    if (!devFlag('POGCHATTER_YT_SIGNALER_DEBUG')) {
       return
     }
     const time = new Date().toISOString().slice(11, 23)
@@ -837,10 +1004,9 @@ export class YouTubeSource extends BaseChatSource {
     const generation = this.#begin()
     this.#stopChat()
     this.#clearTimers()
-    // Drop the cached instance so #open re-acquires the current authed reader: a write- or read-path
-    // auth recovery may have rebuilt it, and reusing the superseded instance would keep the reader
-    // bound to the old session.
-    this.#yt = undefined
+    // #open decides afresh who to read as: the login may have changed since this reader was
+    // opened, and an anonymous client that kept failing is built again.
+    this.#reading = undefined
     await this.#open(generation)
   }
 
@@ -916,11 +1082,12 @@ export class YouTubeSource extends BaseChatSource {
   }
 
   async #pollStatus(generation: number): Promise<void> {
-    if (this.#isStale(generation) || this.#videoId === undefined || this.#yt === undefined) {
+    const yt = this.#clientOf(this.#reading)
+    if (this.#isStale(generation) || this.#videoId === undefined || yt === undefined) {
       return
     }
     try {
-      const basic = (await this.#yt.getBasicInfo(this.#videoId)).basic_info
+      const basic = (await yt.getBasicInfo(this.#videoId)).basic_info
       if (this.#isStale(generation)) {
         return
       }
@@ -982,18 +1149,24 @@ export class YouTubeSource extends BaseChatSource {
       clearTimeout(this.#statusTimer)
       this.#statusTimer = undefined
     }
+    this.#stopMetadata()
+  }
+
+  /** Cancel the scheduled metadata request and abort the one that is out. */
+  #stopMetadata(): void {
     if (this.#metadataTimer !== undefined) {
       clearTimeout(this.#metadataTimer)
       this.#metadataTimer = undefined
     }
+    this.#metadataSlot.abort()
   }
 
   #scheduleMetadata(generation: number, delay: number): void {
-    if (
-      this.#isStale(generation) ||
-      this.#metadataTimer !== undefined ||
-      this.#metadataRequest === generation
-    ) {
+    if (this.#isStale(generation) || this.#metadataTimer !== undefined) {
+      return
+    }
+    if (this.#metadataOut) {
+      this.#metadataWaiting = generation
       return
     }
     this.#metadataTimer = setTimeout(() => {
@@ -1005,50 +1178,63 @@ export class YouTubeSource extends BaseChatSource {
   /**
    * Read the live broadcast's viewers, likes and title edits from `/updated_metadata` (see
    * `updatedMetadata.ts`), through the same client the chat is read with, and reschedule. Runs only
-   * while the stream is live, one request at a time per source: a request past its 15 s deadline
-   * counts as failed but keeps the slot until it has really ended. The values belong to the video
-   * they were read for, so a new video starts empty, and a stream that moved to a new video while a
-   * request was out is asked about at once. A failure keeps the last values, drops the
-   * continuation (the next request starts again from the video id) and waits longer; it never
+   * while the stream is live, one request at a time per source, across reconnects and video
+   * changes: a request is aborted at its 15 s deadline, on a disconnect and when the source moves
+   * to another video, and the next one waits until it has really ended (a request that ignores
+   * the abort keeps the slot until then). The values belong to the video they were read for, so a
+   * new video starts empty, and a source that reconnected or moved to a new video while a request
+   * was out asks again as soon as that request has ended. A failure keeps the last values, drops
+   * the continuation (the next request starts again from the video id) and waits longer; it never
    * changes the stream state, the stall reporting or the end detection.
    */
   async #pollMetadata(generation: number): Promise<void> {
     const videoId = this.#videoId
-    const yt = this.#yt
+    const yt = this.#clientOf(this.#reading)
     if (
       this.#isStale(generation) ||
       this.#streamStatus.state !== 'live' ||
       videoId === undefined ||
-      yt === undefined
+      yt === undefined ||
+      this.#metadataOut
     ) {
       return
     }
-    this.#metadataRequest = generation
-    const request = Promise.resolve().then(() =>
-      yt.actions.execute('/updated_metadata', { ...this.#metadataTarget(videoId), parse: false })
-    )
+    this.#metadataOut = true
+    this.#metadataWaiting = undefined
+    const args = { ...this.#metadataTarget(videoId), parse: false as const }
+    let ended: Promise<unknown> = Promise.resolve()
+    const outcome = await this.#metadataSlot.run((signal) => {
+      // youtubei.js takes no signal: the fetch underneath reads this one from the ambient context.
+      const sent = withRequestSignal(signal, () => yt.actions.execute('/updated_metadata', args))
+      ended = sent.catch(() => undefined)
+      return sent
+    })
     let delay = METADATA_RETRY_MS
-    try {
-      delay = this.#applyMetadata(
-        generation,
-        videoId,
-        await withDeadline(request, METADATA_DEADLINE_MS)
-      )
-    } catch {
-      if (!this.#isStale(generation) && this.#liveMeta?.videoId === videoId) {
-        const { continuation: _dropped, ...kept } = this.#liveMeta
-        this.#liveMeta = kept
-      }
+    if (outcome.ok) {
+      delay = this.#applyMetadata(generation, videoId, outcome.value)
+    } else if (!this.#isStale(generation) && this.#liveMeta?.videoId === videoId) {
+      const { continuation: _dropped, ...kept } = this.#liveMeta
+      this.#liveMeta = kept
     }
-    await request.then(
-      () => undefined,
-      () => undefined
-    )
-    if (this.#metadataRequest === generation) {
-      this.#metadataRequest = undefined
+    // A request that ignored its abort still holds the slot: nothing is asked until it has ended.
+    await ended
+    this.#metadataOut = false
+    this.#scheduleNextMetadata(generation, videoId, delay)
+  }
+
+  /**
+   * The metadata request `generation` made for `videoId` has ended and the slot is free: wait
+   * `delay` when both are still current, or ask at once for whoever replaced them (a reconnect, a
+   * new video) and found the slot taken meanwhile.
+   */
+  #scheduleNextMetadata(generation: number, videoId: string, delay: number): void {
+    if (this.#streamStatus.state !== 'live') {
+      return
     }
-    if (this.#streamStatus.state === 'live') {
-      this.#scheduleMetadata(generation, this.#videoId === videoId ? delay : 0)
+    if (!this.#isStale(generation) && this.#videoId === videoId) {
+      this.#scheduleMetadata(generation, delay)
+    } else if (this.#metadataWaiting === this.#generation) {
+      this.#scheduleMetadata(this.#generation, 0)
     }
   }
 

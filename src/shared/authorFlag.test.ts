@@ -55,4 +55,26 @@ describe('flagAuthorMessages', () => {
     const list = [message('a', '2')]
     expect(flagAuthorMessages(list, '1', 'x')).toBe(list)
   })
+
+  it('returns the same list when it is empty', () => {
+    const list: ChatMessage[] = []
+    expect(flagAuthorMessages(list, '1', 'x')).toBe(list)
+  })
+
+  it('keeps every row, in order, when the first change comes late', () => {
+    const list = [message('a', '2'), message('b', '2'), message('c', '1'), message('d', '2')]
+    const before = list.map((m) => ({ ...m }))
+    const next = flagAuthorMessages(list, '1', 'x')
+    expect(next).not.toBe(list)
+    expect(next.map((m) => [m.id, m.flagReason])).toEqual([
+      ['a', undefined],
+      ['b', undefined],
+      ['c', 'x'],
+      ['d', undefined]
+    ])
+    expect(next[0]).toBe(list[0])
+    expect(next[1]).toBe(list[1])
+    expect(next[3]).toBe(list[3])
+    expect(list).toEqual(before)
+  })
 })

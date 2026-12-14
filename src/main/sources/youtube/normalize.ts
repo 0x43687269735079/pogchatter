@@ -11,6 +11,7 @@ import type {
   UserActivityEntry,
   UserModerationActivity
 } from '@shared/model'
+import { authorNameKey } from '@shared/identity'
 import { parseHeldActions } from '@main/sources/youtube/liveChatActions'
 
 // Minimal shapes of the raw InnerTube live-chat renderers we consume. Parsing the
@@ -172,9 +173,40 @@ function argbToHex(argb: number | undefined): string | undefined {
   return `#${(argb & 0xffffff).toString(16).padStart(6, '0')}`
 }
 
-function usecToMs(usec: string | undefined): number {
-  const value = usec === undefined ? Number.NaN : Number(usec)
-  return Number.isFinite(value) && value > 0 ? Math.floor(value / 1000) : Date.now()
+/**
+ * YouTube's send time (`timestampUsec`, epoch microseconds) as a number, or undefined when the
+ * renderer carries none or it does not parse to a positive number.
+ */
+export function platformUsec(usec: unknown): number | undefined {
+  if (typeof usec !== 'string' && typeof usec !== 'number') {
+    return undefined
+  }
+  const value = Number(usec)
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/**
+ * A message's time fields from the renderer's `timestampUsec`: YouTube's own time, marked as such,
+ * or the local clock (unmarked) when YouTube sent none.
+ */
+function timeFields(
+  usec: string | undefined
+): Pick<ChatMessage, 'timestamp' | 'platformTimestamp'> {
+  const value = platformUsec(usec)
+  return value === undefined
+    ? { timestamp: Date.now() }
+    : { timestamp: Math.floor(value / 1000), platformTimestamp: true }
+}
+
+/**
+ * A message's id fields: YouTube's own id, or — when the renderer has none, or an empty one — the
+ * id built from its content by `build`, marked as such.
+ */
+function idFields(
+  id: string | undefined,
+  build: () => string
+): Pick<ChatMessage, 'id' | 'syntheticId'> {
+  return id === undefined || id === '' ? { id: build(), syntheticId: true } : { id }
 }
 
 /** Deterministic 32-bit string hash (djb2), as hex — for deriving a stable id from message content. */
@@ -190,8 +222,8 @@ function hashString(text: string): string {
  * A stable id for a chat item that arrived without one (rare ticker/system items). It must be
  * identical across re-sends so the renderer's id-based dedup catches a repeat, yet differ between
  * distinct items — so it folds in the raw timestamp, the author, and a hash of the message text.
- * It never uses {@link usecToMs}'s Date.now() fallback, which would make each re-send look new and
- * reintroduce the duplicate rows dedup is meant to prevent.
+ * It never uses {@link timeFields}'s Date.now() fallback, which would make each re-send look new
+ * and reintroduce the duplicate rows dedup is meant to prevent.
  */
 function fallbackId(sourceId: string, renderer: RawRenderer): string {
   const usec = renderer.timestampUsec ?? '0'
@@ -203,7 +235,8 @@ function fallbackId(sourceId: string, renderer: RawRenderer): string {
  * A stable id for an id-less synthetic event (gift purchase, mode change). Like {@link fallbackId} it
  * folds in the event kind, the raw timestamp, the author, and a hash of the visible text — so two
  * distinct id-less events of the same kind don't collapse to a shared `…:0` id and get deduped away
- * (and it never uses {@link usecToMs}'s Date.now() fallback, which would make every re-send look new).
+ * (and it never uses {@link timeFields}'s Date.now() fallback, which would make every re-send look
+ * new).
  */
 function syntheticId(
   sourceId: string,
@@ -306,7 +339,7 @@ function toAuthor(renderer: RawRenderer, idOverride?: string): Author {
   const author: Author = {
     // Without YouTube's channel id the author is grouped by name, under a key that can never pass
     // for an account id (a display name may look like one).
-    id: idOverride ?? renderer.authorExternalChannelId ?? `name:${name}`,
+    id: idOverride ?? renderer.authorExternalChannelId ?? authorNameKey(name),
     name,
     displayName: name,
     badges,
@@ -350,10 +383,10 @@ function donationReply(renderer: RawRenderer): ReplyContext | undefined {
 
 function baseMessage(sourceId: string, renderer: RawRenderer): ChatMessage {
   const message: ChatMessage = {
-    id: renderer.id ?? fallbackId(sourceId, renderer),
+    ...idFields(renderer.id, () => fallbackId(sourceId, renderer)),
     platform: 'youtube',
     channelId: sourceId,
-    timestamp: usecToMs(renderer.timestampUsec),
+    ...timeFields(renderer.timestampUsec),
     author: toAuthor(renderer),
     fragments: toFragments(renderer.message)
   }
@@ -417,6 +450,7 @@ function heldMessage(sourceId: string, outer: RawRenderer): ChatMessage {
   // held renderer has no top-level context menu of its own.
   if (outer.id !== undefined && outer.id !== '') {
     message.id = outer.id
+    delete message.syntheticId
   }
   // The autoMod wrapper is always held; its header/buttons live on the outer renderer (the inner
   // item only supplied the visible text above, so baseMessage didn't see them).
@@ -552,7 +586,9 @@ function collect(
       const replaced: ChatMessage[] = []
       collect(sourceId, { addChatItemAction: { item } }, replaced, [], clears)
       for (const replacement of replaced) {
+        // The target id is YouTube's own, whatever id the replacement renderer carried or lacked.
         replacement.id = target
+        delete replacement.syntheticId
         replacements.push(replacement)
       }
       const notice = hideNotice(sourceId, item, target)
@@ -620,8 +656,9 @@ function collect(
     // baseMessage keeps the member's own milestone-chat text (renderer.message) as fragments; the
     // milestone/welcome line goes on the highlight. headerPrimaryText is the milestone ("Member for
     // 6 months"); headerSubtext is the new-member welcome / level. Prefer the milestone when present.
+    // Not a system line: the member is a real author, so the card takes review markers and opens
+    // the user card. What must leave cards out tests for them (isYouTubeMembershipCard).
     const message = baseMessage(sourceId, renderer)
-    message.system = true
     const highlight: Highlight = { kind: 'membership' }
     const milestone = textToString(renderer.headerPrimaryText)
     const header = milestone || textToString(renderer.headerSubtext)
@@ -642,23 +679,22 @@ function collect(
     if (header !== undefined) {
       const headerText = textToString(header.primaryText)
       const message: ChatMessage = {
-        id:
-          renderer.id ??
+        ...idFields(renderer.id, () =>
           syntheticId(
             sourceId,
             'gift',
             renderer.timestampUsec,
             renderer.authorExternalChannelId ?? '',
             headerText
-          ),
+          )
+        ),
         platform: 'youtube',
         channelId: sourceId,
-        timestamp: usecToMs(renderer.timestampUsec),
+        ...timeFields(renderer.timestampUsec),
         // The gifter's stable channel id is on the outer renderer, not the nested header — carry it
         // so the log/UI key the gift to the actual channel, not the mutable display name.
         author: toAuthor(header, renderer.authorExternalChannelId),
-        fragments: [],
-        system: true
+        fragments: []
       }
       const highlight: Highlight = { kind: 'membership_gift' }
       if (headerText !== '') {
@@ -678,7 +714,6 @@ function collect(
       sourceId,
       item.liveChatSponsorshipsGiftRedemptionAnnouncementRenderer
     )
-    message.system = true
     // The "was gifted a membership by X" line is the whole content, so carry it on the header.
     const headerText = textToString(
       item.liveChatSponsorshipsGiftRedemptionAnnouncementRenderer.message
@@ -737,12 +772,12 @@ function modeChangeMessage(
   const text = textToString(renderer.text)
   const subtext = textToString(renderer.subtext)
   return {
-    id:
-      renderer.id ??
-      syntheticId(sourceId, 'mode', renderer.timestampUsec, '', `${text} ${subtext}`),
+    ...idFields(renderer.id, () =>
+      syntheticId(sourceId, 'mode', renderer.timestampUsec, '', `${text} ${subtext}`)
+    ),
     platform: 'youtube',
     channelId: sourceId,
-    timestamp: usecToMs(renderer.timestampUsec),
+    ...timeFields(renderer.timestampUsec),
     author: youtubeAuthor(),
     fragments: [{ type: 'text', text: subtext !== '' ? `${text} — ${subtext}` : text }],
     system: true
@@ -766,12 +801,12 @@ function moderationNotice(
     return undefined
   }
   return {
-    id:
-      renderer.id ??
-      syntheticId(sourceId, 'mod', renderer.timestampUsec, '', textToString(renderer.message)),
+    ...idFields(renderer.id, () =>
+      syntheticId(sourceId, 'mod', renderer.timestampUsec, '', textToString(renderer.message))
+    ),
     platform: 'youtube',
     channelId: sourceId,
-    timestamp: usecToMs(renderer.timestampUsec),
+    ...timeFields(renderer.timestampUsec),
     author: youtubeAuthor(),
     fragments,
     system: true,
@@ -791,11 +826,16 @@ function hideNotice(sourceId: string, item: RawItem, targetId: string): ChatMess
   if (hidden?.deletedStateMessage === undefined) {
     return undefined
   }
-  return moderationNotice(sourceId, {
+  const notice = moderationNotice(sourceId, {
     id: syntheticId(sourceId, 'modhide', hidden.timestampUsec, '', targetId),
     timestampUsec: hidden.timestampUsec,
     message: hidden.deletedStateMessage
   })
+  if (notice !== undefined) {
+    // YouTube sends no id for this notice: the one above is built here.
+    notice.syntheticId = true
+  }
+  return notice
 }
 
 interface RawEngagementPanel {

@@ -75,6 +75,21 @@ describe('donationFrom', () => {
     expect(gift?.platform).toBe('twitch')
   })
 
+  it('decides a purchase from the card, not from whether the line is a system line', () => {
+    const cards: Array<[Highlight, string | undefined]> = [
+      [{ kind: 'membership', headerText: 'Welcome!' }, 'membership'],
+      [{ kind: 'membership_gift', count: 5 }, 'membership_gift'],
+      // A milestone, and a gifted membership reaching its recipient: no new money.
+      [{ kind: 'membership', headerText: 'Member for 6 months', notAPurchase: true }, undefined],
+      [{ kind: 'membership', notAPurchase: true }, undefined]
+    ]
+    for (const [highlight, kind] of cards) {
+      const card = message({ highlight })
+      expect(donationFrom(card, 'yt:v', 'sk')?.kind).toBe(kind)
+      expect(donationFrom({ ...card, system: true }, 'yt:v', 'sk')?.kind).toBe(kind)
+    }
+  })
+
   it('ignores everything that is not a paid event', () => {
     expect(donationFrom(message({ text: 'just chatting' }), 'yt:v', 'sk')).toBeUndefined()
     expect(
@@ -140,6 +155,27 @@ describe('donationFrom exclusions', () => {
     const historic = message({ highlight: { kind: 'bits', amount: 500 }, platform: 'twitch' })
     historic.backlog = true
     expect(donationFrom(historic, 'tw:chan', 'sk')).toBeUndefined()
+  })
+
+  it('ignores a paid line from YouTube’s opening lines or a replay, and collects it live', () => {
+    const paid = message({ highlight: { kind: 'superchat', displayAmount: '$5.00' } })
+    expect(donationFrom({ ...paid, snapshot: true }, 'yt:vid', 'sk')).toBeUndefined()
+    expect(donationFrom(paid, 'yt:vid', 'sk')?.kind).toBe('superchat')
+  })
+
+  it('ignores a history line that reads as a bot’s tip announcement', () => {
+    const tip = message({ platform: 'twitch', text: 'pebble_42 just tipped £5.00!' })
+    tip.author = { ...tip.author, name: 'streamelements', displayName: 'StreamElements' }
+    expect(donationFrom({ ...tip, snapshot: true }, 'tw:chan', 'sk')).toBeUndefined()
+    expect(donationFrom({ ...tip, backlog: true }, 'tw:chan', 'sk')).toBeUndefined()
+    expect(donationFrom({ ...tip, syntheticId: true }, 'tw:chan', 'sk')).toBeUndefined()
+    expect(donationFrom(tip, 'tw:chan', 'sk')?.kind).toBe('tip')
+  })
+
+  it('never collects a line whose id was built from its content', () => {
+    const gift = message({ highlight: { kind: 'membership_gift', count: 5 } })
+    expect(donationFrom({ ...gift, syntheticId: true }, 'yt:vid', 'sk')).toBeUndefined()
+    expect(donationFrom(gift, 'yt:vid', 'sk')?.value).toEqual({ unit: 'count', count: 5 })
   })
 
   it('ignores membership lines that are not themselves a purchase', () => {

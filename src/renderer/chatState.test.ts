@@ -3,11 +3,15 @@ import type { ChannelInfo, ChatEvent, ChatMessage } from '@shared/model'
 import {
   applyEventsToChannels,
   applyEventsToMessages,
-  FLAGGED_RETENTION,
+  applyToBatch,
+  closeBatch,
   type MessageMap,
+  openBatch,
   PAUSED_TRIM_HEADROOM,
   resolveHeldMessage
 } from '@renderer/chatState'
+import { FLAGGED_RETENTION } from '@shared/retainedRows'
+import { EventBacklog } from '@main/EventBacklog'
 
 function message(id: string, channelId = 'youtube:c', authorId = 'u1'): ChatMessage {
   return {
@@ -33,6 +37,100 @@ function messageEvent(id: string, channelId = 'youtube:c', authorId = 'u1'): Cha
 function flaggedEvent(id: string, channelId = 'youtube:c'): ChatEvent {
   return { kind: 'message', channelId, message: { ...message(id, channelId), flagged: true } }
 }
+
+describe('applyToBatch reports what each event did to the rows', () => {
+  const held = { held: { actions: [] } }
+  const ageFlag: ChatEvent = {
+    kind: 'authorFlag',
+    channelId: 'youtube:c',
+    authorId: 'u1',
+    reason: 'account under 7 days old'
+  }
+
+  it('reports a new message as inserted, and a re-sent id as no change', () => {
+    const batch = openBatch({})
+    const event = messageEvent('a')
+    expect(applyToBatch(batch, event)).toEqual({ kind: 'inserted', row: message('a') })
+    expect(applyToBatch(batch, messageEvent('a'))).toEqual({ kind: 'none' })
+    expect(closeBatch(batch)['youtube:c']).toHaveLength(1)
+  })
+
+  it('reports a replacement of a buffered row with the row before and the merged row', () => {
+    const prev = applyEventsToMessages({}, [messageEvent('a'), messageEvent('b')])
+    const batch = openBatch(prev)
+    const change = applyToBatch(batch, {
+      kind: 'replace',
+      channelId: 'youtube:c',
+      message: { ...message('b'), ...held }
+    })
+    expect(change).toEqual({
+      kind: 'replaced',
+      before: message('b'),
+      row: { ...message('b'), ...held }
+    })
+    expect(change.kind === 'replaced' ? change.before : undefined).toBe(prev['youtube:c']?.[1])
+    const next = closeBatch(batch)
+    expect(next['youtube:c']?.[1]).toBe(change.kind === 'replaced' ? change.row : undefined)
+    expect(next['youtube:c']?.[0]).toBe(prev['youtube:c']?.[0])
+  })
+
+  it('reports a held or hidden replacement of an unbuffered row as inserted', () => {
+    const batch = openBatch({})
+    const heldRow = { ...message('h'), ...held }
+    expect(
+      applyToBatch(batch, { kind: 'replace', channelId: 'youtube:c', message: heldRow })
+    ).toEqual({ kind: 'inserted', row: heldRow })
+    expect(
+      applyToBatch(batch, {
+        kind: 'replace',
+        channelId: 'youtube:c',
+        message: { ...message('d'), deleted: true }
+      })
+    ).toEqual({ kind: 'inserted', row: { ...message('d'), deleted: true } })
+  })
+
+  it('reports a plain replacement of an unbuffered row as no change', () => {
+    const prev = applyEventsToMessages({}, [messageEvent('a')])
+    const batch = openBatch(prev)
+    expect(
+      applyToBatch(batch, { kind: 'replace', channelId: 'youtube:c', message: message('z') })
+    ).toEqual({ kind: 'none' })
+    expect(closeBatch(batch)).toBe(prev)
+  })
+
+  it('reports an age flag as flagged only when it marks a buffered row', () => {
+    const prev = applyEventsToMessages({}, [messageEvent('a'), messageEvent('b', 'youtube:d')])
+    const batch = openBatch(prev)
+    expect(applyToBatch(batch, ageFlag)).toEqual({ kind: 'flagged' })
+    // The same flag again marks nothing new; neither does one for an author with no row, or for a
+    // chat with no buffer.
+    expect(applyToBatch(batch, ageFlag)).toEqual({ kind: 'none' })
+    expect(applyToBatch(batch, { ...ageFlag, authorId: 'u9' })).toEqual({ kind: 'none' })
+    expect(applyToBatch(batch, { ...ageFlag, channelId: 'youtube:gone' })).toEqual({ kind: 'none' })
+    expect(closeBatch(batch)['youtube:d']).toBe(prev['youtube:d'])
+  })
+
+  it('reports clears, avatar back-fills, channel lists and status as no row change', () => {
+    const prev = applyEventsToMessages({}, [messageEvent('a')])
+    const batch = openBatch(prev)
+    const others: ChatEvent[] = [
+      { kind: 'clear', channelId: 'youtube:c', target: { messageId: 'a' } },
+      {
+        kind: 'authorUpdate',
+        channelId: 'youtube:c',
+        login: 'alice',
+        avatarUrl: 'https://x/a.png'
+      },
+      { kind: 'status', channelId: 'youtube:c', status: { state: 'connected' } },
+      { kind: 'channels', channels: [] }
+    ]
+    for (const event of others) {
+      expect(applyToBatch(batch, event)).toEqual({ kind: 'none' })
+    }
+    expect(closeBatch(batch)).toEqual({})
+    expect(prev['youtube:c']).toEqual([message('a')])
+  })
+})
 
 describe('applyEventsToMessages', () => {
   it('appends distinct messages in order', () => {
@@ -225,6 +323,26 @@ describe('applyEventsToMessages', () => {
     ])
     expect(Object.keys(out)).toEqual(['youtube:c'])
   })
+
+  it('takes a message again when its channel is removed and re-added in one batch', () => {
+    const seeded = applyEventsToMessages({}, [messageEvent('a')])
+    const out = applyEventsToMessages(seeded, [
+      messageEvent('b'),
+      { kind: 'channels', channels: [] },
+      { kind: 'channels', channels: [{ id: 'youtube:c' } as ChannelInfo] },
+      messageEvent('a')
+    ])
+    expect(out['youtube:c']?.map((m) => m.id)).toEqual(['a'])
+  })
+
+  it('returns prev for a flag on a chat with no buffer', () => {
+    const prev = applyEventsToMessages({}, [messageEvent('a')])
+    const next = applyEventsToMessages(prev, [
+      { kind: 'authorFlag', channelId: 'youtube:none', authorId: 'u1', reason: 'x' }
+    ])
+    expect(next).toBe(prev)
+    expect(Object.keys(next)).toEqual(['youtube:c'])
+  })
 })
 
 describe('applyEventsToMessages replace', () => {
@@ -281,6 +399,123 @@ describe('applyEventsToMessages replace', () => {
     const backlog: ChatMessage = { ...message('held-2'), timestamp: 200, held: { actions: [] } }
     const out = applyEventsToMessages(seeded, [replaceEvent(backlog)])
     expect(out['youtube:c']?.map((m) => m.id)).toEqual(['m1', 'held-2', 'm3'])
+  })
+
+  it('keeps a deleted row deleted, without a held card, when a replacement follows', () => {
+    const seeded = applyEventsToMessages({}, [messageEvent('a')])
+    const out = applyEventsToMessages(seeded, [
+      { kind: 'clear', channelId: 'youtube:c', target: { messageId: 'a' } },
+      replaceEvent(heldMessage('a'))
+    ])
+    const row = out['youtube:c']?.[0]
+    expect(row?.deleted).toBe(true)
+    expect(row?.held).toBeUndefined()
+  })
+
+  it('keeps what the row learnt when a late back-fill replaces it from an older copy', () => {
+    const original = message('a')
+    const seeded = applyEventsToMessages({}, [
+      {
+        kind: 'message',
+        channelId: 'youtube:c',
+        message: { ...original, ping: { color: '#ff0000' }, flagged: true, termMatch: true }
+      },
+      {
+        kind: 'authorUpdate',
+        channelId: 'youtube:c',
+        login: 'alice',
+        avatarUrl: 'https://a.example/a.png'
+      },
+      {
+        kind: 'authorFlag',
+        channelId: 'youtube:c',
+        authorId: 'u1',
+        reason: 'account under 7 days old'
+      }
+    ])
+    const backfill: ChatMessage = { ...original, reward: { id: 'r1', name: 'Hydrate' } }
+    const row = applyEventsToMessages(seeded, [replaceEvent(backfill)])['youtube:c']?.[0]
+    expect(row).toMatchObject({
+      reward: { id: 'r1', name: 'Hydrate' },
+      author: { avatarUrl: 'https://a.example/a.png' },
+      ping: { color: '#ff0000' },
+      flagged: true,
+      termMatch: true,
+      flagReason: 'account under 7 days old'
+    })
+  })
+
+  it('keeps a full 500-row buffer at 500 after an unbuffered held replacement', () => {
+    const seeded = applyEventsToMessages(
+      {},
+      Array.from({ length: 500 }, (_, i) => messageEvent(`m${i}`)),
+      500
+    )
+    const out = applyEventsToMessages(seeded, [replaceEvent(heldMessage('late-held'))], 500)
+    expect(out['youtube:c']).toHaveLength(500)
+    expect(out['youtube:c']?.some((m) => m.id === 'late-held')).toBe(true)
+  })
+
+  it('surfaces an unbuffered replacement that is both hidden and held as a struck row only', () => {
+    const seeded = applyEventsToMessages({}, [messageEvent('a')])
+    const out = applyEventsToMessages(seeded, [
+      replaceEvent({ ...heldMessage('hidden-held'), deleted: true })
+    ])
+    const row = out['youtube:c']?.find((m) => m.id === 'hidden-held')
+    expect(row?.deleted).toBe(true)
+    expect(row?.held).toBeUndefined()
+  })
+
+  it.each([3, 250])(
+    'holds 500 rows plus at most 200 carried review rows (%i review rows in the cut)',
+    (reviewCount) => {
+      const review = Array.from({ length: reviewCount }, (_, i) =>
+        i % 2 === 0 ? flaggedEvent(`r${i}`) : messageEventOf(heldMessage(`r${i}`))
+      )
+      const plain = Array.from({ length: 520 }, (_, i) => messageEvent(`m${i}`))
+      const list = applyEventsToMessages({}, [...review, ...plain], 500)['youtube:c'] ?? []
+      const carried = Math.min(reviewCount, 200)
+      expect(list).toHaveLength(500 + carried)
+      expect(list[0]?.id).toBe(`r${reviewCount - carried}`)
+      expect(list[carried]?.id).toBe('m20')
+    }
+  )
+
+  function messageEventOf(msg: ChatMessage): ChatEvent {
+    return { kind: 'message', channelId: msg.channelId, message: msg }
+  }
+})
+
+describe('the renderer buffer and main’s replay ring', () => {
+  it('end in the same rows, order and sticky fields for the same events', () => {
+    const held: ChatMessage = { ...message('h', 'youtube:c', 'u3'), held: { actions: [] } }
+    const events: ChatEvent[] = [
+      messageEvent('a', 'youtube:c', 'u1'),
+      messageEvent('b', 'youtube:c', 'u2'),
+      { kind: 'message', channelId: 'youtube:c', message: held },
+      messageEvent('c', 'youtube:c', 'u1'),
+      { kind: 'clear', channelId: 'youtube:c', target: { messageId: 'h' } },
+      { kind: 'replace', channelId: 'youtube:c', message: { ...held } },
+      { kind: 'clear', channelId: 'youtube:c', target: { messageId: 'b' } },
+      { kind: 'replace', channelId: 'youtube:c', message: message('b', 'youtube:c', 'u2') },
+      { kind: 'authorFlag', channelId: 'youtube:c', authorId: 'u1', reason: 'new account' },
+      { kind: 'replace', channelId: 'youtube:c', message: message('a', 'youtube:c', 'u1') }
+    ]
+    const ring = new EventBacklog(() => 500)
+    for (const event of structuredClone(events)) {
+      ring.record(event)
+    }
+    const replay = ring
+      .snapshot()
+      .flatMap((event) => (event.kind === 'message' ? [event.message] : []))
+    const buffer = applyEventsToMessages({}, structuredClone(events), 500)['youtube:c']
+    expect(replay).toEqual(buffer)
+    expect(replay.map((m) => [m.id, m.deleted, m.held, m.flagReason])).toEqual([
+      ['a', undefined, undefined, 'new account'],
+      ['b', true, undefined, undefined],
+      ['h', true, undefined, undefined],
+      ['c', undefined, undefined, 'new account']
+    ])
   })
 })
 

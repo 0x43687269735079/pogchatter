@@ -19,3 +19,36 @@ export class NotLoggedInError extends Error {
     this.name = 'NotLoggedInError'
   }
 }
+
+/** The HTTP status youtubei.js reported for a failed InnerTube request, if the error has one. */
+export function httpStatusOf(error: unknown): number | undefined {
+  if (!(error instanceof Error)) {
+    return undefined
+  }
+  const match = /failed with status code (\d{3})/.exec(error.message)
+  return match?.[1] === undefined ? undefined : Number(match[1])
+}
+
+/**
+ * The login, logout or channel selection changed while an operation that began under the earlier
+ * session was still running. The operation stopped without sending, installing or deleting
+ * anything.
+ */
+export class SessionChangedError extends Error {
+  constructor() {
+    super('Your YouTube login changed while this was in progress — try again')
+    this.name = 'SessionChangedError'
+  }
+}
+
+/**
+ * A write (a chat message or a moderation action) was dispatched but YouTube's answer never arrived
+ * (network error, abort, timeout) or was a 5xx, so it may or may not have taken effect. It is never
+ * sent again automatically: a replay could post or act twice.
+ */
+export class DeliveryUnknownError extends Error {
+  constructor(cause: unknown) {
+    super('YouTube did not confirm this — check the chat before trying again', { cause })
+    this.name = 'DeliveryUnknownError'
+  }
+}

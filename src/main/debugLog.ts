@@ -17,6 +17,21 @@ let enabled = false
 let logPath: string | undefined
 let stream: WriteStream | undefined
 
+/** Development-only env flags: tracing and capture opt-ins that may print chat data to stdout. */
+export type DevFlag =
+  | 'POGCHATTER_SEND_DEBUG'
+  | 'POGCHATTER_YT_SIGNALER_DEBUG'
+  | 'POGCHATTER_YT_CAPTURE_UNKNOWN'
+
+/**
+ * Whether a development-only env flag is set to `1`. Read at each call, and never honoured in a
+ * packaged build: these flags are dev knobs, like the proxy and renderer-URL scrub in index.ts.
+ * The env check runs first so the usual (flag-off) path never touches electron's `app`.
+ */
+export function devFlag(name: DevFlag): boolean {
+  return process.env[name] === '1' && !app.isPackaged
+}
+
 /** Whether `--debug-log` was passed, so callers can skip building per-event log data. */
 export function debugLogEnabled(): boolean {
   return enabled

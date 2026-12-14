@@ -983,6 +983,47 @@ body,
   color: var(--warn);
   margin-right: 5px;
 }
+/* The same markers on a card (Super Chat, membership, sub, bits, held). A card's colour comes from
+   the platform or the card kind, so each marker gets an opaque --bg backing: its text colour
+   (--err, --warn, --ok, the corrected origin colour) is then at least 4.5:1 in both themes
+   whatever the card (checked in color.test.ts). The origin pill is named as well: its own rule,
+   further down, sets a transparent background and would otherwise win at equal specificity. */
+.pc-card-tags:empty {
+  display: none;
+}
+.pc-card-tags > *,
+.pc-card-tags > .pc-origin {
+  background: var(--bg);
+}
+.pc-card-tags > .pc-origin:hover {
+  background: var(--bgElev);
+}
+.pc-card-tags > .pc-mon-tag,
+.pc-card-tags > .pc-note-tag {
+  padding: 1px 3px;
+  border-radius: var(--radius);
+}
+/* A monitored author's card, and a card a moderator removed (which outranks it): the outline of a
+   plain row's accent, since a card's left edge already carries its own colour. */
+.pc-hl.mon,
+.pc-held.mon,
+.pc-bits.mon {
+  outline: 1px solid var(--ok);
+  outline-offset: -1px;
+}
+.pc-hl.del,
+.pc-held.del,
+.pc-bits.del {
+  outline: 1px solid var(--err);
+  outline-offset: -1px;
+}
+.pc-hl.del .pc-sc-body,
+.pc-hl.del .pc-hl-member-body,
+.pc-hl.del .pc-hl-sub-body,
+.pc-held.del .pc-held-text,
+.pc-bits.del .pc-text {
+  text-decoration: line-through;
+}
 .pc-mod-alerts {
   display: flex;
   gap: 14px;

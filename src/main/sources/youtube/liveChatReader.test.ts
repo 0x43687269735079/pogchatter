@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   findModerationActivityContinuation,
   LiveChatReader,
@@ -57,7 +57,7 @@ describe('LiveChatReader cancellation', () => {
     const inflight = deferred<unknown>()
     const actions = { execute: vi.fn().mockReturnValue(inflight.promise) }
     const handler = handlers()
-    const reader = new LiveChatReader(actions as never, 'youtube:x', 'c0', false, handler)
+    const reader = new LiveChatReader((() => actions) as never, 'youtube:x', 'c0', false, handler)
 
     reader.start()
     reader.stop()
@@ -78,7 +78,7 @@ describe('LiveChatReader cancellation', () => {
     }
     const onMessages = vi.fn()
     const reader = new LiveChatReader(
-      actions as never,
+      (() => actions) as never,
       'youtube:x',
       'c0',
       false,
@@ -107,7 +107,13 @@ describe('LiveChatReader failure handling', () => {
         .mockRejectedValueOnce(new Error('net'))
         .mockResolvedValue(liveResponse([]))
       const handler = handlers()
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handler)
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handler
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(300_000)
@@ -126,7 +132,13 @@ describe('LiveChatReader failure handling', () => {
       // Every request hangs forever — the poll ceiling must turn each into a failure and retry.
       const execute = vi.fn().mockReturnValue(new Promise(() => {}))
       const handler = handlers()
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handler)
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handler
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(600_000)
@@ -148,7 +160,7 @@ describe('LiveChatReader failure handling', () => {
       // Mirror the real wiring: the owner tears the reader down on onBroken (re-bootstraps a fresh one).
       const onBroken = vi.fn(() => reader?.stop())
       reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -171,7 +183,7 @@ describe('LiveChatReader failure handling', () => {
       const onEnd = vi.fn()
       const execute = vi.fn().mockResolvedValue({ data: { continuationContents: {} } })
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -212,7 +224,7 @@ describe('LiveChatReader failure handling', () => {
         .mockResolvedValueOnce(unrecognizedContinuation) // continuation type drifted
         .mockResolvedValue(liveResponse([textAction]))
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -239,7 +251,7 @@ describe('LiveChatReader failure handling', () => {
       const execute = vi.fn().mockRejectedValue(auth401)
       const onAuthError = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -261,7 +273,7 @@ describe('LiveChatReader failure handling', () => {
       const execute = vi.fn().mockRejectedValue(new Error('network'))
       const onAuthError = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -286,7 +298,7 @@ describe('LiveChatReader failure handling', () => {
       // Mirror the real wiring: the owner tears the reader down on onBroken.
       const onBroken = vi.fn(() => reader?.stop())
       reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -310,7 +322,13 @@ describe('LiveChatReader cadence', () => {
     try {
       // Server suggests 10s, but each poll carries a message → poll at the 1s active cadence.
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0)
@@ -329,7 +347,13 @@ describe('LiveChatReader cadence', () => {
     vi.useFakeTimers()
     try {
       const execute = vi.fn().mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // poll 1 (empty) → next in 2s
@@ -353,7 +377,13 @@ describe('LiveChatReader cadence', () => {
         .fn()
         .mockResolvedValueOnce(liveResponse([], 'next', 10_000)) // empty → backs off to 2s
         .mockResolvedValue(liveResponse([textAction], 'next', 10_000)) // messages → 1s again
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // poll 1 (empty) → next in 2s
@@ -371,7 +401,13 @@ describe('LiveChatReader cadence', () => {
     vi.useFakeTimers()
     try {
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 5000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', true, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        true,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0)
@@ -392,7 +428,13 @@ describe('LiveChatReader signaler integration', () => {
     vi.useFakeTimers()
     try {
       const execute = vi.fn().mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // poll 1 → next scheduled in 2s
@@ -413,7 +455,13 @@ describe('LiveChatReader signaler integration', () => {
         .fn()
         .mockRejectedValueOnce(new Error('net'))
         .mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // poll 1 fails → backoff of at least 5s scheduled
@@ -445,7 +493,13 @@ describe('LiveChatReader signaler integration', () => {
         .fn()
         .mockReturnValueOnce(firstPoll)
         .mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start() // poll 1 is in flight
       reader.nudge(undefined) // lands mid-poll
@@ -470,7 +524,13 @@ describe('LiveChatReader signaler integration', () => {
         .fn()
         .mockReturnValueOnce(first.promise)
         .mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start() // poll 1 is in flight, awaiting `first`
       reader.nudge(undefined) // lands mid-poll → re-poll once after it finishes
@@ -488,7 +548,13 @@ describe('LiveChatReader signaler integration', () => {
     try {
       // Empty polls: the push delivers via nudges, so the backstop only checks in periodically.
       const execute = vi.fn().mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.setSignalDriven(true)
       reader.start()
@@ -509,7 +575,13 @@ describe('LiveChatReader signaler integration', () => {
     try {
       // Messages every poll but no nudges = a silently-stalled signaler; the backstop must catch up.
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.setSignalDriven(true)
       reader.start()
@@ -529,7 +601,13 @@ describe('LiveChatReader signaler integration', () => {
     vi.useFakeTimers()
     try {
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.setSignalDriven(true)
       reader.start()
@@ -565,7 +643,13 @@ describe('LiveChatReader parse health', () => {
         // Batch 3: a different new type → one more warning.
         .mockResolvedValueOnce(liveResponse([{ anotherNewAction: {} }]))
         .mockReturnValue(new Promise(() => {}))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0)
@@ -600,7 +684,13 @@ describe('LiveChatReader parse health', () => {
           .mockResolvedValueOnce(liveResponse([textAction]))
           .mockReturnValue(new Promise(() => {}))
       }
-      const reader = new LiveChatReader(actions as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => actions) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await Promise.resolve()
@@ -627,7 +717,7 @@ describe('LiveChatReader sustained degradation', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse(unhealthyBatch))
       const onDegraded = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -660,7 +750,7 @@ describe('LiveChatReader sustained degradation', () => {
         .mockResolvedValue(liveResponse(cleanBatch))
       const onDegraded = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -687,7 +777,7 @@ describe('LiveChatReader sustained degradation', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse(trickle))
       const onDegraded = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -717,7 +807,7 @@ describe('LiveChatReader sustained degradation', () => {
         .mockResolvedValue(liveResponse(unhealthyBatch))
       const onDegraded = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -751,7 +841,7 @@ describe('LiveChatReader sustained degradation', () => {
         .mockResolvedValue(liveResponse(cleanBatch))
       const onDegraded = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -846,7 +936,13 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
         .fn()
         .mockResolvedValueOnce(withViewSelector()) // first poll carries the view selector
         .mockResolvedValue(liveResponse([textAction], 'next', 5000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'top', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'top',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // poll 1 (Top chat) → switch + immediate re-poll
@@ -871,7 +967,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
         .mockResolvedValue(liveResponse([], 'next', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'top',
         false,
@@ -895,15 +991,17 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
     vi.useFakeTimers()
     try {
       // YouTube's reload on the Live continuation repeats the chat's recent messages (captures):
-      // both responses are history; only what arrives after them is live.
+      // both responses are history; only what arrives after them is live. Each response now has
+      // its own line (they used to share one), because a reload's repeat of a line already passed
+      // on is dropped; the reload's line is older than the newest opening line, so it is history.
       const execute = vi
         .fn()
-        .mockResolvedValueOnce(withViewSelector([textAction]))
-        .mockResolvedValueOnce(liveResponse([textAction], 'next', 5000))
-        .mockResolvedValue(liveResponse([textAction], 'after', 5000))
+        .mockResolvedValueOnce(withViewSelector([textAt('opening', START)]))
+        .mockResolvedValueOnce(liveResponse([textAt('reloaded', START - 1000)], 'next', 5000))
+        .mockResolvedValue(liveResponse([textAt('later', START - 5000)], 'after', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'top',
         false,
@@ -929,7 +1027,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -977,10 +1075,12 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
     return flags
   }
 
-  it('counts a line sent after the reader started as live, even in the history response', async () => {
+  it('marks a first-answer line as history even when sent after the reader started', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(START)
     try {
+      // Changed on purpose: `during` used to be live because YouTube's timestamp was after the
+      // local clock at start. The local clock no longer decides; the whole first answer is history.
       const execute = vi
         .fn()
         .mockResolvedValue(
@@ -988,7 +1088,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
         )
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -996,17 +1096,19 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       )
       reader.start()
       await vi.advanceTimersByTimeAsync(1000)
-      expect(snapshotFlags(onMessages)).toEqual({ before: true, during: false })
+      expect(snapshotFlags(onMessages)).toEqual({ before: true, during: true })
       reader.stop()
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('keeps a late first answer’s new lines live after earlier polls failed', async () => {
+  it('marks a late first answer’s lines as history after earlier polls failed', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(START)
     try {
+      // Changed on purpose: `meanwhile` used to be live because it was timestamped after the local
+      // clock at start. A first answer is all history however late it comes.
       const execute = vi
         .fn()
         .mockRejectedValueOnce(new Error('fetch failed'))
@@ -1016,7 +1118,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
         )
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -1024,7 +1126,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       )
       reader.start()
       await vi.advanceTimersByTimeAsync(120_000)
-      expect(snapshotFlags(onMessages)).toMatchObject({ before: true, meanwhile: false })
+      expect(snapshotFlags(onMessages)).toMatchObject({ before: true, meanwhile: true })
       reader.stop()
     } finally {
       vi.useRealTimers()
@@ -1050,7 +1152,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
         .mockResolvedValue(liveResponse([textAt('old-again', START - 60_000)], 'n', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -1072,7 +1174,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'next', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         true,
@@ -1096,7 +1198,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse([textAction], 'after', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'c0',
         false,
@@ -1123,7 +1225,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse([], 'next', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'top',
         false,
@@ -1190,7 +1292,7 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
       const execute = vi.fn().mockResolvedValue(liveResponse([], 'next', 5000))
       const onMessages = vi.fn()
       const reader = new LiveChatReader(
-        { execute } as never,
+        (() => ({ execute })) as never,
         'youtube:x',
         'top',
         false,
@@ -1216,7 +1318,13 @@ describe('LiveChatReader live-chat selection (CUB-7)', () => {
     vi.useFakeTimers()
     try {
       const execute = vi.fn().mockResolvedValue(liveResponse([], 'next', 10_000))
-      const reader = new LiveChatReader({ execute } as never, 'youtube:x', 'c0', false, handlers())
+      const reader = new LiveChatReader(
+        (() => ({ execute })) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
 
       reader.start()
       await vi.advanceTimersByTimeAsync(0) // poll 1 (no timestamp)
@@ -1244,7 +1352,7 @@ describe('LiveChatReader rawSink', () => {
       .mockReturnValue(new Promise(() => {}))
     const rawSink = vi.fn()
     const reader = new LiveChatReader(
-      { execute } as never,
+      (() => ({ execute })) as never,
       'youtube:x',
       'c0',
       false,
@@ -1258,6 +1366,67 @@ describe('LiveChatReader rawSink', () => {
     expect(rawSink).toHaveBeenNthCalledWith(1, textAction)
     expect(rawSink).toHaveBeenNthCalledWith(2, unknownAction)
     reader.stop()
+  })
+})
+
+describe('LiveChatReader client per poll', () => {
+  it('asks its owner for the client before every poll and uses the one it gets', async () => {
+    vi.useFakeTimers()
+    try {
+      const first = { execute: vi.fn().mockResolvedValue(liveResponse([], 'from-first')) }
+      const second = { execute: vi.fn().mockResolvedValue(liveResponse([], 'from-second')) }
+      let current = first
+      const reader = new LiveChatReader(
+        (() => current) as never,
+        'youtube:x',
+        'c0',
+        false,
+        handlers()
+      )
+
+      reader.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(first.execute).toHaveBeenCalledTimes(1)
+
+      current = second
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      expect(first.execute).toHaveBeenCalledTimes(1)
+      expect(second.execute.mock.calls[0]?.[1]).toMatchObject({ continuation: 'from-first' })
+      expect(second.execute.mock.calls[1]?.[1]).toMatchObject({ continuation: 'from-second' })
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('sends nothing while there is no client, counts failed polls, then resumes', async () => {
+    vi.useFakeTimers()
+    try {
+      const client = { execute: vi.fn().mockResolvedValue(liveResponse([], 'next')) }
+      let current: typeof client | undefined
+      const handler = handlers({ onAuthError: vi.fn(), onBroken: vi.fn() })
+      const reader = new LiveChatReader((() => current) as never, 'youtube:x', 'c0', false, handler)
+
+      reader.start()
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(client.execute).not.toHaveBeenCalled()
+      expect(handler.onStall).toHaveBeenCalledTimes(1)
+      expect(handler.onAuthError).not.toHaveBeenCalled()
+
+      // Enough of them in a row and the owner is asked to open the chat again.
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(handler.onBroken).toHaveBeenCalledTimes(1)
+      expect(client.execute).not.toHaveBeenCalled()
+
+      current = client
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(client.execute.mock.calls[0]?.[1]).toMatchObject({ continuation: 'c0' })
+      expect(handler.onResume).toHaveBeenCalledTimes(1)
+      reader.stop()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -1317,5 +1486,437 @@ describe('findModerationActivityContinuation', () => {
     expect(findModerationActivityContinuation(undefined)).toBeUndefined()
     expect(findModerationActivityContinuation({})).toBeUndefined()
     expect(findModerationActivityContinuation(null)).toBeUndefined()
+  })
+})
+
+/**
+ * Which lines are history is decided from YouTube's own timestamps only. Ids, handles and channel
+ * ids are made up in YouTube's formats (40-character message ids starting `ChwKGk`, `UC` +
+ * 22-character channel ids, 11-character video ids).
+ */
+describe('LiveChatReader history from YouTube timestamps', () => {
+  const SOURCE = 'youtube:Rk4pW8nHs2B'
+  const AUTHOR = 'UCw5nJ2xYt8Lq3Zb6Mf1Kc9D'
+  /** YouTube's time when the chat is opened (epoch ms). */
+  const T = Date.parse('2026-12-13T20:00:00Z')
+  const DAY = 24 * 60 * 60_000
+
+  function msgId(tag: string): string {
+    return `ChwKGkN${tag}`.padEnd(40, 'Q')
+  }
+
+  /** A text item YouTube timestamps at `ms`, or leaves untimed. */
+  function textItem(tag: string, ms: number | undefined): unknown {
+    return {
+      liveChatTextMessageRenderer: {
+        id: msgId(tag),
+        authorName: { simpleText: '@brisk_marten' },
+        authorExternalChannelId: AUTHOR,
+        message: { runs: [{ text: 'hello' }] },
+        ...(ms !== undefined ? { timestampUsec: String(ms * 1000) } : {})
+      }
+    }
+  }
+
+  /** A held-for-review item: the outer renderer and the wrapped message each carry a time. */
+  function heldItem(tag: string, outerMs: number | undefined, innerMs: number | undefined) {
+    return {
+      liveChatAutoModMessageRenderer: {
+        id: msgId(tag),
+        headerText: { runs: [{ text: 'This message is held for review.' }] },
+        autoModeratedItem: textItem(tag, innerMs),
+        ...(outerMs !== undefined ? { timestampUsec: String(outerMs * 1000) } : {})
+      }
+    }
+  }
+
+  function add(item: unknown): unknown {
+    return { addChatItemAction: { item } }
+  }
+
+  function line(tag: string, ms: number | undefined): unknown {
+    return add(textItem(tag, ms))
+  }
+
+  function replace(tag: string, item: unknown): unknown {
+    return { replaceChatItemAction: { targetItemId: msgId(tag), replacementItem: item } }
+  }
+
+  /** An answer whose next continuation is `continuation`, offered as the given kind. */
+  function answer(
+    actions: unknown[],
+    continuation: string,
+    kind: 'timed' | 'invalidation' | 'reload' = 'invalidation'
+  ): unknown {
+    const data = { continuation, timeoutMs: 5000 }
+    return {
+      continuationContents: {
+        liveChatContinuation: { actions, continuations: [{ [`${kind}ContinuationData`]: data }] }
+      }
+    }
+  }
+
+  /**
+   * A first answer on the default Top chat view, offering the Live chat view's reload — the reader
+   * asks `live-reload` next. `protoCreationMs` sits where captures show it, on the invalidation id.
+   */
+  function topChat(actions: unknown[], protoCreationMs?: number): unknown {
+    const subMenuItems = [
+      { selected: true, continuation: { reloadContinuationData: { continuation: 'top-reload' } } },
+      { selected: false, continuation: { reloadContinuationData: { continuation: 'live-reload' } } }
+    ]
+    const invalidationId =
+      protoCreationMs === undefined ? {} : { protoCreationTimestampMs: String(protoCreationMs) }
+    const next = { continuation: 'top-next', timeoutMs: 5000, invalidationId }
+    return {
+      continuationContents: {
+        liveChatContinuation: {
+          actions,
+          continuations: [{ invalidationContinuationData: next }],
+          header: {
+            liveChatHeaderRenderer: {
+              viewSelector: { sortFilterSubMenuRenderer: { subMenuItems } }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Each delivered message or replacement, in order, as `[id, is history]`. */
+  type Marks = Array<[string, boolean]>
+
+  /** Poll `answers` in order (then hang) and return what the reader passed on. */
+  async function read(
+    answers: unknown[],
+    options: { page?: unknown; replay?: boolean } = {}
+  ): Promise<{ messages: Marks; replacements: Marks; execute: ReturnType<typeof vi.fn> }> {
+    const messages: Marks = []
+    const replacements: Marks = []
+    const execute = vi.fn()
+    for (const data of answers) {
+      // An Error stands for a poll that fails outright instead of answering.
+      if (data instanceof Error) {
+        execute.mockRejectedValueOnce(data)
+      } else {
+        execute.mockResolvedValueOnce({ data })
+      }
+    }
+    execute.mockReturnValue(new Promise(() => {}))
+    const reader = new LiveChatReader(
+      (() => ({ execute })) as never,
+      SOURCE,
+      'opening',
+      options.replay ?? false,
+      handlers({
+        onMessages: (batch) => messages.push(...batch.map(mark)),
+        onReplacements: (batch) => replacements.push(...batch.map(mark))
+      })
+    )
+    reader.start(options.page)
+    await vi.advanceTimersByTimeAsync(60_000)
+    reader.stop()
+    return { messages, replacements, execute }
+  }
+
+  function mark(message: { id: string; snapshot?: boolean }): [string, boolean] {
+    return [message.id, message.snapshot === true]
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(T)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('gives the same history marks with the local clock a day slow or a day fast', async () => {
+    const session = (): unknown[] => [
+      topChat([line('first', T - 60_000), line('newest', T - 1000)]),
+      answer(
+        [
+          line('newest', T - 1000),
+          line('older', T - 30_000),
+          line('untimed', undefined),
+          line('newer', T + 2000)
+        ],
+        'delta-1'
+      ),
+      answer([line('later', T - 600_000)], 'delta-2')
+    ]
+    const expected: Marks = [
+      [msgId('first'), true],
+      [msgId('newest'), true],
+      [msgId('older'), true],
+      [msgId('untimed'), true],
+      [msgId('newer'), false],
+      [msgId('later'), false]
+    ]
+    for (const localClock of [T - DAY, T, T + DAY]) {
+      vi.setSystemTime(localClock)
+      const { messages } = await read(session())
+      expect(messages, `local clock ${localClock - T} ms from YouTube's`).toEqual(expected)
+    }
+  })
+
+  it('marks every opening line as history, from a first poll or a page snapshot', async () => {
+    const opening = (): unknown => answer([line('past', T - 1000), line('ahead', T + DAY)], 'd1')
+    const expected: Marks = [
+      [msgId('past'), true],
+      [msgId('ahead'), true]
+    ]
+    expect((await read([opening()])).messages).toEqual(expected)
+    expect((await read([], { page: opening() })).messages).toEqual(expected)
+  })
+
+  it('in a reload, only a line newer than the newest opening line is live', async () => {
+    const { messages, execute } = await read([
+      topChat([line('fence', T)]),
+      answer([line('newer', T + 1), line('older', T - 1), line('untimed', undefined)], 'delta-1')
+    ])
+    expect(execute.mock.calls[1]?.[1]).toMatchObject({ continuation: 'live-reload' })
+    expect(messages).toEqual([
+      [msgId('fence'), true],
+      [msgId('newer'), false],
+      [msgId('older'), true],
+      [msgId('untimed'), true]
+    ])
+  })
+
+  it('keeps a reload line timestamped exactly at the newest opening line as history', async () => {
+    const { messages } = await read([
+      topChat([line('fence', T)]),
+      answer([line('same-instant', T)], 'delta-1')
+    ])
+    expect(messages).toEqual([
+      [msgId('fence'), true],
+      [msgId('same-instant'), true]
+    ])
+  })
+
+  it('takes the newest opening line whatever order the opening lines come in', async () => {
+    const opening = [line('a', T - 60_000), line('b', T), line('c', T - 30_000)]
+    const orders = [
+      [0, 1, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0]
+    ]
+    for (const order of orders) {
+      const { messages } = await read([
+        topChat(order.map((index) => opening[index])),
+        answer([line('between', T - 1000), line('after', T + 1000)], 'delta-1')
+      ])
+      expect(messages.slice(3), `opening order ${order.join()}`).toEqual([
+        [msgId('between'), true],
+        [msgId('after'), false]
+      ])
+    }
+  })
+
+  it('does not pass on a reload’s repeat of a line already passed on', async () => {
+    const repeat = line('repeat', T)
+    const { messages } = await read([
+      topChat([repeat]),
+      answer([repeat, line('fresh', T + 1000), line('fresh', T + 1000), repeat], 'delta-1')
+    ])
+    expect(messages).toEqual([
+      [msgId('repeat'), true],
+      [msgId('fresh'), false]
+    ])
+  })
+
+  it('marks the whole reload as history when no opening line carried a timestamp', async () => {
+    // The untimed opening line gets the local clock as its time; that must not become the fence.
+    const { messages } = await read([
+      topChat([line('untimed', undefined)]),
+      answer([line('timed', T + DAY)], 'delta-1'),
+      answer([line('later', T)], 'delta-2')
+    ])
+    expect(messages).toEqual([
+      [msgId('untimed'), true],
+      [msgId('timed'), true],
+      [msgId('later'), false]
+    ])
+  })
+
+  it('does not use the continuation’s creation time as the fence', async () => {
+    // A creation time an hour ahead of every line would make `during` history if it were the fence.
+    const { messages } = await read([
+      topChat([line('fence', T)], T + 3_600_000),
+      answer([line('during', T + 3000)], 'delta-1')
+    ])
+    expect(messages).toEqual([
+      [msgId('fence'), true],
+      [msgId('during'), false]
+    ])
+  })
+
+  it('stays in the opening while YouTube hands the opening continuation back', async () => {
+    const { messages, execute } = await read([
+      answer([line('one', T)], 'opening'),
+      answer([line('two', T + 5000)], 'delta-1'),
+      answer([line('three', T - 5000)], 'delta-2')
+    ])
+    expect(execute.mock.calls[1]?.[1]).toMatchObject({ continuation: 'opening' })
+    expect(messages).toEqual([
+      [msgId('one'), true],
+      [msgId('two'), true],
+      [msgId('three'), false]
+    ])
+  })
+
+  it('stays in the reload while YouTube hands the reload continuation back', async () => {
+    const { messages, execute } = await read([
+      topChat([line('fence', T)]),
+      answer([line('seen', T + 1000)], 'live-reload'),
+      answer([line('seen', T + 1000), line('old', T - 5000), line('new', T + 2000)], 'delta-1'),
+      answer([line('delta', T - 5000)], 'delta-2')
+    ])
+    expect(execute.mock.calls[2]?.[1]).toMatchObject({ continuation: 'live-reload' })
+    expect(messages).toEqual([
+      [msgId('fence'), true],
+      [msgId('seen'), false],
+      [msgId('old'), true],
+      [msgId('new'), false],
+      [msgId('delta'), false]
+    ])
+  })
+
+  it('still treats the reload as a reload after the poll for it failed first', async () => {
+    const unreadable = { continuationContents: { liveChatContinuation: { actions: [] } } }
+    const failures: Array<[string, unknown]> = [
+      ['a rejected poll', new Error('fetch failed')],
+      ['an answer with no continuation', unreadable]
+    ]
+    for (const [name, failure] of failures) {
+      const { messages, execute } = await read([
+        topChat([line('fence', T)]),
+        failure,
+        answer([line('fence', T), line('newer', T + 2000), line('older', T - 2000)], 'delta-1')
+      ])
+      expect(execute.mock.calls[2]?.[1], name).toMatchObject({ continuation: 'live-reload' })
+      expect(messages, name).toEqual([
+        [msgId('fence'), true],
+        [msgId('newer'), false],
+        [msgId('older'), true]
+      ])
+    }
+  })
+
+  it('treats the answer to a reload continuation offered mid-session as a reload', async () => {
+    const { messages } = await read([
+      answer([line('fence', T)], 'delta-1'),
+      answer([line('live', T - 5000)], 'mid-reload', 'reload'),
+      answer(
+        [line('live', T - 5000), line('missed', T + 3000), line('stale', T - 3000)],
+        'delta-2'
+      ),
+      answer([line('after', T - 9000)], 'delta-3')
+    ])
+    expect(messages).toEqual([
+      [msgId('fence'), true],
+      [msgId('live'), false],
+      [msgId('missed'), false],
+      [msgId('stale'), true],
+      [msgId('after'), false]
+    ])
+  })
+
+  it('marks every line and replacement of a replay as history', async () => {
+    const { messages, replacements } = await read(
+      [
+        answer([line('one', T + DAY)], 'r1', 'timed'),
+        answer([line('two', T + DAY), replace('one', textItem('one', T + DAY))], 'r2', 'timed')
+      ],
+      { replay: true }
+    )
+    expect(messages).toEqual([
+      [msgId('one'), true],
+      [msgId('two'), true]
+    ])
+    expect(replacements).toEqual([[msgId('one'), true]])
+  })
+
+  it('classifies a replacement like an added line, by its item’s timestamp', async () => {
+    const { replacements } = await read([
+      topChat([line('fence', T), replace('opening', textItem('opening', T - 1000))]),
+      answer(
+        [
+          replace('newer', textItem('newer', T + 2000)),
+          replace('older', textItem('older', T - 2000)),
+          replace('equal', textItem('equal', T)),
+          replace('untimed', textItem('untimed', undefined)),
+          // A replacement for a line already passed on is an update, not a repeat: still passed on.
+          replace('fence', textItem('fence', T + 2000))
+        ],
+        'delta-1'
+      ),
+      answer([replace('delta', textItem('delta', T - 9000))], 'delta-2')
+    ])
+    expect(replacements).toEqual([
+      [msgId('opening'), true],
+      [msgId('newer'), false],
+      [msgId('older'), true],
+      [msgId('equal'), true],
+      [msgId('untimed'), true],
+      [msgId('fence'), false],
+      [msgId('delta'), false]
+    ])
+  })
+
+  it('reads a held message’s time from the wrapped item too, needing both newer', async () => {
+    const { messages } = await read([
+      topChat([line('fence', T)]),
+      answer(
+        [
+          add(heldItem('both', T + 2000, T + 2000)),
+          add(heldItem('inner-only', undefined, T + 2000)),
+          // The row's time comes from the wrapped message; without one it is the local clock's.
+          add(heldItem('outer-only', T + 2000, undefined)),
+          add(heldItem('conflict', T + 2000, T - 2000)),
+          add(heldItem('untimed', undefined, undefined))
+        ],
+        'delta-1'
+      )
+    ])
+    expect(messages).toEqual([
+      [msgId('fence'), true],
+      [msgId('both'), false],
+      [msgId('inner-only'), false],
+      [msgId('outer-only'), true],
+      [msgId('conflict'), true],
+      [msgId('untimed'), true]
+    ])
+  })
+
+  it('raises the fence from an opening replacement and an opening held message', async () => {
+    const reload = (): unknown => answer([line('between', T + 3000)], 'delta-1')
+    const plain = await read([topChat([line('first', T)]), reload()])
+    expect(plain.messages.at(-1)).toEqual([msgId('between'), false])
+
+    const replaced = await read([
+      topChat([line('first', T), replace('swap', textItem('swap', T + 5000))]),
+      reload()
+    ])
+    expect(replaced.messages.at(-1)).toEqual([msgId('between'), true])
+
+    const held = await read([
+      topChat([line('first', T), add(heldItem('held', undefined, T + 5000))]),
+      reload()
+    ])
+    expect(held.messages.at(-1)).toEqual([msgId('between'), true])
+  })
+
+  it('remembers a bounded number of passed-on ids, forgetting the oldest first', async () => {
+    const opening = Array.from({ length: 20_001 }, (_, index) => line(`n${index}`, T))
+    const { messages } = await read([
+      topChat(opening),
+      answer([line('n20000', T), line('n2', T), line('n0', T)], 'delta-1')
+    ])
+    // 20,000 ids are remembered: only the very first line is forgotten and passed on again.
+    expect(messages).toHaveLength(20_002)
+    expect(messages.at(-1)).toEqual([msgId('n0'), true])
   })
 })

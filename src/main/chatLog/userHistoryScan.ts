@@ -309,11 +309,14 @@ function deliver(line: Buffer, sink: LineSink): void {
 /**
  * One stream's matches, across its files, and the removals that apply to them.
  *
- * A removal can be logged before the message it removes (a chat-history backlog arriving after the
- * live removal), so removals are remembered, not only applied: a message logged later is still
- * deleted when its id was removed, or when it was sent before a timeout, ban or chat clear. Rows
- * still undeleted are kept apart, so each clear walks only those. Past twice the cap the oldest rows
- * are dropped: they can't be among the newest `cap`, and `counted` still counts them.
+ * Lines are applied in the order they were logged, which is the order they arrived. A timeout, ban
+ * or chat clear removes every row logged before it, whatever the two times say (the clear's may be
+ * the local clock's), and never a live line logged after it. Only history can be logged after the
+ * removal that covers it (a chat-history backlog arriving after the live removal), so removals are
+ * remembered, not only applied: a line logged later is still deleted when its id was removed, or
+ * when it is a backlog line sent before a timeout, ban or chat clear. Rows still undeleted are kept
+ * apart, so each clear walks only those. Past twice the cap the oldest rows are dropped: they can't
+ * be among the newest `cap`, and `counted` still counts them.
  */
 class StreamScan {
   readonly #options: ScanOptions
@@ -332,7 +335,10 @@ class StreamScan {
    * show in the same stream undoes: a later `replace` must not undo these.
    */
   readonly removedRows = new Set<string>()
-  /** The newest timeout, ban or chat clear that applies to this account. */
+  /**
+   * The time of the newest timeout, ban or chat clear that applies to this account, for the backlog
+   * lines logged after it.
+   */
   #clearedUntil = -Infinity
   stream: UserHistoryStream
   malformed = 0
@@ -408,10 +414,14 @@ class StreamScan {
     }
     const fragments = fragmentsFrom(line.m, this.#emotes, line.e, this.stream.platform)
     const message = messageFromLine(line, this.stream, fragments)
+    // Only a backlog line (history fetched after the removal happened) can be logged after the
+    // clear that covers it, so only for one does its send time decide. Every other line arrived
+    // after the clears logged before it, and none of them removes it.
+    const beforeClear = line.bl === 1 && message.timestamp <= this.#clearedUntil
     this.counted.add(line.id)
     this.rows.set(line.id, message)
     const removed = this.removedRows.has(line.id) || this.#removed.has(line.id)
-    if (removed || message.timestamp <= this.#clearedUntil) {
+    if (removed || beforeClear) {
       markDeleted(message)
       this.removedRows.add(line.id)
     }
@@ -442,17 +452,17 @@ class StreamScan {
     }
   }
 
-  /** A timeout, ban or chat clear at `at` removes what was said before it. */
+  /**
+   * A timeout, ban or chat clear removes every row logged before it: they had all arrived when it
+   * did. Its time `at` is kept only for a line logged later that was sent before it.
+   */
   #clearUntil(at: number): void {
     this.#clearedUntil = Math.max(this.#clearedUntil, at)
     for (const id of this.#undeleted) {
-      const message = this.rows.get(id)
-      if (message !== undefined && message.timestamp <= at) {
-        markDeleted(message)
-        this.removedRows.add(id)
-        this.#undeleted.delete(id)
-      }
+      markDeleted(this.rows.get(id))
+      this.removedRows.add(id)
     }
+    this.#undeleted.clear()
   }
 
   /** Keep the newest `cap` rows. */

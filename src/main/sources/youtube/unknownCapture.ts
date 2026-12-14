@@ -1,9 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
-
-/** Env opt-in: dump the raw action behind an unrecognized live-chat key to a file for inspection. */
-const CAPTURE_ENV = 'POGCHATTER_YT_CAPTURE_UNKNOWN'
+import { devFlag } from '@main/debugLog'
 
 /** Keys already captured this process run. The reader's per-instance dedup resets on each reconnect,
  *  so this bounds a debugging session to one file per distinct key rather than one per reconnect. */
@@ -24,9 +22,8 @@ const captured = new Set<string>()
  */
 export function captureUnknownAction(sourceId: string, key: string, action: unknown): void {
   // Only when explicitly opted in, and never in a packaged build (a captured file holds usernames/
-  // text — matches the dev-knob scrub in index.ts). The env check is first so the common (flag-off)
-  // path never touches electron's `app`.
-  if (process.env[CAPTURE_ENV] !== '1' || app.isPackaged) {
+  // text — matches the dev-knob scrub in index.ts).
+  if (!devFlag('POGCHATTER_YT_CAPTURE_UNKNOWN')) {
     return
   }
   if (captured.has(key)) {

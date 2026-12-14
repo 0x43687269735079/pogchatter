@@ -31,13 +31,15 @@ const RATE_WINDOW_MS = 60_000
  * as old until the column closes (which forgets the chat's newest time).
  */
 const STALE_AFTER_MS = 120_000
-/** Authors remembered as flagged, per chat, least recently active dropped first. */
+/** Authors remembered as flagged, per chat; that chat's least recently active dropped first. */
 const AGE_MEMORY_CAP = 10_000
 /** Authors remembered as banned, or as given a verdict, per chat; the oldest dropped first. */
 const PREBAN_MEMORY_CAP = 10_000
 /**
- * Menu reads pre-ban may start per rolling window, real or dry run. Separate from
+ * Menu reads pre-ban may start per chat per rolling window, real or dry run. Separate from
  * {@link RATE_CAP}: it keeps a rule that matches everyone from reading a menu per chat line.
+ * Counted per chat, so a chat whose every read is refused (one this account can't moderate) can't
+ * use up the reads of the others.
  */
 const MENU_READ_CAP = 30
 
@@ -226,6 +228,14 @@ function matchLabel(message: ChatMessage, rule: BanRule): string {
   return `${who} (${why})`
 }
 
+/** One chat's pre-ban menu reads within the rolling window (see {@link MENU_READ_CAP}). */
+interface MenuReadWindow {
+  /** When each read started, oldest first; never empty while the window is kept. */
+  times: number[]
+  /** Whether a skipped read was said since the window last emptied. */
+  noticed: boolean
+}
+
 /**
  * Pre-ban auto-moderation: bans a known-bad author on their first message in any chat the
  * signed-in account moderates (see {@link PrebanSettings} for the safety posture). Runs in the
@@ -266,16 +276,19 @@ export class AutoMod {
   readonly #authEpochs: Record<Platform, number> = { twitch: 0, youtube: 0 }
   #actionTimes: number[] = []
   #capNoticed = false
-  /** When pre-ban menu reads started, within the rolling window (see {@link MENU_READ_CAP}). */
-  #menuReadTimes: number[] = []
-  /** Whether the current run of skipped menu reads has been said; the next read resets it. */
-  #menuCapNoticed = false
+  /**
+   * Each chat's pre-ban menu reads still within the rolling window. A window is dropped once it
+   * empties (which ends that chat's saturation, so its next skip is said again) and when the
+   * column closes: at most one window of {@link MENU_READ_CAP} times per open chat.
+   */
+  readonly #menuReads = new Map<string, MenuReadWindow>()
   #noticeCount = 0
   /**
-   * Authors flagged as new accounts, `channelId|authorId` → their creation window. Least recently
-   * read first, so the cap drops the authors who stopped chatting, not the ones still talking.
+   * Authors flagged as new accounts: chat → author id → their creation window. Least recently read
+   * first within each chat, so the per-chat cap ({@link AGE_MEMORY_CAP}) drops the authors who
+   * stopped chatting there, not the ones still talking. A chat is dropped when its column closes.
    */
-  readonly #ageFlags = new Map<string, CreationWindow>()
+  readonly #ageFlags = new Map<string, Map<string, CreationWindow>>()
   /**
    * Age lookups in flight, `channelId|authorId` → the lookup's own token (separate from pre-ban's
    * #pending). Revoking the entry (column closed, login changed, flagging switched off) frees the
@@ -338,7 +351,8 @@ export class AutoMod {
    * The open columns changed: forget the age-flagging state of every column not in `open` (flags,
    * notices, pending lookups), so a column reopened under the same id starts afresh and a lookup
    * made for the closed one answers for nothing. The authors remembered there as banned or given
-   * a verdict are forgotten too; a reopened column judges them afresh, under the rate cap.
+   * a verdict are forgotten too; a reopened column judges them afresh, under the rate cap. Its
+   * menu reads are forgotten with it, and with them whether its skipped reads were said.
    */
   retainChannels(open: readonly string[]): void {
     const kept = new Set(open)
@@ -346,8 +360,9 @@ export class AutoMod {
     deleteWhere(this.#actioned, closedChannel)
     deleteWhere(this.#dryRunVerdicts, closedChannel)
     deleteWhere(this.#newestPlatformTs, closedChannel)
+    deleteWhere(this.#menuReads, closedChannel)
+    deleteWhere(this.#ageFlags, closedChannel)
     const closed = (key: string): boolean => !kept.has(key.slice(0, key.indexOf('|')))
-    deleteWhere(this.#ageFlags, closed)
     deleteWhere(this.#ageLookups, closed)
     for (const notice of this.#ageNoticed) {
       if (closed(notice)) {
@@ -416,8 +431,9 @@ export class AutoMod {
 
   /**
    * Whether a new match may start its menu read now: a real one needs room under the action cap,
-   * and any one needs room under the menu-read bound, which it then uses. A match turned away is
-   * not remembered, so the author's next message after the window tries again.
+   * and any one needs room under its chat's menu-read bound, which it then uses. A match turned
+   * away is not remembered, so the author's next message after the window tries again. A chat's
+   * skipped reads are said once, and again only after its window has emptied.
    */
   #admit(message: ChatMessage, decision: PrebanDecision): boolean {
     if (!decision.startedDryRun) {
@@ -428,19 +444,34 @@ export class AutoMod {
       this.#capNoticed = false
     }
     const now = Date.now()
-    this.#menuReadTimes = this.#menuReadTimes.filter((at) => now - at < RATE_WINDOW_MS)
-    if (this.#menuReadTimes.length >= MENU_READ_CAP) {
-      if (!this.#menuCapNoticed) {
-        this.#menuCapNoticed = true
+    const window = this.#menuReadWindow(decision.channelId, now)
+    if (window.times.length >= MENU_READ_CAP) {
+      if (!window.noticed) {
+        window.noticed = true
         const who = `"${message.author.displayName}"`
         const limit = `too many matches to check at once (${MENU_READ_CAP}/min)`
         this.#audit(decision.channelId, message, `${limit} — ${who} was skipped for now`)
       }
       return false
     }
-    this.#menuCapNoticed = false
-    this.#menuReadTimes.push(now)
+    window.times.push(now)
+    this.#menuReads.set(decision.channelId, window)
     return true
+  }
+
+  /**
+   * A chat's menu reads still within the rolling window at `now`. Every chat's reads that have
+   * left the window are dropped first, and a window left empty with them: its saturation is over.
+   * A chat without a window gets a fresh one, kept only once a read is added.
+   */
+  #menuReadWindow(channelId: string, now: number): MenuReadWindow {
+    for (const [id, window] of this.#menuReads) {
+      window.times = window.times.filter((at) => now - at < RATE_WINDOW_MS)
+      if (window.times.length === 0) {
+        this.#menuReads.delete(id)
+      }
+    }
+    return this.#menuReads.get(channelId) ?? { times: [], noticed: false }
   }
 
   /**
@@ -597,16 +628,16 @@ export class AutoMod {
    */
   flagReasonFor(channelId: string, authorId: string): string | undefined {
     const settings = this.#syncAge()
-    const key = `${channelId}|${authorId}`
-    const created = this.#ageFlags.get(key)
-    if (settings === undefined || created === undefined) {
+    const flagged = this.#ageFlags.get(channelId)
+    const created = flagged?.get(authorId)
+    if (settings === undefined || flagged === undefined || created === undefined) {
       return undefined
     }
-    this.#ageFlags.delete(key)
+    flagged.delete(authorId)
     if (ageVerdict(created, settings.underDays, Date.now()) !== 'younger') {
       return undefined
     }
-    this.#ageFlags.set(key, created)
+    flagged.set(authorId, created)
     return `account under ${days(settings.underDays)} old`
   }
 
@@ -641,7 +672,8 @@ export class AutoMod {
       return Promise.resolve()
     }
     const key = `${channelId}|${message.author.id}`
-    if (this.#ageFlags.has(key) || this.#ageLookups.has(key)) {
+    const flagged = this.#ageFlags.get(channelId)?.has(message.author.id) === true
+    if (flagged || this.#ageLookups.has(key)) {
       return Promise.resolve()
     }
     const token = {}
@@ -677,18 +709,29 @@ export class AutoMod {
       if (ageVerdict(lookup.created, settings.underDays, Date.now()) !== 'younger') {
         return
       }
-      this.#ageFlags.set(key, lookup.created)
-      if (this.#ageFlags.size > AGE_MEMORY_CAP) {
-        const oldest = this.#ageFlags.keys().next().value
-        if (oldest !== undefined) {
-          this.#ageFlags.delete(oldest)
-        }
-      }
+      this.#flagAuthor(channelId, message.author.id, lookup.created)
       const reason = `account under ${days(settings.underDays)} old`
       this.#deps.emit({ kind: 'authorFlag', channelId, authorId: message.author.id, reason })
     } finally {
       if (this.#ageLookups.get(key) === token) {
         this.#ageLookups.delete(key)
+      }
+    }
+  }
+
+  /**
+   * Remember an author as flagged in a chat, as its most recently active; past
+   * {@link AGE_MEMORY_CAP} in that chat its least recently active author is forgotten.
+   */
+  #flagAuthor(channelId: string, authorId: string, created: CreationWindow): void {
+    const flagged = this.#ageFlags.get(channelId) ?? new Map<string, CreationWindow>()
+    this.#ageFlags.set(channelId, flagged)
+    flagged.delete(authorId)
+    flagged.set(authorId, created)
+    if (flagged.size > AGE_MEMORY_CAP) {
+      const oldest = flagged.keys().next().value
+      if (oldest !== undefined) {
+        flagged.delete(oldest)
       }
     }
   }

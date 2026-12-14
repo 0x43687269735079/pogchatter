@@ -1035,6 +1035,91 @@ describe('AutoMod — how many menus it reads per minute', () => {
     expect(h.actions).toHaveBeenCalledTimes(30)
     expect(skipLines(h)).toHaveLength(1)
   })
+
+  const sayIn = (h: Harness, channelId: string, n: number): Promise<void> =>
+    h.mod.onMessage(channelId, message({ name: `user${n}` }))
+  /** The chats the "too many matches" lines were said in, in order. */
+  const skipChats = (h: Harness): string[] =>
+    h.emitted.flatMap((event) =>
+      event.kind === 'message' &&
+      noticeTexts([event])[0]?.startsWith('too many matches to check') === true
+        ? [event.channelId]
+        : []
+    )
+
+  it('counts each chat apart: a chat it can’t moderate leaves the others their reads', async () => {
+    const h = harness(rules)
+    // Every read in twitch:chan finds a viewer menu; twitch:other is moderated.
+    h.actions.mockImplementation(async (channelId: string) =>
+      channelId === 'twitch:chan' ? [] : [BAN]
+    )
+    for (let n = 0; n < 35; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(30)
+    expect(skipChats(h)).toEqual(['twitch:chan'])
+
+    await sayIn(h, 'twitch:other', 100)
+    expect(h.actions).toHaveBeenCalledTimes(31)
+    expect(h.run.mock.calls).toEqual([['twitch:other', 'tok', PERMIT]])
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^banned "user100"/u)
+  })
+
+  it('says a chat’s skips once, and again only after its window has emptied', async () => {
+    const h = harness(rules, { dryRun: true })
+    for (let n = 0; n < 15; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+    }
+    vi.setSystemTime(Date.now() + 30_000)
+    for (let n = 15; n < 31; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(30)
+    expect(skipChats(h)).toEqual(['twitch:chan'])
+
+    // Another chat at its bound is said in that chat, whatever twitch:chan has said.
+    for (let n = 500; n < 531; n += 1) {
+      await sayIn(h, 'twitch:other', n)
+    }
+    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other'])
+
+    // The first 15 reads have left the window, the other 15 have not: 15 more fit, then the
+    // window is full again. The window never emptied, so this is the same run of skips.
+    vi.setSystemTime(Date.now() + 31_000)
+    for (let n = 100; n < 116; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(75)
+    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other'])
+
+    // Every read has left the window now: the next run of skips is said again.
+    vi.setSystemTime(Date.now() + 61_000)
+    for (let n = 200; n < 231; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(105)
+    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other', 'twitch:chan'])
+  })
+
+  it('forgets a closed chat’s reads and skips, and keeps an open chat’s', async () => {
+    const h = harness(rules, { dryRun: true })
+    for (let n = 0; n < 31; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+      await sayIn(h, 'twitch:other', n + 1000)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(60)
+    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other'])
+
+    h.mod.retainChannels(['twitch:other'])
+    // twitch:chan reopened under the same id, in the same minute: it reads again, and is told
+    // again when it fills up. twitch:other is still at its bound and says nothing new.
+    for (let n = 100; n < 131; n += 1) {
+      await sayIn(h, 'twitch:chan', n)
+      await sayIn(h, 'twitch:other', n + 1000)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(90)
+    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other', 'twitch:chan'])
+  })
 })
 
 describe('AutoMod — how many authors it remembers per chat', () => {
@@ -1299,6 +1384,47 @@ describe('AutoMod — account-age flagging', () => {
     release(YOUNG)
     await old
     expect(flags(h)).toEqual([])
+  })
+
+  it('caps flags at 10,000 per chat, dropping that chat’s least recent first', async () => {
+    const PER_CHAT = 10_000
+    const h = ageHarness()
+    h.open.add('twitch:other')
+    const by = (authorId: string): ChatMessage =>
+      fresh({
+        id: `m-${authorId}`,
+        author: {
+          id: authorId,
+          name: 'newbie',
+          displayName: 'newbie',
+          badges: [],
+          roles: { broadcaster: false, moderator: false }
+        }
+      })
+    await h.mod.onMessage('twitch:other', by('1'))
+    for (let n = 0; n < PER_CHAT; n += 1) {
+      await h.mod.onMessage('twitch:chan', by(`${n}`))
+    }
+    // Exactly at the limit in twitch:chan nobody is forgotten, and the other chat's author is not
+    // counted against it. Reading author 0 makes them the chat's most recently active.
+    expect(h.mod.flagReasonFor('twitch:chan', '0')).toBe('account under 7 days old')
+    expect(h.mod.flagReasonFor('twitch:other', '1')).toBe('account under 7 days old')
+
+    await h.mod.onMessage('twitch:chan', by(`${PER_CHAT}`))
+    expect(h.mod.flagReasonFor('twitch:chan', '1')).toBeUndefined()
+    expect(h.mod.flagReasonFor('twitch:chan', '0')).toBe('account under 7 days old')
+    expect(h.mod.flagReasonFor('twitch:chan', '2')).toBe('account under 7 days old')
+    // Author 0 and then 2 were read since: author 3 goes next.
+    await h.mod.onMessage('twitch:chan', by(`${PER_CHAT + 1}`))
+    expect(h.mod.flagReasonFor('twitch:chan', '3')).toBeUndefined()
+    expect(h.mod.flagReasonFor('twitch:chan', '0')).toBe('account under 7 days old')
+    expect(h.mod.flagReasonFor('twitch:chan', `${PER_CHAT + 1}`)).toBe('account under 7 days old')
+    expect(h.mod.flagReasonFor('twitch:other', '1')).toBe('account under 7 days old')
+
+    // A closed chat's flags are forgotten; the open chat keeps its own.
+    h.mod.retainChannels(['twitch:chan'])
+    expect(h.mod.flagReasonFor('twitch:other', '1')).toBeUndefined()
+    expect(h.mod.flagReasonFor('twitch:chan', '0')).toBe('account under 7 days old')
   })
 
   it('looks an author up afresh after a login change on that platform', async () => {

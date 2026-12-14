@@ -44,9 +44,10 @@ export function UserHistoryControls({
   const { state } = history
   const scope = state.status === 'idle' ? undefined : state.scope
   const progress = state.status === 'loading' ? state.progress : undefined
+  // Kept within 0–100 % whatever the counts say: the total is measured when the search starts.
   const percent =
     progress !== undefined && progress.bytesTotal > 0
-      ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
+      ? Math.min(100, Math.max(0, Math.round((progress.bytesDone / progress.bytesTotal) * 100)))
       : undefined
   const button = (kind: HistoryScopeKind): ReactElement => {
     const running = state.status === 'loading' && scope === kind

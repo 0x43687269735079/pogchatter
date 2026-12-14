@@ -359,6 +359,59 @@ describe('scanUserHistory', () => {
     expect(last?.bytesDone).toBe(last?.bytesTotal)
     expect(last?.bytesTotal).toBeGreaterThan(0)
   })
+
+  it('reads a log that grows during the search only as far as it was when listed', async () => {
+    await writeLogs([chat('before', VIDEO_A1, TARGET, BASE + 1)])
+    const path = join(dir, 'youtube', CREATOR_A, `${VIDEO_A1}.jsonl`)
+    const later = chat('during', VIDEO_A1, TARGET, BASE + 2)
+    const line = later.kind === 'message' ? JSON.stringify(messageLine(later.message)) : ''
+    let grown = false
+    const seen: Array<{ bytesDone: number; bytesTotal: number }> = []
+    const result = ok(
+      await scanUserHistory(
+        options({
+          now: () => 0,
+          onProgress: (progress) => seen.push(progress),
+          // Polled once the first chunk is read: the logger appends lines meanwhile.
+          cancelled: () => {
+            if (!grown) {
+              grown = true
+              appendFileSync(path, `${line}\n`.repeat(4))
+            }
+            return false
+          }
+        })
+      )
+    )
+    expect(grown).toBe(true)
+    expect(result.rows.map((row) => row.message.id)).toEqual(['before'])
+    expect(seen.length).toBeGreaterThan(0)
+    for (const progress of seen) {
+      expect(progress.bytesDone).toBeLessThanOrEqual(progress.bytesTotal)
+    }
+    expect(seen.at(-1)?.bytesDone).toBe(seen.at(-1)?.bytesTotal)
+  })
+
+  it('reads a log that grew between listing and reading only as far as it was listed', async () => {
+    await writeLogs([chat('listed', VIDEO_A1, TARGET, BASE + 1)])
+    const listing = await listLogFiles(dir, 'youtube')
+    const path = join(dir, 'youtube', CREATOR_A, `${VIDEO_A1}.jsonl`)
+    const later = chat('after-listing', VIDEO_A1, TARGET, BASE + 2)
+    const line = later.kind === 'message' ? JSON.stringify(messageLine(later.message)) : ''
+    appendFileSync(path, `${line}\n`.repeat(4))
+    const seen: Array<{ bytesDone: number; bytesTotal: number }> = []
+    const result = ok(
+      await scanLogFiles(
+        listing.files,
+        options({ now: () => 0, onProgress: (progress) => seen.push(progress) })
+      )
+    )
+    expect(result.rows.map((row) => row.message.id)).toEqual(['listed'])
+    expect(seen.length).toBeGreaterThan(0)
+    for (const progress of seen) {
+      expect(progress.bytesDone).toBeLessThanOrEqual(progress.bytesTotal)
+    }
+  })
 })
 
 /** Rename a stream's live file the way StreamLogger rotates one past its size limit. */

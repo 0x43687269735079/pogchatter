@@ -33,6 +33,7 @@ export interface LogFile {
   path: string
   /** Relative to the log directory, `/`-separated whatever the OS: `<platform>/<owner>/<name>`. */
   relative: string
+  /** The file's size when it was listed: a scan reads it no further (see `readLines`). */
   bytes: number
 }
 
@@ -255,46 +256,64 @@ interface LineSink {
 }
 
 /**
- * Feed every complete line of a file to the sink, reading `CHUNK_BYTES` at a time. A trailing line
- * with no newline is the live tail of a file still being written: it is left out. A line longer
- * than `MAX_LINE_BYTES` is dropped and reported once, wherever its newline falls.
+ * Feed every complete line of a file to the sink, reading `CHUNK_BYTES` at a time and no further
+ * than the size the file had when it was listed (`file.bytes`): a log still being written grows
+ * during the search, and what it gains is neither searched nor counted, so progress stays within
+ * the total measured at the start. A trailing line with no newline within that size is the live
+ * tail of a file still being written: it is left out. A line longer than `MAX_LINE_BYTES` is
+ * dropped and reported once, wherever its newline falls.
  *
  * Args:
- *   file: The file to read.
+ *   file: The file to read, up to its listed size.
  *   sink: Where lines, overlong lines and chunk sizes go.
  */
 async function readLines(file: LogFile, sink: LineSink): Promise<void> {
   const handle = await open(file.path, 'r')
   try {
     const buffer = Buffer.allocUnsafe(CHUNK_BYTES)
-    let carry: Buffer = Buffer.alloc(0)
-    let skipping = false
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, 0, CHUNK_BYTES, null)
+    const state: LineState = { carry: Buffer.alloc(0), skipping: false }
+    let position = 0
+    while (position < file.bytes) {
+      const length = Math.min(CHUNK_BYTES, file.bytes - position)
+      const { bytesRead } = await handle.read(buffer, 0, length, position)
       if (bytesRead === 0 || sink.onChunk(bytesRead)) {
         return
       }
-      const chunk = Buffer.concat([carry, buffer.subarray(0, bytesRead)])
-      let start = 0
-      for (let end = chunk.indexOf(NEWLINE); end !== -1; end = chunk.indexOf(NEWLINE, start)) {
-        if (!skipping) {
-          deliver(chunk.subarray(start, end), sink)
-        }
-        skipping = false
-        start = end + 1
-      }
-      // Copied out, so the next read can't overwrite the bytes the carry still refers to.
-      carry = Buffer.from(chunk.subarray(start))
-      if (!skipping && carry.length > MAX_LINE_BYTES) {
-        sink.onOverlong()
-        skipping = true
-      }
-      if (skipping) {
-        carry = Buffer.alloc(0)
-      }
+      position += bytesRead
+      splitLines(buffer.subarray(0, bytesRead), state, sink)
     }
   } finally {
     await handle.close()
+  }
+}
+
+/** Where a file's reading stands between chunks. */
+interface LineState {
+  /** The unfinished line the last chunk ended with. */
+  carry: Buffer
+  /** The unfinished line is too long to be a log line: its bytes are dropped up to its newline. */
+  skipping: boolean
+}
+
+/** Deliver each line `bytes` completes (after the carried one), and carry the unfinished rest. */
+function splitLines(bytes: Buffer, state: LineState, sink: LineSink): void {
+  const chunk = Buffer.concat([state.carry, bytes])
+  let start = 0
+  for (let end = chunk.indexOf(NEWLINE); end !== -1; end = chunk.indexOf(NEWLINE, start)) {
+    if (!state.skipping) {
+      deliver(chunk.subarray(start, end), sink)
+    }
+    state.skipping = false
+    start = end + 1
+  }
+  // Copied out, so the next read can't overwrite the bytes the carry still refers to.
+  state.carry = Buffer.from(chunk.subarray(start))
+  if (!state.skipping && state.carry.length > MAX_LINE_BYTES) {
+    sink.onOverlong()
+    state.skipping = true
+  }
+  if (state.skipping) {
+    state.carry = Buffer.alloc(0)
   }
 }
 
@@ -422,7 +441,7 @@ class StreamScan {
     this.rows.set(line.id, message)
     const removed = this.removedRows.has(line.id) || this.#removed.has(line.id)
     if (removed || beforeClear) {
-      markDeleted(message)
+      markDeletedInPlace(message)
       this.removedRows.add(line.id)
     }
     if (message.deleted === true) {
@@ -446,7 +465,7 @@ class StreamScan {
     }
     const row = this.rows.get(id)
     if (row !== undefined) {
-      markDeleted(row)
+      markDeletedInPlace(row)
       this.removedRows.add(id)
       this.#undeleted.delete(id)
     }
@@ -459,7 +478,7 @@ class StreamScan {
   #clearUntil(at: number): void {
     this.#clearedUntil = Math.max(this.#clearedUntil, at)
     for (const id of this.#undeleted) {
-      markDeleted(this.rows.get(id))
+      markDeletedInPlace(this.rows.get(id))
       this.removedRows.add(id)
     }
     this.#undeleted.clear()
@@ -479,8 +498,12 @@ class StreamScan {
   }
 }
 
-/** A deleted message is no longer held for review, whatever its last held state said. */
-function markDeleted(message: ChatMessage | undefined): void {
+/**
+ * Mark a scan's own row deleted, changing it in place: a deleted message is no longer held for
+ * review, whatever its last held state said. Unlike `markDeleted` in `@shared/retainedRows`, which
+ * returns a copy, this mutates the row the scan holds.
+ */
+function markDeletedInPlace(message: ChatMessage | undefined): void {
   if (message !== undefined) {
     message.deleted = true
     delete message.held
@@ -559,7 +582,7 @@ class Collected {
         ? row
         : existing
     if (this.#removed.has(row.message.id)) {
-      markDeleted(keep.message)
+      markDeletedInPlace(keep.message)
     }
     this.#rows.set(row.message.id, keep)
   }

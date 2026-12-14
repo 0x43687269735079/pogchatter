@@ -203,6 +203,15 @@ export interface PrebanDecision {
   startedDryRun: boolean
 }
 
+/**
+ * What a match may do now, decided afresh at every checkpoint: nothing (`abandon`), give a dry-run
+ * verdict, or ban, each under the rule the author matches at that moment.
+ */
+type Standing =
+  | { kind: 'abandon' }
+  | { kind: 'dry-run'; rule: BanRule }
+  | { kind: 'execute'; rule: BanRule }
+
 /** Why a menu read or a ban failed, whatever was thrown. */
 interface ActionFailure {
   detail: string
@@ -481,27 +490,26 @@ export class AutoMod {
   async #act(message: ChatMessage, decision: PrebanDecision, matched: BanRule): Promise<void> {
     const { channelId, key } = decision
     const menuToken = message.menuToken ?? ''
-    let label = matchLabel(message, matched)
+    // The rule a failure is reported under: the latest one a checkpoint matched.
+    const current = { rule: matched }
     try {
       const actions = await this.#deps.getMessageActions(channelId, menuToken)
-      const rule = this.#standingRule(message, decision)
-      if (rule === undefined) {
+      const standing = this.#decide(message, decision)
+      if (standing.kind === 'abandon') {
         return
       }
-      label = matchLabel(message, rule)
+      current.rule = standing.rule
       if (banAction(actions, decision.platform) === undefined) {
-        this.#noticeNoPermsOnce(channelId, message, label)
+        this.#noticeNoPermsOnce(channelId, message, matchLabel(message, standing.rule))
         return
       }
-      if (decision.startedDryRun || this.#deps.settings().dryRun) {
-        // A match made in dry run stays a verdict even if dry run was switched off since; one made
-        // for real becomes a verdict if dry run was switched on. Verdicts take no rate slot.
-        remember(this.#dryRunVerdicts, channelId, key)
-        this.#audit(channelId, message, `DRY RUN — would ban ${label}`)
+      if (standing.kind === 'dry-run') {
+        this.#recordVerdict(message, decision, standing.rule)
         return
       }
-      await this.#sendBan(message, decision, label)
+      await this.#sendBan(message, decision, current)
     } catch (error) {
+      const label = matchLabel(message, current.rule)
       this.#onActionFailure(message, decision, label, actionFailure(error))
     } finally {
       this.#pending.delete(key)
@@ -509,11 +517,14 @@ export class AutoMod {
   }
 
   /**
-   * The rule the author matches now, if the match may still be acted on: the same login as when it
-   * was made, the column still open, the channel not paused and pre-ban still on. Undefined
-   * abandons the match silently; the author isn't marked, so their next message is judged afresh.
+   * What the match may do now. It is abandoned unless pre-ban is on, the login is the one it was
+   * made under, the column is open, the channel is not paused and the author matches a rule now;
+   * an abandoned match is dropped silently and the author isn't marked, so their next message is
+   * judged afresh. Otherwise it gives a verdict when it was made in dry run (a verdict stays one
+   * even if dry run was switched off since) or dry run is on now (a real match de-escalates), and
+   * bans otherwise.
    */
-  #standingRule(message: ChatMessage, decision: PrebanDecision): BanRule | undefined {
+  #decide(message: ChatMessage, decision: PrebanDecision): Standing {
     const settings = this.#deps.settings()
     if (
       !settings.enabled ||
@@ -521,9 +532,21 @@ export class AutoMod {
       this.#deps.hasChannel?.(decision.channelId) === false ||
       this.#permanentFailures.has(decision.channelId)
     ) {
-      return undefined
+      return { kind: 'abandon' }
     }
-    return matchBanRule(message, settings.rules)
+    const rule = matchBanRule(message, settings.rules)
+    if (rule === undefined) {
+      return { kind: 'abandon' }
+    }
+    return decision.startedDryRun || settings.dryRun
+      ? { kind: 'dry-run', rule }
+      : { kind: 'execute', rule }
+  }
+
+  /** Remember and audit a dry-run verdict. Verdicts take no rate slot. */
+  #recordVerdict(message: ChatMessage, decision: PrebanDecision, rule: BanRule): void {
+    remember(this.#dryRunVerdicts, decision.channelId, decision.key)
+    this.#audit(decision.channelId, message, `DRY RUN — would ban ${matchLabel(message, rule)}`)
   }
 
   /**
@@ -546,7 +569,11 @@ export class AutoMod {
    * Send the ban for a match that passed the first menu read. The platform side reads the menu
    * again and asks the permit at the last moment, so nothing goes out on a stale match.
    */
-  async #sendBan(message: ChatMessage, decision: PrebanDecision, label: string): Promise<void> {
+  async #sendBan(
+    message: ChatMessage,
+    decision: PrebanDecision,
+    current: { rule: BanRule }
+  ): Promise<void> {
     const { channelId, key } = decision
     // The cap was checked before the menu await; a burst can pass it together, so it is checked
     // again here and once more, with the slot claimed, when the ban is about to be sent.
@@ -554,14 +581,9 @@ export class AutoMod {
       this.#noticeCapOnce(channelId, message)
       return
     }
-    if (this.#standingRule(message, decision) === undefined) {
-      return
-    }
-    const result = await this.#deps.runUnattendedBan(
-      channelId,
-      message.menuToken ?? '',
-      this.#sendPermit(message, decision)
-    )
+    const permit = this.#sendPermit(message, decision, current)
+    const result = await this.#deps.runUnattendedBan(channelId, message.menuToken ?? '', permit.ask)
+    const label = matchLabel(message, current.rule)
     if (result === 'refused') {
       this.#noticeNoPermsOnce(channelId, message, label)
     }
@@ -569,30 +591,46 @@ export class AutoMod {
       remember(this.#actioned, channelId, key)
       this.#audit(channelId, message, `banned ${label}`)
     }
+    if (result === 'abandoned' && permit.last?.kind === 'dry-run') {
+      this.#recordVerdict(message, decision, permit.last.rule)
+    }
   }
 
   /**
-   * The last word before a ban is sent: true only while the match still stands and a rate slot is
-   * free, which it then claims. Asked again for the same ban (a retried request) it re-checks the
-   * match but takes no second slot.
+   * The last word before a ban is sent: true only while {@link #decide} still says ban and a rate
+   * slot is free, which it then claims. Each answer is decided afresh and kept in `last`, and the
+   * rule it matched becomes `current.rule`. Asked again for the same ban (a retried request) it
+   * re-decides but takes no second slot; a slot claimed by an earlier answer stays claimed, since
+   * the cap counts requests sent.
    */
-  #sendPermit(message: ChatMessage, decision: PrebanDecision): () => boolean {
+  #sendPermit(
+    message: ChatMessage,
+    decision: PrebanDecision,
+    current: { rule: BanRule }
+  ): { ask: () => boolean; last: Standing | undefined } {
     let claimed = false
-    return () => {
-      if (this.#standingRule(message, decision) === undefined) {
-        return false
-      }
-      if (claimed) {
+    const permit: { ask: () => boolean; last: Standing | undefined } = {
+      last: undefined,
+      ask: () => {
+        const standing = this.#decide(message, decision)
+        permit.last = standing
+        if (standing.kind !== 'execute') {
+          return false
+        }
+        current.rule = standing.rule
+        if (claimed) {
+          return true
+        }
+        if (this.#rateLimited()) {
+          this.#noticeCapOnce(decision.channelId, message)
+          return false
+        }
+        this.#actionTimes.push(Date.now())
+        claimed = true
         return true
       }
-      if (this.#rateLimited()) {
-        this.#noticeCapOnce(decision.channelId, message)
-        return false
-      }
-      this.#actionTimes.push(Date.now())
-      claimed = true
-      return true
     }
+    return permit
   }
 
   #onActionFailure(

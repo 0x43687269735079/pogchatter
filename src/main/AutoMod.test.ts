@@ -878,6 +878,47 @@ describe('AutoMod — the ban is permitted only at the moment it is sent', () =>
     })
   }
 
+  // Dry run switched on by the user, or by a failed save keeping only its de-escalating part.
+  it('withholds the permit and records a verdict when dry run is switched on during the second menu read', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    h.settings.dryRun = true
+    expect(sending.permit()).toBe(false)
+    sending.finish('abandoned')
+    await sending.done
+    expect(noticeTexts(h.emitted)).toEqual([expect.stringMatching(/^DRY RUN — would ban "user0"/u)])
+
+    // The verdict took no rate slot: five real bans still fit once dry run is off again.
+    h.settings.dryRun = false
+    for (let n = 1; n <= 5; n += 1) {
+      await say(h, n)
+    }
+    expect(bannedLines(h)).toHaveLength(5)
+  })
+
+  it('withholds a retried permit when dry run was switched on after the first one', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    expect(sending.permit()).toBe(true)
+    // The first request was refused and recovered; the platform side asks again before resending.
+    h.settings.dryRun = true
+    expect(sending.permit()).toBe(false)
+    sending.finish('abandoned')
+    await sending.done
+    expect(bannedLines(h)).toEqual([])
+    expect(noticeTexts(h.emitted)).toEqual([expect.stringMatching(/^DRY RUN — would ban "user0"/u)])
+  })
+
+  it('names the rule the permit matched when the rule was replaced during the second menu read', async () => {
+    const h = harness([{ pattern: 'user0', isRegex: false, note: 'old list' }])
+    const sending = await untilSending(h)
+    h.settings.rules = [{ pattern: '^user', isRegex: true, note: 'new list' }]
+    expect(sending.permit()).toBe(true)
+    sending.finish('sent')
+    await sending.done
+    expect(bannedLines(h)).toEqual(['banned "user0" (user0) (rule "^user" — new list)'])
+  })
+
   it('withholds the permit once the channel was paused during the second menu read', async () => {
     const h = harness(rules)
     const sending = await untilSending(h)

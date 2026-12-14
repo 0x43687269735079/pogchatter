@@ -1521,7 +1521,8 @@ describe('characterization: read recovery and its cooldown', () => {
     const client = fakeClient(refused, [], accountMenu())
     const { manager } = await loggedIn(client)
 
-    await expect(manager.getMessageActions('menu-token')).resolves.toEqual([])
+    // A refused read is reported as unread (undefined), not as a menu without actions.
+    await expect(manager.getMessageActions('menu-token')).resolves.toBeUndefined()
 
     expect(network.urls).toEqual([])
     expect(create).toHaveBeenCalledTimes(1)
@@ -1534,7 +1535,7 @@ describe('characterization: read recovery and its cooldown', () => {
     const { manager, onIdentityChange } = await loggedIn(staleClient())
     keepRebuildingStale()
 
-    await expect(manager.getMessageActions('menu-token')).resolves.toEqual([])
+    await expect(manager.getMessageActions('menu-token')).resolves.toBeUndefined()
     setNow(1000)
     await expect(manager.checkSendRestriction('cont-token')).resolves.toBeUndefined()
     await expect(manager.getEmojiCatalog('cont-token')).resolves.toEqual([])
@@ -1610,7 +1611,7 @@ describe('characterization: read recovery and its cooldown', () => {
 
     pending.reject(httpError(401, 'get_item_context_menu'))
 
-    await expect(read).resolves.toEqual([])
+    await expect(read).resolves.toBeUndefined()
     expect(network.rotations).toEqual([])
     expect(create).toHaveBeenCalledTimes(2)
     expect(pasted.actions.execute).not.toHaveBeenCalled()
@@ -1625,7 +1626,7 @@ describe('characterization: read recovery and its cooldown', () => {
     manager.logout()
     pending.resolve(MENU)
 
-    await expect(read).resolves.toEqual([])
+    await expect(read).resolves.toBeUndefined()
   })
 
   it('does not reinstall the session when a logout lands during a read recovery', async () => {
@@ -1638,7 +1639,7 @@ describe('characterization: read recovery and its cooldown', () => {
     manager.logout()
     held.resolve(fakeClient(vi.fn().mockResolvedValue(MENU)))
 
-    await expect(read).resolves.toEqual([])
+    await expect(read).resolves.toBeUndefined()
     expect(manager.isLoggedIn).toBe(false)
     expect(store.get('youtube')).toBeUndefined()
     expect(onIdentityChange).toHaveBeenCalledTimes(1)
@@ -1648,7 +1649,7 @@ describe('characterization: read recovery and its cooldown', () => {
     const network = stubNetwork()
     const { manager, onIdentityChange } = harness()
 
-    await expect(manager.getMessageActions('menu-token')).resolves.toEqual([])
+    await expect(manager.getMessageActions('menu-token')).resolves.toBeUndefined()
     await expect(manager.checkSendRestriction('cont-token')).resolves.toBeUndefined()
     await expect(manager.getEmojiCatalog('cont-token')).resolves.toEqual([])
 

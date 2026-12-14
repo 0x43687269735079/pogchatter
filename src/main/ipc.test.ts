@@ -140,3 +140,39 @@ describe('chat:setSettings', () => {
     expect(setSettings({ devMode: true })).toMatchObject({ ok: false })
   })
 })
+
+describe('chat:getMessageActions', () => {
+  function registerWithMenu(actions: unknown): void {
+    handlers.clear()
+    const deps = {
+      ...hooks(),
+      manager: { getMessageActions: vi.fn().mockResolvedValue(actions) },
+      rendererUrl: RENDERER,
+      appFilePath: '/nonexistent/index.html',
+      sendDebug: false,
+      getConfigStore: () => undefined,
+      getAuthStore: () => ({ refreshPersistence: vi.fn() }),
+      getEmoteEngine: () => ({ applyProviderSettings: vi.fn() })
+    } as unknown as IpcDeps
+    registerIpc(deps)
+  }
+
+  function getMessageActions(): unknown {
+    const handler = handlers.get('chat:getMessageActions')
+    if (handler === undefined) {
+      throw new Error('chat:getMessageActions was not registered')
+    }
+    return handler({ senderFrame: { url: `${RENDERER}/` } }, 'youtube:chan', 'tok')
+  }
+
+  it('gives the menu an empty list when the actions could not be read', async () => {
+    registerWithMenu(undefined)
+    await expect(getMessageActions()).resolves.toEqual([])
+  })
+
+  it('passes a menu that was read through unchanged', async () => {
+    const actions = [{ id: 'ban', label: 'Ban user', destructive: true }]
+    registerWithMenu(actions)
+    await expect(getMessageActions()).resolves.toEqual(actions)
+  })
+})

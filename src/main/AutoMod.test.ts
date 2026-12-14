@@ -423,6 +423,8 @@ describe('AutoMod', () => {
     h.actions.mockResolvedValueOnce([{ id: 'FLAG', label: 'Report', destructive: false }])
     await h.mod.onMessage('twitch:chan', message({ id: 'm1' }))
     expect(h.run).not.toHaveBeenCalled()
+    // A menu without a ban is remembered for a minute (see "chats whose menu offers no ban").
+    vi.setSystemTime(Date.now() + 61_000)
     await h.mod.onMessage('twitch:chan', message({ id: 'm2' }))
     expect(h.run).toHaveBeenCalledTimes(1)
   })
@@ -969,17 +971,37 @@ describe('AutoMod — the ban is permitted only at the moment it is sent', () =>
     expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached/u)
   })
 
-  it('withholds the permit when the rate cap filled up during the second menu read', async () => {
+  // Was: user1..user5 all read their menus while user0's ban was under way, so six matches started
+  // for five slots and user0's permit found the cap full. A match under way now holds its place
+  // under the cap from the start: user5 is turned away, and user0's permit is given.
+  it('keeps a place under the rate cap for a ban still under way', async () => {
     const h = harness(rules)
     const sending = await untilSending(h)
     for (let n = 1; n <= 5; n += 1) {
       await say(h, n)
     }
-    expect(sending.permit()).toBe(false)
-    sending.finish('abandoned')
+    expect(bannedLines(h)).toHaveLength(4)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached .* "user5" was NOT actioned/u)
+    expect(h.actions).toHaveBeenCalledTimes(5)
+    expect(sending.permit()).toBe(true)
+    sending.finish('sent')
     await sending.done
     expect(bannedLines(h)).toHaveLength(5)
-    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached .* "user0" was NOT actioned/u)
+  })
+
+  it('counts a ban whose request is still out once, as its rate slot', async () => {
+    const h = harness(rules)
+    const sending = await untilSending(h)
+    expect(sending.permit()).toBe(true)
+    for (let n = 1; n <= 5; n += 1) {
+      await say(h, n)
+    }
+    // user0's slot and four more: user1..user4 are banned, user5 is over the cap.
+    expect(bannedLines(h)).toHaveLength(4)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^rate cap reached .* "user5" was NOT actioned/u)
+    sending.finish('sent')
+    await sending.done
+    expect(bannedLines(h)).toHaveLength(5)
   })
 
   it('says once per channel when no safe ban item is found on the second read', async () => {
@@ -1002,165 +1024,291 @@ describe('AutoMod — the ban is permitted only at the moment it is sent', () =>
   })
 })
 
-describe('AutoMod — how many menus it reads per minute', () => {
+describe('AutoMod — chats whose menu offers no ban', () => {
   const rules: BanRule[] = [{ pattern: 'user\\d+', isRegex: true }]
-  const say = (h: Harness, n: number): Promise<void> =>
-    h.mod.onMessage('twitch:chan', message({ name: `user${n}` }))
-  const skipLines = (h: Harness): string[] =>
-    noticeTexts(h.emitted).filter((text) => text.startsWith('too many matches to check'))
-  const verdicts = (h: Harness): number =>
-    noticeTexts(h.emitted).filter((text) => text.startsWith('DRY RUN')).length
-
-  it('reads at most 30 menus a minute in dry run, and says once that it skipped', async () => {
-    const h = harness(rules, { dryRun: true })
-    for (let n = 0; n < 35; n += 1) {
-      await say(h, n)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(30)
-    expect(verdicts(h)).toBe(30)
-    expect(skipLines(h)).toEqual([
-      'too many matches to check at once (30/min) — "user30" was skipped for now'
-    ])
-  })
-
-  it('reads at most 30 menus a minute for real matches too', async () => {
-    const h = harness(rules)
-    h.actions.mockResolvedValue([])
-    for (let n = 0; n < 35; n += 1) {
-      await say(h, n)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(30)
-    expect(skipLines(h)).toHaveLength(1)
-  })
-
-  it('checks a skipped author on their next message once the minute has passed', async () => {
-    const h = harness(rules, { dryRun: true })
-    for (let n = 0; n < 31; n += 1) {
-      await say(h, n)
-    }
-    expect(verdicts(h)).toBe(30)
-    vi.setSystemTime(Date.now() + 61_000)
-    await say(h, 30)
-    expect(verdicts(h)).toBe(31)
-    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^DRY RUN — would ban "user30"/u)
-  })
-
-  it('says it again, once, when a later minute overflows too', async () => {
-    const h = harness(rules, { dryRun: true })
-    for (let n = 0; n < 33; n += 1) {
-      await say(h, n)
-    }
-    vi.setSystemTime(Date.now() + 61_000)
-    for (let n = 100; n < 133; n += 1) {
-      await say(h, n)
-    }
-    expect(skipLines(h)).toHaveLength(2)
-    expect(h.actions).toHaveBeenCalledTimes(60)
-  })
-
-  it('counts menu reads apart from the five-a-minute ban cap', async () => {
-    const h = harness(rules)
-    for (let n = 0; n < 8; n += 1) {
-      await say(h, n)
-    }
-    // Five bans went out; the three held back by the ban cap read no menu.
-    expect(h.run).toHaveBeenCalledTimes(5)
-    expect(h.actions).toHaveBeenCalledTimes(5)
-
-    // The other 25 menu reads of this minute are still there for verdicts, and no more.
-    h.settings.dryRun = true
-    for (let n = 100; n < 127; n += 1) {
-      await say(h, n)
-    }
-    expect(verdicts(h)).toBe(25)
-    expect(h.actions).toHaveBeenCalledTimes(30)
-    expect(skipLines(h)).toHaveLength(1)
-  })
-
   const sayIn = (h: Harness, channelId: string, n: number): Promise<void> =>
     h.mod.onMessage(channelId, message({ name: `user${n}` }))
-  /** The chats the "too many matches" lines were said in, in order. */
-  const skipChats = (h: Harness): string[] =>
-    h.emitted.flatMap((event) =>
-      event.kind === 'message' &&
-      noticeTexts([event])[0]?.startsWith('too many matches to check') === true
-        ? [event.channelId]
-        : []
-    )
+  const say = (h: Harness, n: number): Promise<void> => sayIn(h, 'twitch:chan', n)
+  const verdicts = (h: Harness): number =>
+    noticeTexts(h.emitted).filter((text) => text.startsWith('DRY RUN')).length
+  const noBanNotices = (h: Harness): number =>
+    noticeTexts(h.emitted).filter((text) => text.includes(NO_SAFE_BAN)).length
 
-  it('counts each chat apart: a chat it can’t moderate leaves the others their reads', async () => {
+  it('reads a menu for every match in a busy chat', async () => {
+    const h = harness(rules, { dryRun: true })
+    for (let n = 0; n < 40; n += 1) {
+      await say(h, n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(40)
+    expect(verdicts(h)).toBe(40)
+  })
+
+  it('remembers for a minute that a chat’s menu offers no ban, then reads it again', async () => {
     const h = harness(rules)
-    // Every read in twitch:chan finds a viewer menu; twitch:other is moderated.
+    // A viewer's menu, read and parsed: nothing in it bans.
+    h.actions.mockResolvedValue([{ id: 'FLAG', label: 'Report', destructive: false }])
+    for (let n = 0; n < 5; n += 1) {
+      await say(h, n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(1)
+    expect(noBanNotices(h)).toBe(1)
+
+    // The account was made a moderator meanwhile: after the minute the next match reads and bans.
+    vi.setSystemTime(Date.now() + 61_000)
+    h.actions.mockResolvedValue([BAN])
+    await say(h, 5)
+    expect(h.actions).toHaveBeenCalledTimes(2)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^banned "user5"/u)
+  })
+
+  it('does not remember a menu that could not be read', async () => {
+    const h = harness(rules)
+    h.actions.mockResolvedValue(undefined)
+    for (let n = 0; n < 3; n += 1) {
+      await say(h, n)
+    }
+    expect(h.actions).toHaveBeenCalledTimes(3)
+    expect(h.run).not.toHaveBeenCalled()
+    expect(noBanNotices(h)).toBe(1)
+  })
+
+  it('forgets it when the platform’s login changes', async () => {
+    const h = harness(rules)
+    h.actions.mockResolvedValueOnce([])
+    await say(h, 0)
+    h.mod.resetPermanentFailures('twitch')
+    await say(h, 1)
+    expect(h.actions).toHaveBeenCalledTimes(2)
+    expect(h.run).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps it per chat, and forgets it when the column closes', async () => {
+    const h = harness(rules)
     h.actions.mockImplementation(async (channelId: string) =>
       channelId === 'twitch:chan' ? [] : [BAN]
     )
-    for (let n = 0; n < 35; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(30)
-    expect(skipChats(h)).toEqual(['twitch:chan'])
-
-    await sayIn(h, 'twitch:other', 100)
-    expect(h.actions).toHaveBeenCalledTimes(31)
+    await sayIn(h, 'twitch:chan', 0)
+    await sayIn(h, 'twitch:other', 1)
+    await sayIn(h, 'twitch:chan', 2)
+    expect(h.actions.mock.calls.map(([channelId]: unknown[]) => channelId)).toEqual([
+      'twitch:chan',
+      'twitch:other'
+    ])
     expect(h.run.mock.calls).toEqual([['twitch:other', 'tok', PERMIT]])
-    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^banned "user100"/u)
-  })
 
-  it('says a chat’s skips once, and again only after its window has emptied', async () => {
-    const h = harness(rules, { dryRun: true })
-    for (let n = 0; n < 15; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-    }
-    vi.setSystemTime(Date.now() + 30_000)
-    for (let n = 15; n < 31; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(30)
-    expect(skipChats(h)).toEqual(['twitch:chan'])
-
-    // Another chat at its bound is said in that chat, whatever twitch:chan has said.
-    for (let n = 500; n < 531; n += 1) {
-      await sayIn(h, 'twitch:other', n)
-    }
-    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other'])
-
-    // The first 15 reads have left the window, the other 15 have not: 15 more fit, then the
-    // window is full again. The window never emptied, so this is the same run of skips.
-    vi.setSystemTime(Date.now() + 31_000)
-    for (let n = 100; n < 116; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(75)
-    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other'])
-
-    // Every read has left the window now: the next run of skips is said again.
-    vi.setSystemTime(Date.now() + 61_000)
-    for (let n = 200; n < 231; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(105)
-    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other', 'twitch:chan'])
-  })
-
-  it('forgets a closed chat’s reads and skips, and keeps an open chat’s', async () => {
-    const h = harness(rules, { dryRun: true })
-    for (let n = 0; n < 31; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-      await sayIn(h, 'twitch:other', n + 1000)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(60)
-    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other'])
-
+    // Reopened under the same id, the column reads its menu again.
     h.mod.retainChannels(['twitch:other'])
-    // twitch:chan reopened under the same id, in the same minute: it reads again, and is told
-    // again when it fills up. twitch:other is still at its bound and says nothing new.
-    for (let n = 100; n < 131; n += 1) {
-      await sayIn(h, 'twitch:chan', n)
-      await sayIn(h, 'twitch:other', n + 1000)
-    }
-    expect(h.actions).toHaveBeenCalledTimes(90)
-    expect(skipChats(h)).toEqual(['twitch:chan', 'twitch:other', 'twitch:chan'])
+    await sayIn(h, 'twitch:chan', 3)
+    expect(h.actions).toHaveBeenCalledTimes(3)
   })
+})
+
+describe('AutoMod — how many matches read their menu at once', () => {
+  const rules: BanRule[] = [{ pattern: 'user\\d+', isRegex: true }]
+  const sayIn = (h: Harness, channelId: string, n: number): Promise<void> =>
+    h.mod.onMessage(channelId, message({ name: `user${n}` }))
+  const say = (h: Harness, n: number): Promise<void> => sayIn(h, 'twitch:chan', n)
+  const lines = (h: Harness, start: string): string[] =>
+    noticeTexts(h.emitted).filter((text) => text.startsWith(start))
+
+  /** Make every later menu read wait; each waiting read's answer is settled through the list. */
+  function holdMenus(h: Harness): Array<Held<ChatAction[] | undefined>> {
+    const held: Array<Held<ChatAction[] | undefined>> = []
+    h.actions.mockImplementation(
+      () =>
+        new Promise<ChatAction[] | undefined>((resolve, reject) => {
+          held.push({ resolve, reject })
+        })
+    )
+    return held
+  }
+
+  /** Matches `from`..`to` arriving together, before any menu read has answered. */
+  function raid(h: Harness, from: number, to: number, channelId = 'twitch:chan'): Promise<void> {
+    const handling: Array<Promise<void>> = []
+    for (let n = from; n <= to; n += 1) {
+      handling.push(sayIn(h, channelId, n))
+    }
+    return Promise.all(handling).then(() => undefined)
+  }
+
+  it('starts no more menu reads in a raid than the rate cap can act on, and says so once', async () => {
+    const h = harness(rules)
+    const menus = holdMenus(h)
+    const done = raid(h, 0, 19)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.actions).toHaveBeenCalledTimes(5)
+    expect(lines(h, 'rate cap reached')).toHaveLength(1)
+
+    for (const menu of menus) {
+      menu.resolve([BAN])
+    }
+    await done
+    expect(lines(h, 'banned')).toHaveLength(5)
+    expect(lines(h, 'rate cap reached')).toHaveLength(1)
+
+    // A turned-away match is not remembered: past the window, that author's next message bans.
+    vi.setSystemTime(Date.now() + 61_000)
+    h.actions.mockResolvedValue([BAN])
+    await say(h, 12)
+    expect(noticeTexts(h.emitted).at(-1)).toMatch(/^banned "user12"/u)
+  })
+
+  it('counts bans already sent with the matches still reading their menu', async () => {
+    const h = harness(rules)
+    for (let n = 0; n < 3; n += 1) {
+      await say(h, n)
+    }
+    const menus = holdMenus(h)
+    const done = raid(h, 3, 9)
+    await vi.advanceTimersByTimeAsync(0)
+    // Three bans went out this minute, so two more matches may read; the rest are turned away.
+    expect(h.actions).toHaveBeenCalledTimes(5)
+    for (const menu of menus) {
+      menu.resolve([BAN])
+    }
+    await done
+    expect(lines(h, 'banned')).toHaveLength(5)
+  })
+
+  it('reads at most five menus at once in dry run, and frees a place as each read ends', async () => {
+    const h = harness(rules, { dryRun: true })
+    const menus = holdMenus(h)
+    const done = raid(h, 0, 19)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.actions).toHaveBeenCalledTimes(5)
+    expect(lines(h, 'rate cap reached')).toHaveLength(1)
+
+    menus[0]?.resolve([BAN])
+    await vi.advanceTimersByTimeAsync(0)
+    const late = say(h, 30)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.actions).toHaveBeenCalledTimes(6)
+    for (const menu of menus.slice(1)) {
+      menu.resolve([BAN])
+    }
+    await Promise.all([done, late])
+    expect(lines(h, 'DRY RUN')).toHaveLength(6)
+  })
+
+  // Every way a match can end gives its place back. A leaked place would leave fewer than five
+  // reads for the next raid. Each case ends one match in `twitch:chan`; the raid that follows,
+  // past the rate window, is in another chat.
+  const endings: Record<string, (h: Harness) => Promise<void>> = {
+    'is abandoned after the menu read': async (h) => {
+      const menu = hold<ChatAction[]>(h.actions)
+      const done = say(h, 0)
+      h.settings.enabled = false
+      menu.resolve([BAN])
+      await done
+      h.settings.enabled = true
+    },
+    'finds no ban in the menu': async (h) => {
+      h.actions.mockResolvedValueOnce([])
+      await say(h, 0)
+    },
+    'could not read the menu': async (h) => {
+      h.actions.mockResolvedValueOnce(undefined)
+      await say(h, 0)
+    },
+    'had its menu read rejected': async (h) => {
+      h.actions.mockRejectedValueOnce(new Error('menu read failed'))
+      await say(h, 0)
+    },
+    'became a dry-run verdict': async (h) => {
+      const menu = hold<ChatAction[]>(h.actions)
+      const done = say(h, 0)
+      h.settings.dryRun = true
+      menu.resolve([BAN])
+      await done
+      h.settings.dryRun = false
+    },
+    'was sent': async (h) => {
+      await say(h, 0)
+    },
+    'was sent but not confirmed': async (h) => {
+      h.run.mockImplementationOnce(
+        async (_channelId: string, _menuToken: string, proceed: () => boolean) =>
+          proceed() ? 'unconfirmed' : 'abandoned'
+      )
+      await say(h, 0)
+    },
+    'was abandoned by the platform side': async (h) => {
+      h.run.mockResolvedValueOnce('abandoned')
+      await say(h, 0)
+    },
+    'was refused by the platform side': async (h) => {
+      h.run.mockResolvedValueOnce('refused')
+      await say(h, 0)
+    },
+    'had its ban rejected': async (h) => {
+      h.run.mockRejectedValueOnce(new Error('Helix hiccup'))
+      await say(h, 0)
+    },
+    'had its ban refused with 403': async (h) => {
+      h.run.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
+      await say(h, 0)
+    }
+  }
+
+  for (const [name, end] of Object.entries(endings)) {
+    it(`gives its place back when a match ${name}`, async () => {
+      const h = harness(rules)
+      await end(h)
+      const before = h.actions.mock.calls.length
+      vi.setSystemTime(Date.now() + 61_000)
+      const menus = holdMenus(h)
+      const done = raid(h, 1, 6, 'twitch:other')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.actions.mock.calls.length - before).toBe(5)
+      for (const menu of menus) {
+        menu.resolve([BAN])
+      }
+      await done
+    })
+  }
+
+  const dryRunEndings: Record<string, (h: Harness) => Promise<void>> = {
+    'gave its verdict': async (h) => {
+      await say(h, 0)
+    },
+    'finds no ban in the menu': async (h) => {
+      h.actions.mockResolvedValueOnce([])
+      await say(h, 0)
+    },
+    'could not read the menu': async (h) => {
+      h.actions.mockResolvedValueOnce(undefined)
+      await say(h, 0)
+    },
+    'had its menu read rejected': async (h) => {
+      h.actions.mockRejectedValueOnce(new Error('menu read failed'))
+      await say(h, 0)
+    },
+    'is abandoned after the menu read': async (h) => {
+      const menu = hold<ChatAction[]>(h.actions)
+      const done = say(h, 0)
+      h.settings.enabled = false
+      menu.resolve([BAN])
+      await done
+      h.settings.enabled = true
+    }
+  }
+
+  for (const [name, end] of Object.entries(dryRunEndings)) {
+    it(`gives its place back when a dry-run match ${name}`, async () => {
+      const h = harness(rules, { dryRun: true })
+      await end(h)
+      const before = h.actions.mock.calls.length
+      const menus = holdMenus(h)
+      const done = raid(h, 1, 6, 'twitch:other')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.actions.mock.calls.length - before).toBe(5)
+      for (const menu of menus) {
+        menu.resolve([BAN])
+      }
+      await done
+    })
+  }
 })
 
 describe('AutoMod — how many authors it remembers per chat', () => {
@@ -1186,10 +1334,6 @@ describe('AutoMod — how many authors it remembers per chat', () => {
     const h = harness(rules, { dryRun: true })
     await say(h, 'twitch:other', 0)
     for (let n = 0; n < PER_CHAT; n += 1) {
-      // A new minute every 20 matches keeps the menu-read bound out of the way.
-      if (n % 20 === 0) {
-        vi.setSystemTime(Date.now() + 61_000)
-      }
       await say(h, 'twitch:chan', n)
     }
     vi.setSystemTime(Date.now() + 61_000)

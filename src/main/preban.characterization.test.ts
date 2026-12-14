@@ -252,6 +252,8 @@ describe('pre-ban: pause and rate cap (characterization)', () => {
     for (let i = 0; i < 6; i += 1) {
       await h.mod.onMessage(CHANNEL, message('baduser'))
     }
+    // A chat whose menu offered no ban is left for a minute (the menu-read memory).
+    vi.setSystemTime(Date.now() + 61_000)
     h.menu.mockResolvedValue([TWITCH_BAN])
     await h.mod.onMessage(CHANNEL, message('baduser'))
     expect(h.run).toHaveBeenCalledTimes(1)

@@ -76,8 +76,12 @@ export interface ChatSource {
   sendRestriction?(): string | undefined
   /** Re-check send eligibility (e.g. after login or a channel switch changes the identity). */
   refreshSendability?(): void
-  /** Right-click actions available on a message for the signed-in account (report/block/moderation). */
-  getMessageActions?(menuToken: string): Promise<ChatAction[]>
+  /**
+   * Right-click actions available on a message for the signed-in account (report/block/moderation),
+   * or undefined when they couldn't be read (a failed or refused read), as opposed to a menu that
+   * offers none.
+   */
+  getMessageActions?(menuToken: string): Promise<ChatAction[] | undefined>
   /** Run one of {@link getMessageActions}'s actions; throws on failure. `timeoutSeconds` sets a timeout's duration. */
   runMessageAction?(menuToken: string, actionId: string, timeoutSeconds?: number): Promise<void>
   /**

@@ -1096,18 +1096,21 @@ describe('YouTubeAuthManager.getMessageActions', () => {
     expect(create).toHaveBeenCalledTimes(2)
   })
 
-  it('returns [] without logging out when the menu stays 401 after a rebuild', async () => {
+  it('reports an unread menu without logging out when the menu stays 401 after a rebuild', async () => {
     const manager = newManager(new FakeStore())
     create.mockResolvedValue(instanceExecuting(vi.fn().mockRejectedValue(AUTH_401)) as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    // A best-effort background read degrades to [] — it must never sign the moderator out.
-    await expect(manager.getMessageActions('menu-token')).resolves.toEqual([])
+    // A best-effort background read degrades to unread (undefined), told apart from a menu without
+    // actions — it must never sign the moderator out.
+    await expect(manager.getMessageActions('menu-token')).resolves.toBeUndefined()
     expect(manager.isLoggedIn).toBe(true)
   })
 
-  it('returns [] when logged out', async () => {
-    await expect(newManager(new FakeStore()).getMessageActions('menu-token')).resolves.toEqual([])
+  it('reports an unread menu when logged out', async () => {
+    await expect(
+      newManager(new FakeStore()).getMessageActions('menu-token')
+    ).resolves.toBeUndefined()
   })
 
   it('makes the rebuilt client current without announcing an identity change', async () => {

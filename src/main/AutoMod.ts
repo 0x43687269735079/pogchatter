@@ -18,7 +18,9 @@ import { isUndoActionLabel } from '@main/sources/youtube/liveChatActions'
 /**
  * Real auto-actions allowed per rolling window (dry-run verdicts take no slot). The cap exists so a
  * bad rule (e.g. a regex that matches everyone) can't mass-ban on a real account: when it trips,
- * matches are skipped (and retried after the window) instead of actioned.
+ * matches are skipped (and retried after the window) instead of actioned. It also bounds the menu
+ * reads: a real match holds a place under the cap from its first read until it ends, and at most
+ * this many dry-run matches read at once.
  */
 const RATE_CAP = 5
 const RATE_WINDOW_MS = 60_000
@@ -36,18 +38,19 @@ const AGE_MEMORY_CAP = 10_000
 /** Authors remembered as banned, or as given a verdict, per chat; the oldest dropped first. */
 const PREBAN_MEMORY_CAP = 10_000
 /**
- * Menu reads pre-ban may start per chat per rolling window, real or dry run. Separate from
- * {@link RATE_CAP}: it keeps a rule that matches everyone from reading a menu per chat line.
- * Counted per chat, so a chat whose every read is refused (one this account can't moderate) can't
- * use up the reads of the others.
+ * How long a chat whose menu was read and offered no ban is left alone: its matches read no menu
+ * until then, and the next one after reads again (the account may have been made a moderator).
  */
-const MENU_READ_CAP = 30
+const NO_BAN_MEMORY_MS = 60_000
 
 export interface AutoModDeps {
   /** The current pre-ban settings (read per message — edits apply immediately). */
   settings(): PrebanSettings
-  /** The right-click actions available to the signed-in account for a message (role-gated). */
-  getMessageActions(channelId: string, menuToken: string): Promise<ChatAction[]>
+  /**
+   * The right-click actions available to the signed-in account for a message (role-gated), or
+   * undefined when the menu couldn't be read.
+   */
+  getMessageActions(channelId: string, menuToken: string): Promise<ChatAction[] | undefined>
   /**
    * Ban the message's author with nobody confirming it. The platform side picks the one item it
    * can prove is the ban and calls `proceed` immediately before sending; it sends only on true.
@@ -237,14 +240,6 @@ function matchLabel(message: ChatMessage, rule: BanRule): string {
   return `${who} (${why})`
 }
 
-/** One chat's pre-ban menu reads within the rolling window (see {@link MENU_READ_CAP}). */
-interface MenuReadWindow {
-  /** When each read started, oldest first; never empty while the window is kept. */
-  times: number[]
-  /** Whether a skipped read was said since the window last emptied. */
-  noticed: boolean
-}
-
 /**
  * Pre-ban auto-moderation: bans a known-bad author on their first message in any chat the
  * signed-in account moderates (see {@link PrebanSettings} for the safety posture). Runs in the
@@ -284,13 +279,20 @@ export class AutoMod {
   /** Login generation per platform; a match made under an earlier one is abandoned. */
   readonly #authEpochs: Record<Platform, number> = { twitch: 0, youtube: 0 }
   #actionTimes: number[] = []
+  /**
+   * Real matches under way that have not claimed a rate slot: each holds a place under the cap
+   * from admission until its ban claims the slot or the match ends, whichever comes first.
+   */
+  readonly #liveUnderWay = new Set<PrebanDecision>()
+  /** Dry-run matches under way, at most {@link RATE_CAP}. */
+  readonly #dryRunUnderWay = new Set<PrebanDecision>()
   #capNoticed = false
   /**
-   * Each chat's pre-ban menu reads still within the rolling window. A window is dropped once it
-   * empties (which ends that chat's saturation, so its next skip is said again) and when the
-   * column closes: at most one window of {@link MENU_READ_CAP} times per open chat.
+   * Chats whose menu was read and offered no ban, with when that stops being trusted (see
+   * {@link NO_BAN_MEMORY_MS}). At most one entry per open chat: dropped when its column closes and
+   * for every chat of a platform whose login changes.
    */
-  readonly #menuReads = new Map<string, MenuReadWindow>()
+  readonly #noBanUntil = new Map<string, number>()
   #noticeCount = 0
   /**
    * Authors flagged as new accounts: chat → author id → their creation window. Least recently read
@@ -339,6 +341,7 @@ export class AutoMod {
         this.#noPermsNoticed.delete(channelId)
       }
     }
+    deleteWhere(this.#noBanUntil, (channelId) => channelId.startsWith(`${platform}:`))
     // Lookups made as the previous login answer for nothing; the author's next message asks again.
     deleteWhere(this.#ageLookups, (key) => key.startsWith(`${platform}:`))
     for (const notice of this.#ageNoticed) {
@@ -360,8 +363,8 @@ export class AutoMod {
    * The open columns changed: forget the age-flagging state of every column not in `open` (flags,
    * notices, pending lookups), so a column reopened under the same id starts afresh and a lookup
    * made for the closed one answers for nothing. The authors remembered there as banned or given
-   * a verdict are forgotten too; a reopened column judges them afresh, under the rate cap. Its
-   * menu reads are forgotten with it, and with them whether its skipped reads were said.
+   * a verdict are forgotten too; a reopened column judges them afresh, under the rate cap. Whether
+   * its menu offered no ban is forgotten with it, so a reopened column reads its menu again.
    */
   retainChannels(open: readonly string[]): void {
     const kept = new Set(open)
@@ -369,7 +372,7 @@ export class AutoMod {
     deleteWhere(this.#actioned, closedChannel)
     deleteWhere(this.#dryRunVerdicts, closedChannel)
     deleteWhere(this.#newestPlatformTs, closedChannel)
-    deleteWhere(this.#menuReads, closedChannel)
+    deleteWhere(this.#noBanUntil, closedChannel)
     deleteWhere(this.#ageFlags, closedChannel)
     const closed = (key: string): boolean => !kept.has(key.slice(0, key.indexOf('|')))
     deleteWhere(this.#ageLookups, closed)
@@ -407,6 +410,10 @@ export class AutoMod {
     if (settings.dryRun && remembered(this.#dryRunVerdicts, channelId, key)) {
       return Promise.resolve()
     }
+    if ((this.#noBanUntil.get(channelId) ?? 0) > Date.now()) {
+      // This chat's menu offered no ban moments ago; that was said once already.
+      return Promise.resolve()
+    }
     const decision: PrebanDecision = {
       platform: message.platform,
       channelId,
@@ -439,48 +446,21 @@ export class AutoMod {
   }
 
   /**
-   * Whether a new match may start its menu read now: a real one needs room under the action cap,
-   * and any one needs room under its chat's menu-read bound, which it then uses. A match turned
-   * away is not remembered, so the author's next message after the window tries again. A chat's
-   * skipped reads are said once, and again only after its window has emptied.
+   * Whether a new match may start its menu read now, taking a place if so. A real one needs room
+   * under the action cap, counting the bans sent this window and the real matches still under way,
+   * so no more start than the cap could act on; a dry-run one needs one of {@link RATE_CAP} places.
+   * A match turned away is not remembered, so the author's next message tries again.
    */
   #admit(message: ChatMessage, decision: PrebanDecision): boolean {
-    if (!decision.startedDryRun) {
-      if (this.#rateLimited()) {
-        this.#noticeCapOnce(decision.channelId, message)
-        return false
-      }
-      this.#capNoticed = false
-    }
-    const now = Date.now()
-    const window = this.#menuReadWindow(decision.channelId, now)
-    if (window.times.length >= MENU_READ_CAP) {
-      if (!window.noticed) {
-        window.noticed = true
-        const who = `"${message.author.displayName}"`
-        const limit = `too many matches to check at once (${MENU_READ_CAP}/min)`
-        this.#audit(decision.channelId, message, `${limit} — ${who} was skipped for now`)
-      }
+    const underWay = decision.startedDryRun ? this.#dryRunUnderWay : this.#liveUnderWay
+    const taken = decision.startedDryRun ? underWay.size : this.#recentBans() + underWay.size
+    if (taken >= RATE_CAP) {
+      this.#noticeCapOnce(decision.channelId, message)
       return false
     }
-    window.times.push(now)
-    this.#menuReads.set(decision.channelId, window)
+    this.#capNoticed = false
+    underWay.add(decision)
     return true
-  }
-
-  /**
-   * A chat's menu reads still within the rolling window at `now`. Every chat's reads that have
-   * left the window are dropped first, and a window left empty with them: its saturation is over.
-   * A chat without a window gets a fresh one, kept only once a read is added.
-   */
-  #menuReadWindow(channelId: string, now: number): MenuReadWindow {
-    for (const [id, window] of this.#menuReads) {
-      window.times = window.times.filter((at) => now - at < RATE_WINDOW_MS)
-      if (window.times.length === 0) {
-        this.#menuReads.delete(id)
-      }
-    }
-    return this.#menuReads.get(channelId) ?? { times: [], noticed: false }
   }
 
   /**
@@ -499,7 +479,11 @@ export class AutoMod {
         return
       }
       current.rule = standing.rule
-      if (banAction(actions, decision.platform) === undefined) {
+      if (actions === undefined || banAction(actions, decision.platform) === undefined) {
+        // Only a menu that was read says the chat offers no ban; a failed read says nothing.
+        if (actions !== undefined) {
+          this.#noBanUntil.set(channelId, Date.now() + NO_BAN_MEMORY_MS)
+        }
         this.#noticeNoPermsOnce(channelId, message, matchLabel(message, standing.rule))
         return
       }
@@ -513,6 +497,8 @@ export class AutoMod {
       this.#onActionFailure(message, decision, label, actionFailure(error))
     } finally {
       this.#pending.delete(key)
+      this.#liveUnderWay.delete(decision)
+      this.#dryRunUnderWay.delete(decision)
     }
   }
 
@@ -552,8 +538,9 @@ export class AutoMod {
   /**
    * The menu offers no ban that is safe to run unattended: a role-gated viewer menu (the account
    * can't moderate here), or a moderator menu whose ban item is missing, doubled or not carried
-   * the expected way. Say so once per channel. No rate slot is consumed and the author isn't
-   * marked, so gaining mod later re-actions them.
+   * the expected way, or a menu that couldn't be read. Say so once per channel. No rate slot is
+   * consumed and the author isn't marked, so gaining mod later re-actions them (once
+   * {@link NO_BAN_MEMORY_MS} is over).
    */
   #noticeNoPermsOnce(channelId: string, message: ChatMessage, label: string): void {
     if (this.#noPermsNoticed.has(channelId)) {
@@ -575,12 +562,6 @@ export class AutoMod {
     current: { rule: BanRule }
   ): Promise<void> {
     const { channelId, key } = decision
-    // The cap was checked before the menu await; a burst can pass it together, so it is checked
-    // again here and once more, with the slot claimed, when the ban is about to be sent.
-    if (this.#rateLimited()) {
-      this.#noticeCapOnce(channelId, message)
-      return
-    }
     const permit = this.#sendPermit(message, decision, current)
     const result = await this.#deps.runUnattendedBan(channelId, message.menuToken ?? '', permit.ask)
     const label = matchLabel(message, current.rule)
@@ -597,11 +578,11 @@ export class AutoMod {
   }
 
   /**
-   * The last word before a ban is sent: true only while {@link #decide} still says ban and a rate
-   * slot is free, which it then claims. Each answer is decided afresh and kept in `last`, and the
-   * rule it matched becomes `current.rule`. Asked again for the same ban (a retried request) it
-   * re-decides but takes no second slot; a slot claimed by an earlier answer stays claimed, since
-   * the cap counts requests sent.
+   * The last word before a ban is sent: true only while {@link #decide} still says ban, and then
+   * the place the match has held under the cap since admission becomes its rate slot. Each answer
+   * is decided afresh and kept in `last`, and the rule it matched becomes `current.rule`. Asked
+   * again for the same ban (a retried request) it re-decides but takes no second slot; a slot
+   * claimed by an earlier answer stays claimed, since the cap counts requests sent.
    */
   #sendPermit(
     message: ChatMessage,
@@ -621,10 +602,7 @@ export class AutoMod {
         if (claimed) {
           return true
         }
-        if (this.#rateLimited()) {
-          this.#noticeCapOnce(decision.channelId, message)
-          return false
-        }
+        this.#liveUnderWay.delete(decision)
         this.#actionTimes.push(Date.now())
         claimed = true
         return true
@@ -785,10 +763,11 @@ export class AutoMod {
     this.#audit(channelId, message, `account-age flagging: ${line(message.platform)}`)
   }
 
-  #rateLimited(): boolean {
+  /** How many bans were sent in the current rate window. */
+  #recentBans(): number {
     const now = Date.now()
     this.#actionTimes = this.#actionTimes.filter((at) => now - at < RATE_WINDOW_MS)
-    return this.#actionTimes.length >= RATE_CAP
+    return this.#actionTimes.length
   }
 
   #noticeCapOnce(channelId: string, message: ChatMessage): void {

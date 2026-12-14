@@ -211,9 +211,10 @@ export class TwitchSource extends BaseChatSource {
   #intentionalQuit = false
   // One re-login hint per connect when the Helix mod check is rejected for missing scopes.
   #modScopeNoticeShown = false
-  // Whether the logged-in user mods this channel, resolved once per login (keyed by user id;
-  // shared as a promise so concurrent right-clicks don't race duplicate Helix lookups).
-  #modStatus: { userId: string; isMod: Promise<boolean> } | undefined
+  // The Helix moderator check for the logged-in user (keyed by user id; shared as a promise so
+  // concurrent right-clicks don't race duplicate Helix lookups). Only a "moderator" answer is kept
+  // for the login; any other answer is dropped once it arrives, so the next check asks again.
+  #modStatus: { userId: string; isMod: Promise<boolean | undefined> } | undefined
   readonly #avatars = new TwitchAvatarProvider(
     () => this.#apiClient(),
     // Avatars resolve after the author's first messages already rendered; announce each one so
@@ -717,18 +718,21 @@ export class TwitchSource extends BaseChatSource {
   /**
    * Right-click moderation actions for a message: remove / timeout / ban, offered only when the
    * signed-in account can moderate this channel — the broadcaster always can; anyone else per
-   * Helix's moderated-channels list, cached per login. Empty when logged out or for viewers
-   * (Twitch's report/block flows are web-only). Best-effort UI, like the YouTube menu.
+   * Helix's moderated-channels list (a "moderator" answer is kept per login, any other is asked
+   * again next time). Empty when logged out or for viewers (Twitch's report/block flows are
+   * web-only); undefined when the moderator check could not be made. Best-effort UI, like the
+   * YouTube menu.
    */
-  async getMessageActions(menuToken: string): Promise<ChatAction[]> {
+  async getMessageActions(menuToken: string): Promise<ChatAction[] | undefined> {
     let context: TwitchMenuContext
     try {
       context = decodeTwitchMenuToken(menuToken)
     } catch {
       return []
     }
-    if (!(await this.#canModerate())) {
-      return []
+    const canModerate = await this.#canModerate()
+    if (canModerate !== true) {
+      return canModerate === undefined ? undefined : []
     }
     // Sub/gift cards come from USERNOTICEs, which Helix cannot delete — offer only the
     // user-targeted actions there.
@@ -800,7 +804,7 @@ export class TwitchSource extends BaseChatSource {
   async runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
     const target = decodeTwitchMenuToken(menuToken)
     const userId = this.#auth.userId
-    if (userId === undefined || !(await this.#canModerate())) {
+    if (userId === undefined || (await this.#canModerate()) !== true) {
       return 'refused'
     }
     const roomId = await this.#ensureRoomId()
@@ -1084,8 +1088,11 @@ export class TwitchSource extends BaseChatSource {
     }
   }
 
-  /** Whether the signed-in account can moderate this channel (broadcaster, or cached mod check). */
-  async #canModerate(): Promise<boolean> {
+  /**
+   * Whether the signed-in account can moderate this channel (broadcaster, or the Helix check);
+   * undefined when the check could not be made (see {@link #checkModStatus}).
+   */
+  async #canModerate(): Promise<boolean | undefined> {
     const userId = this.#auth.userId
     if (userId === undefined) {
       return false
@@ -1099,17 +1106,27 @@ export class TwitchSource extends BaseChatSource {
     return this.#modStatus.isMod
   }
 
-  /** Whether the user mods this channel, per Helix "Get Moderated Channels". */
-  async #checkModStatus(userId: string): Promise<boolean> {
+  /**
+   * Whether the user mods this channel, per Helix "Get Moderated Channels"; false too when Helix
+   * refuses the check (401/403: the login lacks the scope until a re-login). Undefined when the
+   * check could not be made (no client or room id, a network or other failure). Only a true
+   * answer stays in {@link #modStatus}.
+   */
+  async #checkModStatus(userId: string): Promise<boolean | undefined> {
     try {
       const api = this.#apiClient()
       const roomId = await this.#ensureRoomId()
       if (api === undefined || roomId === undefined) {
         this.#modStatus = undefined
-        return false
+        return undefined
       }
       const channels = await api.moderation.getModeratedChannelsPaginated(userId).getAll()
-      return channels.some((channel) => channel.id === roomId)
+      const isMod = channels.some((channel) => channel.id === roomId)
+      if (!isMod) {
+        // The account may be made a moderator mid-stream: the next check asks Helix again.
+        this.#modStatus = undefined
+      }
+      return isMod
     } catch (error) {
       // A 401/403 means the stored login predates `user:read:moderated_channels` — without the
       // hint a real moderator just sees an empty menu with no way to discover the re-login fix.
@@ -1124,7 +1141,7 @@ export class TwitchSource extends BaseChatSource {
       // Don't cache the failure — a transient error (or a re-login) gets a fresh check on the
       // next menu open.
       this.#modStatus = undefined
-      return false
+      return statusCode === 401 || statusCode === 403 ? false : undefined
     }
   }
 

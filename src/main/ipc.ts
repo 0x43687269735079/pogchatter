@@ -250,7 +250,8 @@ export function registerIpc(deps: IpcDeps): void {
     if (typeof channelId !== 'string' || typeof menuToken !== 'string') {
       return Promise.resolve([])
     }
-    return activeManager.getMessageActions(channelId, menuToken)
+    // The menu shows nothing either way when the actions couldn't be read.
+    return activeManager.getMessageActions(channelId, menuToken).then((actions) => actions ?? [])
   })
   handle(
     'chat:runMessageAction',

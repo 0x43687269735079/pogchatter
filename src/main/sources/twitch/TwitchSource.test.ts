@@ -570,9 +570,9 @@ describe('TwitchSource.getMessageActions role gating', () => {
   it('offers remove/timeout/ban to the broadcaster without a Helix role lookup', async () => {
     const source = makeSource(makeAuth({ userName: 'SomeChannel' }))
     const actions = await source.getMessageActions(token)
-    expect(actions.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
-    expect(actions.every((action) => action.destructive)).toBe(true)
-    expect(actions[1]?.timeoutDurations).toEqual([10, 60, 600, 1800, 3600, 86400])
+    expect(actions?.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
+    expect(actions?.every((action) => action.destructive)).toBe(true)
+    expect(actions?.[1]?.timeoutDurations).toEqual([10, 60, 600, 1800, 3600, 86400])
     expect(helix.getModeratedChannels).not.toHaveBeenCalled()
   })
 
@@ -580,7 +580,7 @@ describe('TwitchSource.getMessageActions role gating', () => {
     helix.getModeratedChannels.mockResolvedValue([{ id: '123' }, { id: '500' }])
     const source = makeSource(makeAuth())
     const actions = await source.getMessageActions(token)
-    expect(actions.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
+    expect(actions?.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
     await source.getMessageActions(token)
     expect(helix.getModeratedChannels).toHaveBeenCalledTimes(1)
   })
@@ -589,6 +589,35 @@ describe('TwitchSource.getMessageActions role gating', () => {
     helix.getModeratedChannels.mockResolvedValue([{ id: '123' }])
     const source = makeSource(makeAuth())
     await expect(source.getMessageActions(token)).resolves.toEqual([])
+  })
+
+  it('asks Helix again after a "not a moderator" answer, so a role given mid-stream is found', async () => {
+    helix.getModeratedChannels.mockResolvedValueOnce([{ id: '123' }])
+    helix.getModeratedChannels.mockResolvedValueOnce([{ id: '123' }, { id: '500' }])
+    const source = makeSource(makeAuth())
+    await expect(source.getMessageActions(token)).resolves.toEqual([])
+    const later = await source.getMessageActions(token)
+    expect(later?.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
+    expect(helix.getModeratedChannels).toHaveBeenCalledTimes(2)
+  })
+
+  it('shares one Helix check between menus opened while it is out', async () => {
+    let answer: (channels: Array<{ id: string }>) => void = () => {}
+    helix.getModeratedChannels.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const source = makeSource(makeAuth())
+    const first = source.getMessageActions(token)
+    const second = source.getMessageActions(token)
+    await vi.waitFor(() => {
+      expect(helix.getModeratedChannels).toHaveBeenCalledTimes(1)
+    })
+    answer([{ id: '123' }])
+    await expect(Promise.all([first, second])).resolves.toEqual([[], []])
+    expect(helix.getModeratedChannels).toHaveBeenCalledTimes(1)
   })
 
   it('returns no actions (and does not cache) when the role lookup fails', async () => {
@@ -602,7 +631,7 @@ describe('TwitchSource.getMessageActions role gating', () => {
     await expect(source.getMessageActions(token)).resolves.toEqual([])
     // The failed check wasn't cached: the next open re-asks Helix and finds the role.
     const retried = await source.getMessageActions(token)
-    expect(retried.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
+    expect(retried?.map((action) => action.id)).toEqual(['remove', 'timeout', 'ban'])
   })
 
   it('returns no actions for a malformed token', async () => {
@@ -629,13 +658,13 @@ describe('TwitchSource.getMessageActions role gating', () => {
     await source.disconnect()
   })
 
-  it('stays silent when the mod check fails for a non-auth reason', async () => {
+  it('stays silent, and reports the menu unread, when the mod check fails for a non-auth reason', async () => {
     helix.getModeratedChannels.mockRejectedValue(new Error('network down'))
     const source = makeSource(makeAuth())
     const messages: ChatMessage[] = []
     source.on('message', (message) => messages.push(message))
     await connectSource(source)
-    await expect(source.getMessageActions(token)).resolves.toEqual([])
+    await expect(source.getMessageActions(token)).resolves.toBeUndefined()
     expect(messages).toEqual([])
     await source.disconnect()
   })
@@ -1693,7 +1722,7 @@ describe('TwitchSource sub events', () => {
     const cardToken = messages[0]?.menuToken ?? ''
     const actions = await source.getMessageActions(cardToken)
     // No 'remove': Helix cannot delete USERNOTICEs, so the action would always fail.
-    expect(actions.map((action) => action.id)).toEqual(['timeout', 'ban'])
+    expect(actions?.map((action) => action.id)).toEqual(['timeout', 'ban'])
     await source.disconnect()
   })
 })

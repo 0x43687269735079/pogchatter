@@ -942,13 +942,13 @@ export class YouTubeAuthManager {
   /**
    * The right-click actions available on a chat message for the signed-in account, from YouTube's
    * per-message "⋮" menu. The returned set already reflects the account's role in that chat (viewer
-   * block, or moderator/streamer remove/timeout/ban), so the client surfaces it as-is. Returns an
-   * empty list when logged out, on any failure, or when the login changed while it was read — chat
-   * actions are best-effort UI. A refused read is retried once if {@link #afterAuthError} refreshed
-   * the session.
+   * block, or moderator/streamer remove/timeout/ban), so the client surfaces it as-is. Returns
+   * undefined (the menu couldn't be read) when logged out, on any failure, or when the login
+   * changed while it was read — chat actions are best-effort UI. A refused read is retried once if
+   * {@link #afterAuthError} refreshed the session.
    */
-  async getMessageActions(menuToken: string): Promise<ChatAction[]> {
-    return this.#read<ChatAction[]>([], async (yt) => {
+  async getMessageActions(menuToken: string): Promise<ChatAction[] | undefined> {
+    return this.#read<ChatAction[] | undefined>(undefined, async (yt) => {
       const response = await yt.actions.execute('live_chat/get_item_context_menu', {
         params: menuToken,
         parse: false

@@ -503,9 +503,16 @@ export class SourceManager {
     await source.send(text, reply)
   }
 
-  /** Right-click actions available on a message (empty if the source/platform has none). */
-  async getMessageActions(channelId: string, menuToken: string): Promise<ChatAction[]> {
-    return (await this.#sources.get(channelId)?.getMessageActions?.(menuToken)) ?? []
+  /**
+   * Right-click actions available on a message: empty if the source/platform has none, undefined
+   * if the source couldn't read them (see {@link ChatSource.getMessageActions}).
+   */
+  async getMessageActions(channelId: string, menuToken: string): Promise<ChatAction[] | undefined> {
+    const source = this.#sources.get(channelId)
+    if (source?.getMessageActions === undefined) {
+      return []
+    }
+    return source.getMessageActions(menuToken)
   }
 
   async runMessageAction(

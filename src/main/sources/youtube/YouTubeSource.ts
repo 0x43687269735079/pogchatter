@@ -313,7 +313,7 @@ export class YouTubeSource extends BaseChatSource {
     await this.#auth.sendMessage(this.#videoId, this.#channelId, text, this.#emojiSendMap)
   }
 
-  getMessageActions(menuToken: string): Promise<ChatAction[]> {
+  getMessageActions(menuToken: string): Promise<ChatAction[] | undefined> {
     return this.#auth.getMessageActions(menuToken)
   }
 

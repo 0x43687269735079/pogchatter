@@ -11,9 +11,9 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '@shared/model'
 
-// Characterization of settings persistence, pinned before the 0.8.0 redesign. The tests whose
-// expectation the redesign changed on purpose (saves reach the file before memory, and config
-// files are private) say so in their own comment; everything else is behaviour kept as it was.
+// Characterization of settings persistence. The tests whose expectation changed on purpose (saves
+// reach the file before memory, and config files are private) say so in their own comment;
+// everything else is behaviour kept as it was.
 //
 // The real ConfigStore runs against a real temp directory; only Electron's `app` is mocked.
 const userData = await vi.hoisted(async () => {

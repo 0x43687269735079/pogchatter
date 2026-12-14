@@ -24,8 +24,8 @@ export class SeenMessageIds {
 
   /**
    * `events` without messages whose id was already seen, recording the new ones. A whole-chat
-   * clear forgets the channel (a post-clear re-send may re-enter, matching the buffer); a
-   * channels event drops state for removed channels.
+   * clear forgets the channel's ids along with its buffer (main's admission already drops a
+   * re-sent cleared line, so none reaches here); a channels event drops state for removed channels.
    */
   filter(events: ChatEvent[], capacity: number): ChatEvent[] {
     const kept: ChatEvent[] = []

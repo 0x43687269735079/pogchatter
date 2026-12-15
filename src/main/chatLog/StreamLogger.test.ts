@@ -152,14 +152,18 @@ describe('StreamLogger', () => {
     const log = logger()
     log.record(message(msg('m1')))
     log.record({ kind: 'clear', channelId: `youtube:${VIDEO}`, target: { messageId: 'm1' } })
-    log.record({ kind: 'clear', channelId: `youtube:${VIDEO}`, target: { userId: 'UCbad' } })
+    log.record({
+      kind: 'clear',
+      channelId: `youtube:${VIDEO}`,
+      target: { userId: 'UCbad0000000000000000000' }
+    })
     log.record({ kind: 'clear', channelId: `youtube:${VIDEO}`, target: {} })
     await log.close()
     const at = Date.parse('2026-11-01T20:00:00Z')
     expect(lines(videoFile).slice(1)).toEqual([
       expect.objectContaining({ id: 'm1', m: 'hello' }),
       { t: at, k: 'del', id: 'm1' },
-      { t: at, k: 'clear-user', uid: 'UCbad' },
+      { t: at, k: 'clear-user', uid: 'UCbad0000000000000000000' },
       { t: at, k: 'clear-all' }
     ])
   })
@@ -169,15 +173,15 @@ describe('StreamLogger', () => {
     const sentAt = Date.parse('2026-11-01T19:30:00Z')
     const log = logger()
     log.record({ kind: 'clear', channelId, target: { messageId: 'm1', sentAt } })
-    log.record({ kind: 'clear', channelId, target: { userId: 'UCbad', sentAt } })
+    log.record({ kind: 'clear', channelId, target: { userId: 'UCbad0000000000000000000', sentAt } })
     log.record({ kind: 'clear', channelId, target: { sentAt } })
-    log.record({ kind: 'clear', channelId, target: { userId: 'UCworse' } })
+    log.record({ kind: 'clear', channelId, target: { userId: 'UCworse00000000000000000' } })
     await log.close()
     expect(lines(videoFile).slice(1)).toEqual([
       { t: sentAt, k: 'del', id: 'm1' },
-      { t: sentAt, k: 'clear-user', uid: 'UCbad' },
+      { t: sentAt, k: 'clear-user', uid: 'UCbad0000000000000000000' },
       { t: sentAt, k: 'clear-all' },
-      { t: Date.parse('2026-11-01T20:00:00Z'), k: 'clear-user', uid: 'UCworse' }
+      { t: Date.parse('2026-11-01T20:00:00Z'), k: 'clear-user', uid: 'UCworse00000000000000000' }
     ])
   })
 

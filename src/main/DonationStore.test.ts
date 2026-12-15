@@ -396,7 +396,7 @@ describe('DonationStore removal by clear target', () => {
 })
 
 describe('DonationStore membership dedup', () => {
-  const context = { streamerKey: 'mossflower', creatorId: 'UC_mossflower' }
+  const context = { streamerKey: 'mossflower', creatorId: 'UC_mossflower00000000000' }
   // A channel id in YouTube's own format. The default used to be `member-1`, which no YouTube
   // author carries: a stored author id that is neither a channel id nor a `name:` key is now read
   // back as a bare name from an earlier build, so that fixture stopped matching itself after a
@@ -485,7 +485,7 @@ describe('DonationStore membership dedup', () => {
       text: '',
       read: false,
       streamerKey: 'mossflower',
-      creatorId: 'UC_mossflower',
+      creatorId: 'UC_mossflower00000000000',
       headerText: 'Welcome!'
     }
     writeFileSync(file, JSON.stringify({ donations: [stored] }))

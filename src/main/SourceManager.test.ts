@@ -387,7 +387,7 @@ class ScopedSource extends BaseChatSource {
 }
 
 describe('SourceManager emote-scope release', () => {
-  const SCOPE: EmoteScope = { platform: 'youtube', channelId: 'UC1' }
+  const SCOPE: EmoteScope = { platform: 'youtube', channelId: 'UC1000000000000000000000' }
 
   it('releases a scope only when the last source using it is removed', async () => {
     const released: EmoteScope[] = []
@@ -523,11 +523,11 @@ describe('SourceManager onIdentityResolved', () => {
     const source = new ResolvingYouTubeSource('youtube:@handle')
     await manager.add(source, 'yt:@handle')
 
-    source.resolveCreator('UCmade-up', 'Moss Flower')
+    source.resolveCreator('UCmade-up000000000000000', 'Moss Flower')
     expect(resolved).toEqual([
       {
         sourceId: 'youtube:@handle',
-        identity: { streamerKey: 'moss flower', creatorId: 'UCmade-up' }
+        identity: { streamerKey: 'moss flower', creatorId: 'UCmade-up000000000000000' }
       }
     ])
 
@@ -643,13 +643,13 @@ describe('SourceManager re-announces channels when a creator resolves', () => {
     await manager.add(source, 'yt:aaaaaaaaaaa')
     const before = events.filter((event) => event.kind === 'channels').length
 
-    source.resolveCreator('UCmade-up', 'Moss Flower')
+    source.resolveCreator('UCmade-up000000000000000', 'Moss Flower')
 
     const after = events.filter(
       (event): event is Extract<ChatEvent, { kind: 'channels' }> => event.kind === 'channels'
     )
     expect(after.length).toBeGreaterThan(before)
-    expect(after.at(-1)?.channels[0]?.creatorId).toBe('UCmade-up')
+    expect(after.at(-1)?.channels[0]?.creatorId).toBe('UCmade-up000000000000000')
   })
 })
 
@@ -664,11 +664,12 @@ describe('SourceManager reports an identity change', () => {
     )
     const source = new ResolvingYouTubeSource('youtube:@handle')
     await manager.add(source, 'yt:@handle')
-    source.resolveCreator('UCold', 'Old Owner')
+    source.resolveCreator('UCold0000000000000000000', 'Old Owner')
     source.end() // a further status change with the same creator: no repeat
-    source.resolveCreator('UCnew', 'New Owner') // same status as before, so nothing emits yet
+    // Same status as before, so nothing emits yet.
+    source.resolveCreator('UCnew0000000000000000000', 'New Owner')
     source.end() // the next status change carries the new owner
-    expect(resolved).toEqual(['UCold', 'UCnew'])
+    expect(resolved).toEqual(['UCold0000000000000000000', 'UCnew0000000000000000000'])
   })
 
   it('reports again when the same creator resolves to a better key', async () => {
@@ -681,9 +682,10 @@ describe('SourceManager reports an identity change', () => {
     )
     const source = new ResolvingYouTubeSource('youtube:aaaaaaaaaaa')
     await manager.add(source, 'yt:video')
-    source.resolveCreator('UC1', 'Display Name')
+    source.resolveCreator('UC1000000000000000000000', 'Display Name')
     source.end()
-    source.resolveCreator('UC1', 'handle') // the fake keys by name; a real source by handle
+    // The fake keys by name; a real source by handle.
+    source.resolveCreator('UC1000000000000000000000', 'handle')
     source.end()
     expect(keys).toEqual(['display name', 'handle'])
   })

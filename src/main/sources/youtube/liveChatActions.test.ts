@@ -335,7 +335,10 @@ describe('findActionEndpoint', () => {
               menuNavigationItemRenderer: {
                 icon: { iconType: 'OPEN_IN_NEW' },
                 text: { simpleText: 'Go to channel' },
-                navigationEndpoint: { browseEndpoint: { browseId: 'UC123' }, commandMetadata: {} }
+                navigationEndpoint: {
+                  browseEndpoint: { browseId: 'UC1230000000000000000000' },
+                  commandMetadata: {}
+                }
               }
             }
           ]

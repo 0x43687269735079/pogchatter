@@ -24,7 +24,7 @@ describe('isAccountId', () => {
     }
     expect(isAccountId('youtube', '123456789')).toBe(false)
     expect(isAccountId('twitch', 'UCaaaaaaaaaaaaaaaaaaaaaa')).toBe(false)
-    expect(isAccountId('youtube', 'UCaaaaaaaaaaaaaaaaaaaaa')).toBe(false)
+    expect(isAccountId('youtube', 'UCaaaaaaaaaaaaaaaaaaaaa')).toBe(false) // invalid-id fixture
     expect(isAccountId('twitch', 42)).toBe(false)
   })
 })

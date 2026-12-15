@@ -91,7 +91,7 @@ describe('YouTube message fragments', () => {
       textMessage([
         {
           emoji: {
-            emojiId: 'UCabc/kek',
+            emojiId: 'UCabc0000000000000000000/kek',
             isCustomEmoji: true,
             shortcuts: [':kek:'],
             image: { thumbnails: [{ url: 'http://e/kek.png', width: 24 }] }
@@ -133,27 +133,27 @@ function idOf(action: RawAction): string | undefined {
 
 describe('YouTube fallback message id', () => {
   it('is identical across re-sends of the same item (so dedup catches it)', () => {
-    const a = idOf(idlessMessage('hello', 'UCauthor', '1700000000000000'))
-    const b = idOf(idlessMessage('hello', 'UCauthor', '1700000000000000'))
+    const a = idOf(idlessMessage('hello', 'UCauthor0000000000000000', '1700000000000000'))
+    const b = idOf(idlessMessage('hello', 'UCauthor0000000000000000', '1700000000000000'))
     expect(a).toBe(b)
   })
 
   it('differs for distinct messages at the same author and timestamp', () => {
     const ts = '1700000000000000'
-    const a = idOf(idlessMessage('hello', 'UCauthor', ts))
-    const b = idOf(idlessMessage('goodbye', 'UCauthor', ts))
+    const a = idOf(idlessMessage('hello', 'UCauthor0000000000000000', ts))
+    const b = idOf(idlessMessage('goodbye', 'UCauthor0000000000000000', ts))
     expect(a).not.toBe(b)
   })
 
   it('differs for the same text from different authors', () => {
-    const a = idOf(idlessMessage('gg', 'UCalice', '1700000000000000'))
-    const b = idOf(idlessMessage('gg', 'UCbob', '1700000000000000'))
+    const a = idOf(idlessMessage('gg', 'UCalice00000000000000000', '1700000000000000'))
+    const b = idOf(idlessMessage('gg', 'UCbob0000000000000000000', '1700000000000000'))
     expect(a).not.toBe(b)
   })
 
   it('is deterministic even without a timestamp (no Date.now in the id)', () => {
-    const a = idOf(idlessMessage('no timestamp here', 'UCauthor'))
-    const b = idOf(idlessMessage('no timestamp here', 'UCauthor'))
+    const a = idOf(idlessMessage('no timestamp here', 'UCauthor0000000000000000'))
+    const b = idOf(idlessMessage('no timestamp here', 'UCauthor0000000000000000'))
     expect(a).toBe(b)
   })
 })
@@ -175,16 +175,16 @@ describe('YouTube deletions map to clears', () => {
 
   it('bans an author by mark (markChatItemsByAuthorAsDeletedAction)', () => {
     const { clears } = normalizeAction('src', {
-      markChatItemsByAuthorAsDeletedAction: { externalChannelId: 'UCspammer' }
+      markChatItemsByAuthorAsDeletedAction: { externalChannelId: 'UCspammer000000000000000' }
     } as RawAction)
-    expect(clears).toEqual([{ userId: 'UCspammer' }])
+    expect(clears).toEqual([{ userId: 'UCspammer000000000000000' }])
   })
 
   it('bans an author by remove (removeChatItemByAuthorAction)', () => {
     const { clears } = normalizeAction('src', {
-      removeChatItemByAuthorAction: { externalChannelId: 'UCbanned' }
+      removeChatItemByAuthorAction: { externalChannelId: 'UCbanned0000000000000000' }
     } as RawAction)
-    expect(clears).toEqual([{ userId: 'UCbanned' }])
+    expect(clears).toEqual([{ userId: 'UCbanned0000000000000000' }])
   })
 })
 
@@ -381,9 +381,9 @@ describe('unknownActionKeys (parse health)', () => {
     const known = [
       textMessage([{ text: 'hi' }]),
       { markChatItemAsDeletedAction: { targetItemId: 'm1' } },
-      { markChatItemsByAuthorAsDeletedAction: { externalChannelId: 'UCx' } },
+      { markChatItemsByAuthorAsDeletedAction: { externalChannelId: 'UCx000000000000000000000' } },
       { removeChatItemAction: { targetItemId: 'm2' } },
-      { removeChatItemByAuthorAction: { externalChannelId: 'UCy' } }
+      { removeChatItemByAuthorAction: { externalChannelId: 'UCy000000000000000000000' } }
     ] as RawAction[]
     expect(known.flatMap((action) => unknownActionKeys(action))).toEqual([])
   })
@@ -579,7 +579,7 @@ describe('YouTube membership messages', () => {
             { text: 'gg ' },
             {
               emoji: {
-                emojiId: 'UCabc/heart',
+                emojiId: 'UCabc0000000000000000000/heart',
                 isCustomEmoji: true,
                 shortcuts: [':heart:'],
                 image: { thumbnails: [{ url: 'http://e/heart.png', width: 48 }] }
@@ -636,7 +636,7 @@ function heldAction(overrides: Record<string, unknown> = {}): RawAction {
             liveChatTextMessageRenderer: {
               id: 'held-1',
               authorName: { simpleText: 'Spammer' },
-              authorExternalChannelId: 'UCspam',
+              authorExternalChannelId: 'UCspam000000000000000000',
               timestampUsec: '1700000000000000',
               message: { runs: [{ text: 'questionable' }] },
               contextMenuEndpoint: { liveChatItemContextMenuEndpoint: { params: 'MENU' } }
@@ -667,7 +667,7 @@ describe('YouTube membership gifts and mode changes', () => {
         liveChatSponsorshipsGiftPurchaseAnnouncementRenderer: {
           id: 'gift1',
           timestampUsec: '1700000000000000',
-          authorExternalChannelId: 'UCgifter',
+          authorExternalChannelId: 'UCgifter0000000000000000',
           header: {
             liveChatSponsorshipsHeaderRenderer: {
               authorName: { simpleText: 'Gifter' },
@@ -679,7 +679,7 @@ describe('YouTube membership gifts and mode changes', () => {
     )
     expect(messages[0]?.author.name).toBe('Gifter')
     // The gifter's stable channel id lives on the outer renderer, not the nested header.
-    expect(messages[0]?.author.id).toBe('UCgifter')
+    expect(messages[0]?.author.id).toBe('UCgifter0000000000000000')
     expect(messages[0]?.highlight).toEqual({
       kind: 'membership_gift',
       headerText: 'Gifted 5 memberships',
@@ -798,7 +798,7 @@ describe('YouTube held-for-review messages', () => {
             id: 'held-plain',
             timestampUsec: '1700000000000000',
             authorName: { simpleText: 'Spammer' },
-            authorExternalChannelId: 'UCspam',
+            authorExternalChannelId: 'UCspam000000000000000000',
             message: { runs: [{ text: 'questionable' }] },
             headerText: { runs: [{ text: 'This message is held for review.' }] },
             moderationButtons: [modButton('Show', 'APPROVE'), modButton('Hide', 'KEEPHIDDEN')],
@@ -1087,7 +1087,7 @@ describe('parseChannelActivity', () => {
   ])
 
   it('parses counts, headings, and history in delivery order (plain then moderated)', () => {
-    const activity = parseChannelActivity('src', 'UCtarget', response)
+    const activity = parseChannelActivity('src', 'UCtarget0000000000000000', response)
     expect(activity?.counts).toEqual([
       { label: 'Deleted messages', value: '0' },
       { label: 'Timeout', value: '1' },
@@ -1107,7 +1107,7 @@ describe('parseChannelActivity', () => {
       expect(second.message.id).toBe('h2')
       expect(first.message.deleted).toBe(true)
       // The panel is scoped to the target, so every row's author id is pinned to it…
-      expect(first.message.author.id).toBe('UCtarget')
+      expect(first.message.author.id).toBe('UCtarget0000000000000000')
       // …and moderators see the original text even on a hidden message.
       expect(first.message.fragments).toEqual([{ type: 'text', text: '69' }])
     }
@@ -1116,7 +1116,7 @@ describe('parseChannelActivity', () => {
   it('keeps factoid labels verbatim (they pluralize/localize: Timeouts/Hides)', () => {
     const activity = parseChannelActivity(
       'src',
-      'UCtarget',
+      'UCtarget0000000000000000',
       panel([
         heading('Moderated activities in the last year'),
         {
@@ -1133,9 +1133,10 @@ describe('parseChannelActivity', () => {
   })
 
   it('returns undefined on shape drift or an empty panel', () => {
-    expect(parseChannelActivity('src', 'UCtarget', {})).toBeUndefined()
-    expect(parseChannelActivity('src', 'UCtarget', undefined)).toBeUndefined()
-    expect(parseChannelActivity('src', 'UCtarget', panel([]))).toBeUndefined()
+    const target = 'UCtarget0000000000000000'
+    expect(parseChannelActivity('src', target, {})).toBeUndefined()
+    expect(parseChannelActivity('src', target, undefined)).toBeUndefined()
+    expect(parseChannelActivity('src', target, panel([]))).toBeUndefined()
   })
 })
 

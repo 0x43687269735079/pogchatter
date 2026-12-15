@@ -82,9 +82,8 @@ describe('YouTube channel URLs', () => {
   })
 
   it('keeps a /channel/ URL with a non-standard id as a trimmed URL', () => {
-    expect(channelId('youtube', 'https://www.youtube.com/channel/UCabcDEF12345')).toBe(
-      'youtube:https://www.youtube.com/channel/UCabcDEF12345'
-    )
+    const nonStandard = 'https://www.youtube.com/channel/UCabcDEF12345' // invalid-id fixture
+    expect(channelId('youtube', nonStandard)).toBe(`youtube:${nonStandard}`)
   })
 
   it('keeps /c and /user vanity URLs as trimmed URLs (not resolvable offline)', () => {
@@ -112,7 +111,9 @@ describe('YouTube target host validation', () => {
     expect(isAcceptableYouTubeTarget('@PixelGardener')).toBe(true)
     expect(isAcceptableYouTubeTarget('PixelGardener')).toBe(true)
     expect(isAcceptableYouTubeTarget('ddddddddddd')).toBe(true)
-    expect(isAcceptableYouTubeTarget('https://www.youtube.com/channel/UC123')).toBe(true)
+    expect(
+      isAcceptableYouTubeTarget('https://www.youtube.com/channel/UC1230000000000000000000')
+    ).toBe(true)
     expect(isAcceptableYouTubeTarget('https://youtu.be/ddddddddddd')).toBe(true)
     expect(isAcceptableYouTubeTarget('http://169.254.169.254/latest/meta-data')).toBe(false)
     expect(isAcceptableYouTubeTarget('https://evil.com/@foo')).toBe(false)

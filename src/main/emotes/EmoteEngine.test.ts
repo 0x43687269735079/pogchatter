@@ -47,7 +47,11 @@ describe('EmoteEngine Twitch emotes', () => {
     const engine = new EmoteEngine()
     engine.setTwitchGlobal([twitchEmote('Kappa')])
 
-    const out = engine.tokenize([{ type: 'text', text: 'hi Kappa' }], 'youtube', 'UCxyz')
+    const out = engine.tokenize(
+      [{ type: 'text', text: 'hi Kappa' }],
+      'youtube',
+      'UCxyz0000000000000000000'
+    )
 
     expect(out).toEqual([
       { type: 'text', text: 'hi ' },
@@ -102,7 +106,7 @@ describe('EmoteEngine Twitch emotes', () => {
     )
     expect(twitchScope).toContainEqual(expect.objectContaining({ code: 'Kappa', scope: 'global' }))
 
-    const youtubeScope = engine.list({ platform: 'youtube', channelId: 'UCxyz' })
+    const youtubeScope = engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })
     expect(youtubeScope.map((e) => e.code)).toContain('Kappa')
     expect(youtubeScope.map((e) => e.code)).not.toContain('subEmote')
   })
@@ -128,11 +132,15 @@ describe('EmoteEngine shared library', () => {
     await engine.loadUserEmotes('twitch', '578762718')
 
     // Used as text in a YouTube chat — still tokenized (shared pool applies everywhere).
-    const out = engine.tokenize([{ type: 'text', text: 'gg glorpass' }], 'youtube', 'UCxyz')
+    const out = engine.tokenize(
+      [{ type: 'text', text: 'gg glorpass' }],
+      'youtube',
+      'UCxyz0000000000000000000'
+    )
     expect(out).toContainEqual(expect.objectContaining({ type: 'emote', code: 'glorpass' }))
 
     // And it shows in the picker for any column under the library scope.
-    const listed = engine.list({ platform: 'youtube', channelId: 'UCxyz' })
+    const listed = engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })
     expect(listed).toContainEqual(expect.objectContaining({ code: 'glorpass', scope: 'library' }))
   })
 
@@ -145,9 +153,9 @@ describe('EmoteEngine shared library', () => {
     await engine.loadUserEmotes('twitch', '1')
     engine.clearUserEmotes()
 
-    expect(engine.tokenize([{ type: 'text', text: 'glorpass' }], 'youtube', 'UCxyz')).toEqual([
-      { type: 'text', text: 'glorpass' }
-    ])
+    expect(
+      engine.tokenize([{ type: 'text', text: 'glorpass' }], 'youtube', 'UCxyz0000000000000000000')
+    ).toEqual([{ type: 'text', text: 'glorpass' }])
   })
 })
 
@@ -395,18 +403,18 @@ describe('EmoteEngine releaseChannel', () => {
     engine.ensureChannel('twitch', '123')
     await new Promise((resolve) => setImmediate(resolve))
     // The shared library applies the channel's emotes in every column…
-    expect(engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz')).toEqual([
-      expect.objectContaining({ type: 'emote', code: 'chanJAM' })
-    ])
+    expect(
+      engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz0000000000000000000')
+    ).toEqual([expect.objectContaining({ type: 'emote', code: 'chanJAM' })])
 
     engine.releaseChannel('twitch', '123')
     // …until the channel is released, then they stop tokenizing everywhere.
     expect(engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'twitch', '123')).toEqual([
       { type: 'text', text: 'chanJAM' }
     ])
-    expect(engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz')).toEqual([
-      { type: 'text', text: 'chanJAM' }
-    ])
+    expect(
+      engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz0000000000000000000')
+    ).toEqual([{ type: 'text', text: 'chanJAM' }])
     expect(engine.list({ platform: 'twitch', channelId: '123' })).toEqual([])
 
     // The scope is forgotten: a provider-toggle re-fetch no longer touches it.
@@ -432,7 +440,7 @@ describe('EmoteEngine releaseChannel', () => {
     expect(engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'twitch', '123')).toEqual([
       { type: 'text', text: 'chanJAM' }
     ])
-    expect(engine.list({ platform: 'youtube', channelId: 'UCxyz' })).toEqual([])
+    expect(engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })).toEqual([])
   })
 
   it('keeps a channel re-ensured while its original load was still in flight', async () => {
@@ -494,9 +502,11 @@ describe('EmoteEngine load signal', () => {
     void engine.whenChannelLoaded({ platform: 'twitch', channelId: '123' }).then(() => {
       resolved.push('loaded')
     })
-    void engine.whenChannelLoaded({ platform: 'youtube', channelId: 'UCnever' }).then(() => {
-      resolved.push('unknown')
-    })
+    void engine
+      .whenChannelLoaded({ platform: 'youtube', channelId: 'UCnever00000000000000000' })
+      .then(() => {
+        resolved.push('unknown')
+      })
     // No timers advanced: both must already be settled.
     await flushMicrotasks()
 
@@ -533,14 +543,14 @@ describe('EmoteEngine index-change events', () => {
 
       engine.ensureChannel('twitch', '1')
       engine.ensureChannel('twitch', '2')
-      engine.ensureChannel('youtube', 'UC3')
+      engine.ensureChannel('youtube', 'UC3000000000000000000000')
       await vi.advanceTimersByTimeAsync(1)
 
       const scopes = changes.filter((changed) => changed !== 'shared')
       expect(scopes).toHaveLength(3)
       expect(scopes).toContainEqual({ platform: 'twitch', channelId: '1' })
       expect(scopes).toContainEqual({ platform: 'twitch', channelId: '2' })
-      expect(scopes).toContainEqual({ platform: 'youtube', channelId: 'UC3' })
+      expect(scopes).toContainEqual({ platform: 'youtube', channelId: 'UC3000000000000000000000' })
       // Three rebuilds inside the window, still nothing emitted yet.
       expect(changes).not.toContain('shared')
 
@@ -736,12 +746,16 @@ describe('EmoteEngine debug logging', () => {
       )
 
       vi.mocked(fetchFfzChannel).mockRejectedValueOnce(new Error('offline'))
-      engine.ensureChannel('youtube', 'UCxyz')
+      engine.ensureChannel('youtube', 'UCxyz0000000000000000000')
       await vi.advanceTimersByTimeAsync(1)
       expect(debugLog).toHaveBeenLastCalledWith(
         'emotes',
         'scope loaded',
-        expect.objectContaining({ scope: 'youtube:UCxyz', complete: false, notFound: false })
+        expect.objectContaining({
+          scope: 'youtube:UCxyz0000000000000000000',
+          complete: false,
+          notFound: false
+        })
       )
       expect(debugLog).toHaveBeenCalledTimes(2)
       engine.dispose()

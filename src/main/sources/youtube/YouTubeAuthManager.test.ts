@@ -469,7 +469,7 @@ function sendInstance(send: () => Promise<unknown>): unknown {
     account: { getInfo: vi.fn().mockResolvedValue([]) },
     getInfo: vi.fn().mockResolvedValue({
       livechat: { continuation: 'c' },
-      basic_info: { channel_id: 'UCfallback' }
+      basic_info: { channel_id: 'UCfallback00000000000000' }
     }),
     actions: { execute: vi.fn(send) }
   }
@@ -507,7 +507,7 @@ describe('YouTubeAuthManager send resilience', () => {
     } as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    await manager.sendMessage('vid12345678', 'UCxyz', 'hello')
+    await manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
 
     expect(getInfo).not.toHaveBeenCalled()
     expect(execute).toHaveBeenCalledWith(
@@ -534,9 +534,9 @@ describe('YouTubeAuthManager send resilience', () => {
     } as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    await expect(manager.sendMessage('vid12345678', 'UCxyz', 'hello')).rejects.toThrow(
-      /held your message/
-    )
+    await expect(
+      manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
+    ).rejects.toThrow(/held your message/)
     // A held message is not an auth failure → no rebuild/retry.
     expect(execute).toHaveBeenCalledTimes(1)
     expect(create).toHaveBeenCalledTimes(1)
@@ -556,7 +556,9 @@ describe('YouTubeAuthManager send resilience', () => {
     } as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    await expect(manager.sendMessage('vid12345678', 'UCxyz', 'hello')).resolves.toBeUndefined()
+    await expect(
+      manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
+    ).resolves.toBeUndefined()
   })
 
   it("surfaces an explicit error payload with YouTube's own message", async () => {
@@ -572,9 +574,9 @@ describe('YouTubeAuthManager send resilience', () => {
     } as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    await expect(manager.sendMessage('vid12345678', 'UCxyz', 'hello')).rejects.toThrow(
-      /Slow mode is enabled/
-    )
+    await expect(
+      manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
+    ).rejects.toThrow(/Slow mode is enabled/)
   })
 
   it('reports a message-less error payload as unconfirmed delivery, warning before a resend', async () => {
@@ -588,9 +590,9 @@ describe('YouTubeAuthManager send resilience', () => {
     } as never)
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
-    await expect(manager.sendMessage('vid12345678', 'UCxyz', 'hello')).rejects.toThrow(
-      /unconfirmed.*check the chat/
-    )
+    await expect(
+      manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
+    ).rejects.toThrow(/unconfirmed.*check the chat/)
   })
 
   it('rebuilds the session and retries once when a send is rejected with 401', async () => {
@@ -642,7 +644,7 @@ describe('YouTubeAuthManager send resilience', () => {
     await manager.setCookies('SAPISID=abc; SID=xyz')
     onChange.mockClear()
 
-    await manager.sendMessage('vid12345678', 'UCxyz', 'hello')
+    await manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
 
     expect(onChange).not.toHaveBeenCalled()
   })
@@ -680,7 +682,9 @@ describe('YouTubeAuthManager send resilience', () => {
     await manager.setCookies('SAPISID=abc; SID=xyz')
 
     // The request may have reached YouTube, so the caller is told delivery is unknown.
-    await expect(manager.sendMessage('vid12345678', 'UCxyz', 'hello')).rejects.toMatchObject({
+    await expect(
+      manager.sendMessage('vid12345678', 'UCxyz0000000000000000000', 'hello')
+    ).rejects.toMatchObject({
       name: 'DeliveryUnknownError',
       cause: boom
     })

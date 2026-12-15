@@ -154,7 +154,10 @@ describe('historyStatus', () => {
 
   it('says the logs could not be read, not that there are none, when nothing could be listed', () => {
     const status = historyStatus(
-      found([], { filesScanned: 0, failures: [{ file: 'youtube/UCx/', error: 'EACCES' }] }),
+      found([], {
+        filesScanned: 0,
+        failures: [{ file: 'youtube/UCx000000000000000000000/', error: 'EACCES' }]
+      }),
       true
     )
     expect(status).toBe('Could not read the chat logs · 1 file could not be read')

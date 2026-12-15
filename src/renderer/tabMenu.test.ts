@@ -35,12 +35,12 @@ describe('streamsTargetFor', () => {
         id: 'youtube:aaaaaaaaaaa',
         platform: 'youtube',
         label: 'a video',
-        creatorId: 'UCmadeup'
+        creatorId: 'UCmadeup0000000000000000'
       })
     )
     expect(result).toEqual({
       label: "Add this creator's other streams",
-      target: 'UCmadeup'
+      target: 'UCmadeup0000000000000000'
     })
   })
 

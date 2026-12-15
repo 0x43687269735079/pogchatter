@@ -11,8 +11,8 @@ describe('channelBaseUrl', () => {
     expect(channelBaseUrl('https://www.youtube.com/@PixelGardener/')).toBe(
       'https://www.youtube.com/@PixelGardener'
     )
-    expect(channelBaseUrl('https://www.youtube.com/channel/UC123')).toBe(
-      'https://www.youtube.com/channel/UC123'
+    expect(channelBaseUrl('https://www.youtube.com/channel/UC1230000000000000000000')).toBe(
+      'https://www.youtube.com/channel/UC1230000000000000000000'
     )
   })
 

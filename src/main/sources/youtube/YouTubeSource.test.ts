@@ -75,7 +75,7 @@ const idleFetch = (() => new Promise<never>(() => {})) as unknown as typeof fetc
 
 function liveInfo(continuation = 'c0'): unknown {
   return {
-    basic_info: { is_live: true, channel_id: 'UC1' },
+    basic_info: { is_live: true, channel_id: 'UC1000000000000000000000' },
     livechat: { continuation, is_replay: false }
   }
 }
@@ -554,7 +554,11 @@ describe('YouTubeSource post-live handling', () => {
     vi.useFakeTimers()
     try {
       const replayInfo = {
-        basic_info: { is_live: false, is_live_content: true, channel_id: 'UC1' },
+        basic_info: {
+          is_live: false,
+          is_live_content: true,
+          channel_id: 'UC1000000000000000000000'
+        },
         livechat: { continuation: 'r0', is_replay: true }
       }
       const yt = {
@@ -592,7 +596,11 @@ describe('YouTubeSource post-live handling', () => {
 
   it('keeps replay behavior for a fixed-video column', async () => {
     const replayInfo = {
-      basic_info: { is_live: false, is_post_live_dvr: true, channel_id: 'UC1' },
+      basic_info: {
+        is_live: false,
+        is_post_live_dvr: true,
+        channel_id: 'UC1000000000000000000000'
+      },
       livechat: { continuation: 'r0', is_replay: true }
     }
     const yt = {
@@ -623,7 +631,7 @@ describe('YouTubeSource waiting → live transition', () => {
         basic_info: {
           is_upcoming: true,
           is_live: false,
-          channel_id: 'UC1',
+          channel_id: 'UC1000000000000000000000',
           start_timestamp: new Date(scheduledStart)
         },
         livechat: { continuation: 'c0', is_replay: false }
@@ -674,7 +682,7 @@ describe('YouTubeSource chat stall surfacing', () => {
     vi.useFakeTimers()
     try {
       const info = {
-        basic_info: { is_live: true, channel_id: 'UC1' },
+        basic_info: { is_live: true, channel_id: 'UC1000000000000000000000' },
         livechat: { continuation: 'c0', is_replay: false }
       }
       const yt = {
@@ -828,7 +836,11 @@ describe('YouTubeSource fixed-video waiting-room recovery', () => {
     vi.useFakeTimers()
     try {
       const waitingInfo = {
-        basic_info: { is_upcoming: true, is_live: false, channel_id: 'UC1' },
+        basic_info: {
+          is_upcoming: true,
+          is_live: false,
+          channel_id: 'UC1000000000000000000000'
+        },
         livechat: { continuation: 'w0', is_replay: false }
       }
       const yt = {
@@ -921,7 +933,7 @@ describe('YouTubeSource imminent-poll decay', () => {
         basic_info: {
           is_upcoming: true,
           is_live: false,
-          channel_id: 'UC1',
+          channel_id: 'UC1000000000000000000000',
           start_timestamp: new Date(scheduledStart)
         },
         livechat: { continuation: 'c0', is_replay: false }
@@ -1291,7 +1303,7 @@ describe('YouTubeSource status-poll backoff', () => {
         basic_info: {
           is_upcoming: true,
           is_live: false,
-          channel_id: 'UC1',
+          channel_id: 'UC1000000000000000000000',
           start_timestamp: new Date(scheduledStart)
         },
         livechat: { continuation: 'c0', is_replay: false }
@@ -1370,7 +1382,7 @@ describe('YouTubeSource degraded-chat surfacing', () => {
       // One unknown per three actions (~33%) per poll: three in a row trip the reader's detector.
       const unhealthy = chat([{ someNewAction: {} }, textAction, textAction])
       const info = {
-        basic_info: { is_live: true, channel_id: 'UC1' },
+        basic_info: { is_live: true, channel_id: 'UC1000000000000000000000' },
         livechat: { continuation: 'c0', is_replay: false }
       }
       const chatPolls = vi
@@ -1418,7 +1430,9 @@ describe('YouTubeSource degraded-chat surfacing', () => {
 
 describe('YouTubeSource emoji catalog refresh', () => {
   it('reloads the emoji catalog when sendability is refreshed after a login', async () => {
-    const catalog = [{ shortcut: ':hi:', emojiId: 'UC1/abc', url: 'https://e/hi.png' }]
+    const catalog = [
+      { shortcut: ':hi:', emojiId: 'UC1000000000000000000000/abc', url: 'https://e/hi.png' }
+    ]
     const localEmotes = {
       ensureChannel: vi.fn(),
       tokenize: (fragments: Fragment[]): Fragment[] => fragments,
@@ -1452,7 +1466,7 @@ describe('YouTubeSource emoji catalog refresh', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect(localAuth.getEmojiCatalog).toHaveBeenCalledTimes(2)
-    expect(localEmotes.setYouTubeEmojis).toHaveBeenCalledWith('UC1', [
+    expect(localEmotes.setYouTubeEmojis).toHaveBeenCalledWith('UC1000000000000000000000', [
       {
         code: ':hi:',
         provider: 'youtube',
@@ -1540,22 +1554,22 @@ describe('YouTubeSource user profile', () => {
     }
     const yt = { getChannel: vi.fn().mockResolvedValue(channel) }
 
-    const profile = await sourceWith(yt).getUserProfile('UCabc')
+    const profile = await sourceWith(yt).getUserProfile('UCabc0000000000000000000')
 
     expect(profile).toEqual({
       platform: 'youtube',
-      userId: 'UCabc',
+      userId: 'UCabc0000000000000000000',
       displayName: 'Some Creator',
       handle: '@somecreator',
       avatarUrl: 'https://yt3.example/a.jpg',
       audience: '1.23K subscribers',
-      url: 'https://www.youtube.com/channel/UCabc'
+      url: 'https://www.youtube.com/channel/UCabc0000000000000000000'
     })
   })
 
   it('returns undefined when the channel fetch or the reader itself fails', async () => {
     const yt = { getChannel: vi.fn().mockRejectedValue(new Error('channel not found')) }
-    expect(await sourceWith(yt).getUserProfile('UCabc')).toBeUndefined()
+    expect(await sourceWith(yt).getUserProfile('UCabc0000000000000000000')).toBeUndefined()
 
     const noReader = new YouTubeSource(
       'aaaaaaaaaaa',
@@ -1564,12 +1578,12 @@ describe('YouTubeSource user profile', () => {
       emotes,
       auth
     )
-    expect(await noReader.getUserProfile('UCabc')).toBeUndefined()
+    expect(await noReader.getUserProfile('UCabc0000000000000000000')).toBeUndefined()
   })
 
   it('returns undefined when the page carries no usable title', async () => {
     const yt = { getChannel: vi.fn().mockResolvedValue({ metadata: {}, header: {} }) }
-    expect(await sourceWith(yt).getUserProfile('UCabc')).toBeUndefined()
+    expect(await sourceWith(yt).getUserProfile('UCabc0000000000000000000')).toBeUndefined()
   })
 })
 
@@ -1577,7 +1591,11 @@ describe('YouTubeSource creator identity', () => {
   it('resolves the creator channel + name from basic_info and derives the streamer key', async () => {
     const yt = {
       getInfo: vi.fn().mockResolvedValue({
-        basic_info: { is_live: true, channel_id: 'UCmade-up', author: 'Moss Flower' },
+        basic_info: {
+          is_live: true,
+          channel_id: 'UCmade-up000000000000000',
+          author: 'Moss Flower'
+        },
         livechat: { continuation: 'c0', is_replay: false }
       }),
       getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
@@ -1592,7 +1610,10 @@ describe('YouTubeSource creator identity', () => {
     )
 
     await source.connect()
-    expect(source.creator()).toEqual({ channelId: 'UCmade-up', name: 'Moss Flower' })
+    expect(source.creator()).toEqual({
+      channelId: 'UCmade-up000000000000000',
+      name: 'Moss Flower'
+    })
     expect(source.streamerKey()).toBe('mossflower')
 
     await source.disconnect()
@@ -1601,7 +1622,11 @@ describe('YouTubeSource creator identity', () => {
   it('reports the persisted streamer key even after the creator resolves', async () => {
     const yt = {
       getInfo: vi.fn().mockResolvedValue({
-        basic_info: { is_live: true, channel_id: 'UCmade-up', author: 'Moss Flower' },
+        basic_info: {
+          is_live: true,
+          channel_id: 'UCmade-up000000000000000',
+          author: 'Moss Flower'
+        },
         livechat: { continuation: 'c0', is_replay: false }
       }),
       getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
@@ -1617,7 +1642,10 @@ describe('YouTubeSource creator identity', () => {
     )
 
     await source.connect()
-    expect(source.creator()).toEqual({ channelId: 'UCmade-up', name: 'Moss Flower' })
+    expect(source.creator()).toEqual({
+      channelId: 'UCmade-up000000000000000',
+      name: 'Moss Flower'
+    })
     expect(source.streamerKey()).toBe('other')
 
     await source.disconnect()
@@ -1627,7 +1655,11 @@ describe('YouTubeSource creator identity', () => {
     // A handle can change hands; the new owner's income must not file under the old key.
     const yt = {
       getInfo: vi.fn().mockResolvedValue({
-        basic_info: { is_live: true, channel_id: 'UCnew-owner', author: 'New Owner' },
+        basic_info: {
+          is_live: true,
+          channel_id: 'UCnew-owner0000000000000',
+          author: 'New Owner'
+        },
         livechat: { continuation: 'c0', is_replay: false }
       }),
       getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
@@ -1639,7 +1671,7 @@ describe('YouTubeSource creator identity', () => {
       idleFetch,
       emotes,
       auth,
-      { persistedStreamerKey: 'oldowner', persistedCreatorId: 'UCold-owner' }
+      { persistedStreamerKey: 'oldowner', persistedCreatorId: 'UCold-owner0000000000000' }
     )
     expect(source.streamerKey()).toBe('oldowner') // trusted until the video says otherwise
     await source.connect()
@@ -1654,7 +1686,7 @@ describe('YouTubeSource creator identity', () => {
       getInfo: vi.fn().mockResolvedValue({
         basic_info: {
           is_live: true,
-          channel_id: 'UCtidal',
+          channel_id: 'UCtidal00000000000000000',
           author: 'Tidal Fern ch. Reef Collective'
         },
         secondary_info: { owner: { author: { url: 'https://www.youtube.com/@Tidal_Fern' } } },
@@ -1681,7 +1713,7 @@ describe('YouTubeSource creator identity', () => {
       getInfo: vi.fn().mockResolvedValue({
         basic_info: {
           is_live: true,
-          channel_id: 'UCtidal',
+          channel_id: 'UCtidal00000000000000000',
           author: 'Tidal Fern ch. Reef Collective'
         },
         secondary_info: { owner: { author: { url: 'https://www.youtube.com/@Tidal_Fern' } } },
@@ -1697,7 +1729,10 @@ describe('YouTubeSource creator identity', () => {
       idleFetch,
       emotes,
       auth,
-      { persistedStreamerKey: 'tidalfernchreefcollective', persistedCreatorId: 'UCtidal' }
+      {
+        persistedStreamerKey: 'tidalfernchreefcollective',
+        persistedCreatorId: 'UCtidal00000000000000000'
+      }
     )
     await fromName.connect()
     expect(fromName.streamerKey()).toBe('tidalfern')
@@ -1709,7 +1744,7 @@ describe('YouTubeSource creator identity', () => {
       idleFetch,
       emotes,
       auth,
-      { persistedStreamerKey: 'sometwitchlogin', persistedCreatorId: 'UCtidal' }
+      { persistedStreamerKey: 'sometwitchlogin', persistedCreatorId: 'UCtidal00000000000000000' }
     )
     await associated.connect()
     expect(associated.streamerKey()).toBe('sometwitchlogin')
@@ -1776,14 +1811,14 @@ describe('YouTubeSource channel URL resolution', () => {
     })
     const yt = {
       getInfo: vi.fn().mockResolvedValue({
-        basic_info: { is_live: true, channel_id: 'UC1' },
+        basic_info: { is_live: true, channel_id: 'UC1000000000000000000000' },
         livechat: undefined
       }),
       getBasicInfo: vi.fn(),
       actions: { execute: vi.fn() }
     }
     const source = new YouTubeSource(
-      'https://www.youtube.com/channel/UC123abcDEF',
+      'https://www.youtube.com/channel/UC123abcDEF0000000000000',
       () => Promise.resolve(yt as never),
       fetchMock as unknown as typeof fetch,
       emotes,
@@ -1791,7 +1826,9 @@ describe('YouTubeSource channel URL resolution', () => {
     )
 
     await source.connect()
-    expect(fetchMock).toHaveBeenCalledWith('https://www.youtube.com/channel/UC123abcDEF/live')
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://www.youtube.com/channel/UC123abcDEF0000000000000/live'
+    )
 
     await source.disconnect()
   })
@@ -1800,7 +1837,7 @@ describe('YouTubeSource channel URL resolution', () => {
     const fetchMock = vi.fn()
     const yt = { getInfo: vi.fn(), getBasicInfo: vi.fn(), actions: { execute: vi.fn() } }
     const source = new YouTubeSource(
-      'https://evil.example.com/channel/UC123abc',
+      'https://evil.example.com/c/SomeName',
       () => Promise.resolve(yt as never),
       fetchMock as unknown as typeof fetch,
       emotes,
@@ -2251,7 +2288,9 @@ describe('YouTubeSource live metadata — one request at a time', () => {
         }
         return Promise.resolve(metadata('10'))
       })
-      const chatNotOpenYet = { basic_info: { is_live: true, channel_id: 'UC1' } }
+      const chatNotOpenYet = {
+        basic_info: { is_live: true, channel_id: 'UC1000000000000000000000' }
+      }
       const yt = {
         getInfo: vi.fn().mockResolvedValueOnce(chatNotOpenYet).mockResolvedValue(liveInfo()),
         getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),

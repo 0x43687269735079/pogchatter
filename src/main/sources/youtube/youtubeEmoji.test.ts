@@ -6,7 +6,7 @@ const entries = [
   { emojiId: '🇬🇧', shortcuts: [':flag_gb:'], image: { thumbnails: [{ url: 'noto', width: 72 }] } },
   // Proprietary global emoji — kept, largest thumbnail chosen.
   {
-    emojiId: 'UCx/aaa',
+    emojiId: 'UCx000000000000000000000/aaa',
     shortcuts: [':face-blue-smiling:'],
     image: {
       thumbnails: [
@@ -17,13 +17,13 @@ const entries = [
   },
   // Channel member emoji — kept.
   {
-    emojiId: 'UCx/bbb',
+    emojiId: 'UCx000000000000000000000/bbb',
     shortcuts: [':member:'],
     isCustomEmoji: true,
     image: { thumbnails: [{ url: 'm', width: 32 }] }
   },
   // No image — skipped.
-  { emojiId: 'UCx/ccc', shortcuts: [':noimg:'] },
+  { emojiId: 'UCx000000000000000000000/ccc', shortcuts: [':noimg:'] },
   // No emojiId — skipped.
   { shortcuts: [':noid:'], image: { thumbnails: [{ url: 'x', width: 24 }] } }
 ]
@@ -31,8 +31,8 @@ const entries = [
 describe('collectEmojis', () => {
   it('keeps only proprietary emojis with a shortcut and image', () => {
     expect(collectEmojis(entries)).toEqual([
-      { shortcut: ':face-blue-smiling:', emojiId: 'UCx/aaa', url: 'big' },
-      { shortcut: ':member:', emojiId: 'UCx/bbb', url: 'm' }
+      { shortcut: ':face-blue-smiling:', emojiId: 'UCx000000000000000000000/aaa', url: 'big' },
+      { shortcut: ':member:', emojiId: 'UCx000000000000000000000/bbb', url: 'm' }
     ])
   })
 
@@ -80,8 +80,8 @@ describe('toResolvedEmotes and emojiSendMap', () => {
   it('builds the shortcut → emojiId send map', () => {
     expect(emojiSendMap(emojis)).toEqual(
       new Map([
-        [':face-blue-smiling:', 'UCx/aaa'],
-        [':member:', 'UCx/bbb']
+        [':face-blue-smiling:', 'UCx000000000000000000000/aaa'],
+        [':member:', 'UCx000000000000000000000/bbb']
       ])
     )
   })

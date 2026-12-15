@@ -32,7 +32,7 @@ describe('viewChatters', () => {
   it('filters by name case-insensitively, or by exact channel id', () => {
     expect(viewChatters(all, 'streams', 'bob').map((c) => c.name)).toEqual(['@Bobby'])
     expect(viewChatters(all, 'streams', ` ${ada.id} `).map((c) => c.name)).toEqual(['@ada'])
-    expect(viewChatters(all, 'streams', 'UCaaa')).toEqual([])
+    expect(viewChatters(all, 'streams', 'UCaaa')).toEqual([]) // invalid-id fixture: a prefix
   })
 
   it('caps the rows and leaves the input untouched', () => {

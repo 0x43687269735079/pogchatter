@@ -254,7 +254,7 @@ describe('ConfigStore channel identity', () => {
 
     store.updateChannel('youtube:aaaaaaaaaaa', {
       streamerKey: 'mossflower',
-      creatorId: 'UCmade-up'
+      creatorId: 'UCmade-up000000000000000'
     })
 
     expect(new ConfigStore().channels()).toEqual([
@@ -263,7 +263,7 @@ describe('ConfigStore channel identity', () => {
         target: 'aaaaaaaaaaa',
         id: 'youtube:aaaaaaaaaaa',
         streamerKey: 'mossflower',
-        creatorId: 'UCmade-up'
+        creatorId: 'UCmade-up000000000000000'
       }
     ])
   })
@@ -289,14 +289,19 @@ describe('ConfigStore channel identity', () => {
             target: 'aaaaaaaaaaa',
             id: 'youtube:aaaaaaaaaaa',
             streamerKey: '',
-            creatorId: 'UC1'
+            creatorId: 'UC1000000000000000000000'
           }
         ],
         settings: {}
       })
     )
     expect(new ConfigStore().channels()).toEqual([
-      { platform: 'youtube', target: 'aaaaaaaaaaa', id: 'youtube:aaaaaaaaaaa', creatorId: 'UC1' }
+      {
+        platform: 'youtube',
+        target: 'aaaaaaaaaaa',
+        id: 'youtube:aaaaaaaaaaa',
+        creatorId: 'UC1000000000000000000000'
+      }
     ])
   })
 })

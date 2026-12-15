@@ -7,8 +7,8 @@ import {
 } from '@main/sources/youtube/liveChatSend'
 
 const emojiMap = new Map([
-  [':face-blue-smiling:', 'UCx/aaa'],
-  [':yt:', 'UCy/bbb']
+  [':face-blue-smiling:', 'UCx000000000000000000000/aaa'],
+  [':yt:', 'UCy000000000000000000000/bbb']
 ])
 
 describe('buildTextSegments', () => {
@@ -25,15 +25,15 @@ describe('buildTextSegments', () => {
   it('replaces a known shortcut with an emoji segment and splits the surrounding text', () => {
     expect(buildTextSegments('hi :face-blue-smiling: there', emojiMap)).toEqual([
       { text: 'hi ' },
-      { emojiId: 'UCx/aaa' },
+      { emojiId: 'UCx000000000000000000000/aaa' },
       { text: ' there' }
     ])
   })
 
   it('handles a leading emoji and back-to-back emojis', () => {
     expect(buildTextSegments(':face-blue-smiling::yt:!', emojiMap)).toEqual([
-      { emojiId: 'UCx/aaa' },
-      { emojiId: 'UCy/bbb' },
+      { emojiId: 'UCx000000000000000000000/aaa' },
+      { emojiId: 'UCy000000000000000000000/bbb' },
       { text: '!' }
     ])
   })
@@ -47,14 +47,14 @@ describe('encodeSendParams', () => {
   }
 
   it('is deterministic', () => {
-    const a = encodeSendParams('VIDID123456', 'UCchannel0000000000000000')
-    const b = encodeSendParams('VIDID123456', 'UCchannel0000000000000000')
+    const a = encodeSendParams('VIDID123456', 'UCchannel000000000000000')
+    const b = encodeSendParams('VIDID123456', 'UCchannel000000000000000')
     expect(a).toBe(b)
   })
 
   it('encodes the channel and video ids into the proto', () => {
-    const bytes = decode(encodeSendParams('VIDID123456', 'UCchannel0000000000000000'))
-    expect(bytes.toString('latin1')).toContain('UCchannel0000000000000000')
+    const bytes = decode(encodeSendParams('VIDID123456', 'UCchannel000000000000000'))
+    expect(bytes.toString('latin1')).toContain('UCchannel000000000000000')
     expect(bytes.toString('latin1')).toContain('VIDID123456')
     // Outer field 1 (params) is length-delimited, so the first tag byte is (1<<3)|2 = 0x0a.
     expect(bytes[0]).toBe(0x0a)
@@ -99,7 +99,7 @@ describe('encodeChannelActivityParams', () => {
   // here the structure is asserted against placeholder ids (no real channel/video ids in the tree).
   it('encodes the PAlc_channel_activity params proto with the broadcaster, video, and target ids', () => {
     const token = encodeChannelActivityParams(
-      'UCbroadcasterAAAAAAAAAAAA',
+      'UCbroadcasterAAAAAAAAAAA',
       'VIDEOID1234',
       'UCtargetBBBBBBBBBBBBBBBB'
     )
@@ -109,7 +109,7 @@ describe('encodeChannelActivityParams', () => {
     // Decoded independently: 132 → 1 → 5 → { channel, video }, 132 → 2 → { target }, 132 → 5 = 1.
     expect(readProto(bytes)).toEqual({
       132: {
-        1: { 5: { 1: 'UCbroadcasterAAAAAAAAAAAA', 2: 'VIDEOID1234' } },
+        1: { 5: { 1: 'UCbroadcasterAAAAAAAAAAA', 2: 'VIDEOID1234' } },
         2: { 1: 'UCtargetBBBBBBBBBBBBBBBB' },
         5: 1
       }

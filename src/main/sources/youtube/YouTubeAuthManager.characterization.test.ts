@@ -27,6 +27,7 @@ vi.mock('youtubei.js', () => ({
 }))
 
 import { Innertube } from 'youtubei.js'
+import { PanelScheduler } from '@main/accountAge/PanelScheduler'
 import type { AuthStore } from '@main/auth/AuthStore'
 import { withRequestSignal } from '@main/net/requestSignal'
 import { YouTubeAuthManager, type SessionLease } from '@main/sources/youtube/YouTubeAuthManager'
@@ -2763,5 +2764,71 @@ describe('characterization: channel-activity panel read', () => {
     expect(client.accountMenu).not.toHaveBeenCalled()
     expect(network.urls).toEqual([])
     expect(manager.isLoggedIn).toBe(false)
+  })
+})
+
+describe('characterization: channel-activity panel read under the panel scheduler', () => {
+  const OWNER = { channelId: 'youtube:@pixelgardener', columnEpoch: 1 }
+  const panelCalls = (client: FakeClient): number =>
+    client.actions.execute.mock.calls.filter((call) => call[0] === 'get_panel').length
+
+  /** A session whose panel read is refused and that YouTube reports signed out, then its fix. */
+  async function refusedThenRecovered(): Promise<{
+    manager: YouTubeAuthManager
+    original: FakeClient
+    rebuilt: FakeClient
+  }> {
+    stubNetwork()
+    const original = fakeClient(
+      vi.fn().mockRejectedValue(httpError(403, 'get_panel')),
+      [],
+      signedOutMenu()
+    )
+    const { manager } = await loggedIn(original)
+    const rebuilt = queueClient(fakeClient(vi.fn().mockResolvedValue(PANEL)))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    return { manager, original, rebuilt }
+  }
+
+  it('sends the retry after a recovery 4 s after the refused read, and the next 4 s later', async () => {
+    // Was: the retry went out as soon as the recovery ended, inside the same spaced turn.
+    const { manager, original, rebuilt } = await refusedThenRecovered()
+    const panels = new PanelScheduler()
+    const read = (): ReturnType<PanelScheduler['request']> =>
+      panels.request(OWNER, () => manager.readChannelActivity(CHANNEL, VIDEO, AUTHOR), 'background')
+    const first = read()
+    const second = read()
+
+    await vi.advanceTimersByTimeAsync(3999)
+    expect(panelCalls(original)).toBe(1)
+    expect(rebuilt.accountMenu).toHaveBeenCalledTimes(1)
+    expect(panelCalls(rebuilt)).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(panelCalls(rebuilt)).toBe(1)
+    await expect(first).resolves.toEqual({ ok: true, value: { kind: 'panel', data: PANEL.data } })
+
+    await vi.advanceTimersByTimeAsync(3999)
+    expect(panelCalls(rebuilt)).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(panelCalls(rebuilt)).toBe(2)
+    await expect(second).resolves.toEqual({ ok: true, value: { kind: 'panel', data: PANEL.data } })
+  })
+
+  it('makes no retry once its turn is revoked while it waits', async () => {
+    const { manager, rebuilt } = await refusedThenRecovered()
+    const panels = new PanelScheduler()
+    const read = panels.request(
+      OWNER,
+      () => manager.readChannelActivity(CHANNEL, VIDEO, AUTHOR),
+      'background'
+    )
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(rebuilt.accountMenu).toHaveBeenCalledTimes(1)
+
+    panels.revoke(OWNER.channelId)
+    await vi.advanceTimersByTimeAsync(5000)
+
+    await expect(read).resolves.toMatchObject({ ok: false, reason: 'aborted' })
+    expect(panelCalls(rebuilt)).toBe(0)
   })
 })

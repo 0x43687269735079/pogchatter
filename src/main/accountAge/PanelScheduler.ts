@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { withRequestSignal } from '@main/net/requestSignal'
 import { RequestSlot, type SlotOutcome } from '@main/RequestSlot'
 
@@ -53,6 +54,27 @@ interface PanelJob {
   waitLimit?: ReturnType<typeof setTimeout>
 }
 
+/** The scheduler turn a panel request runs in; see {@link currentPanelTurn}. */
+export interface PanelTurn {
+  /**
+   * Wait until one more panel request may go out in this turn, {@link PANEL_SPACING_MS} after
+   * the turn's last one, and count it: the next turn starts no sooner than that far after it.
+   * Answers false at once, counting nothing, when the turn was stopped (its deadline passed, or it
+   * was revoked): then no request may be made.
+   */
+  nextRequest(): Promise<boolean>
+}
+
+const turns = new AsyncLocalStorage<PanelTurn>()
+
+/**
+ * The scheduler turn the calling work runs in, or undefined outside one (a direct call): a
+ * request made a second time inside a turn asks it first, so that every panel request is spaced.
+ */
+export function currentPanelTurn(): PanelTurn | undefined {
+  return turns.getStore()
+}
+
 /** Resolves once `work` has ended, whichever way. */
 function ended(work: Promise<unknown>): Promise<void> {
   return work.then(
@@ -67,8 +89,9 @@ function ended(work: Promise<unknown>): Promise<void> {
  *
  * - one request in flight at a time, never two, even when one ignores its abort (the slot stays
  *   taken until it really ends);
- * - requests start at least {@link PANEL_SPACING_MS} apart, measured from start to start; a turn
- *   that sent nothing ({@link PanelRequestSkipped}) doesn't count;
+ * - requests start at least {@link PANEL_SPACING_MS} apart, measured from start to start, also
+ *   a second request inside one turn ({@link PanelTurn.nextRequest}); a turn that sent nothing
+ *   ({@link PanelRequestSkipped}) doesn't count;
  * - interactive requests go before every waiting background one; each kind in arrival order;
  * - at most {@link PANEL_BACKGROUND_QUEUE_CAP} background requests wait, and the next is refused
  *   at once; interactive requests are not counted against that;
@@ -82,7 +105,7 @@ function ended(work: Promise<unknown>): Promise<void> {
  * - {@link withdraw} takes one owner's unstarted requests out of the queue.
  *
  * Every `run` is called inside `withRequestSignal`, so requests made by a library that takes no
- * signal are aborted with it too.
+ * signal are aborted with it too, and inside its {@link PanelTurn} ({@link currentPanelTurn}).
  */
 export class PanelScheduler {
   readonly #slot: RequestSlot
@@ -95,6 +118,8 @@ export class PanelScheduler {
    * a comparison of clock readings, so setting the clock can neither shorten nor stretch it.
    */
   #spacing: ReturnType<typeof setTimeout> | undefined
+  /** The running turn's second request, waiting for {@link #spacing} to end. */
+  #spacingWaiter: (() => void) | undefined
 
   constructor(options: { onFault?: (why: string) => void } = {}) {
     this.#slot = new RequestSlot({
@@ -209,13 +234,12 @@ export class PanelScheduler {
   async #start(job: PanelJob): Promise<void> {
     clearTimeout(job.waitLimit)
     this.#running = job
-    this.#spacing = setTimeout(() => {
-      this.#spacing = undefined
-      this.#pump()
-    }, PANEL_SPACING_MS)
+    this.#armSpacing()
     let work: Promise<unknown> = Promise.resolve()
     const outcome = await this.#slot.run((signal) => {
-      work = withRequestSignal(signal, async () => job.run(signal))
+      work = turns.run(this.#turn(signal), () =>
+        withRequestSignal(signal, async () => job.run(signal))
+      )
       return work
     })
     if (!outcome.ok && outcome.error instanceof PanelRequestSkipped) {
@@ -230,5 +254,46 @@ export class PanelScheduler {
     }
     this.#running = undefined
     this.#pump()
+  }
+
+  /** Nothing starts for {@link PANEL_SPACING_MS} from now; then a waiting request may go. */
+  #armSpacing(): void {
+    this.#spacing = setTimeout(() => {
+      this.#spacing = undefined
+      this.#spacingWaiter?.()
+      this.#pump()
+    }, PANEL_SPACING_MS)
+  }
+
+  /** The turn of the request that `signal` stops; see {@link PanelTurn}. */
+  #turn(signal: AbortSignal): PanelTurn {
+    return {
+      nextRequest: async () => {
+        if (this.#spacing !== undefined) {
+          await this.#spacingEnded(signal)
+        }
+        if (signal.aborted) {
+          return false
+        }
+        this.#armSpacing()
+        return true
+      }
+    }
+  }
+
+  /** Resolves when {@link #spacing} ends, or as soon as `signal` aborts. */
+  #spacingEnded(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const done = (): void => {
+        signal.removeEventListener('abort', done)
+        this.#spacingWaiter = undefined
+        resolve()
+      }
+      signal.addEventListener('abort', done, { once: true })
+      this.#spacingWaiter = done
+      if (signal.aborted) {
+        done()
+      }
+    })
   }
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Innertube, YTNodes } from 'youtubei.js'
+import { currentPanelTurn } from '@main/accountAge/PanelScheduler'
 import type { AuthStore } from '@main/auth/AuthStore'
 import type { ChatAction, YouTubeChannel } from '@shared/model'
 import { devFlag } from '@main/debugLog'
@@ -968,7 +969,8 @@ export class YouTubeAuthManager {
    * through, `logged-out` when the session turned out to be dead, and the panel when a refreshed
    * session is answered. `logged-out` without a session, `identity-changed` when the login changed
    * while it was read (the data is withheld), `failed` on any other error. Requests follow the
-   * caller's ambient request signal.
+   * caller's ambient request signal. Inside a panel-scheduler turn ({@link currentPanelTurn}) the
+   * retry waits for its spacing, and is not made (`failed`) once the turn has been stopped.
    */
   async readChannelActivity(
     broadcasterChannelId: string,
@@ -988,6 +990,9 @@ export class YouTubeAuthManager {
     const verdict = await this.#afterAuthError(session)
     if (verdict !== 'retry') {
       return PANEL_READ_BY_VERDICT[verdict]
+    }
+    if ((await currentPanelTurn()?.nextRequest()) === false) {
+      return { kind: 'failed' }
     }
     const rebuilt = this.clientForEpoch(epoch)
     if (rebuilt === undefined) {

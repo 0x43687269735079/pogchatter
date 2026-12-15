@@ -79,6 +79,7 @@ import { TwitchSource } from '@main/sources/twitch/TwitchSource'
 import { TwitchAuthManager } from '@main/sources/twitch/TwitchAuthManager'
 import { TwitchBadgeProvider } from '@main/sources/twitch/TwitchBadgeProvider'
 import { TwitchCheermoteProvider } from '@main/sources/twitch/TwitchCheermoteProvider'
+import { TwitchEmoteCatalog } from '@main/sources/twitch/TwitchEmoteCatalog'
 import { TwitchEmoteProvider } from '@main/sources/twitch/TwitchEmoteProvider'
 import { createBrowserIdentity, createPageFetch } from '@main/sources/youtube/browserIdentity'
 import { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
@@ -1108,22 +1109,10 @@ void app
     const twitchBadges = new TwitchBadgeProvider()
     const twitchEmotes = new TwitchEmoteProvider()
     const twitchCheermotes = new TwitchCheermoteProvider()
+    const twitchCatalog = new TwitchEmoteCatalog(twitchEmotes, emotes)
 
-    // Refresh the Twitch native emote catalog (global + this account's usable emotes)
-    // into the engine on login, and clear it on logout. Personal emotes need the
-    // user:read:emotes scope; a pre-scope login simply yields global emotes only.
-    async function loadTwitchEmotes(): Promise<void> {
-      if (!twitchAuth.isLoggedIn || twitchAuth.clientId === undefined) {
-        emotes.clearTwitch()
-        return
-      }
-      const helix = (url: string): Promise<Response | undefined> => twitchAuth.helixFetch(url)
-      const userId = twitchAuth.userId
-      const [global, user] = await Promise.all([
-        twitchEmotes.fetchGlobal(helix),
-        userId === undefined ? Promise.resolve([]) : twitchEmotes.fetchUser(userId, helix)
-      ])
-      emotes.setTwitchGlobal([...global, ...user])
+    function loadTwitchEmotes(): Promise<void> {
+      return twitchCatalog.load(twitchAuth)
     }
 
     // Load the logged-in account's own 7TV/BTTV/FFZ emotes so they work in every column,

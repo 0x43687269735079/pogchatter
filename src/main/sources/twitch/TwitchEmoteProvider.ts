@@ -19,6 +19,12 @@ interface HelixEmoteResponse {
   pagination?: { cursor?: string }
 }
 
+/** The account's emotes as read; `complete` is false when a later page failed. */
+export interface UserEmotes {
+  emotes: ResolvedEmote[]
+  complete: boolean
+}
+
 /** Build the CDN URL for one emote from Helix's `template`, preferring animated/dark/2x. */
 export function emoteFromHelix(raw: HelixEmote, template: string): ResolvedEmote {
   const animated = raw.format.includes('animated')
@@ -36,11 +42,13 @@ export function emoteFromHelix(raw: HelixEmote, template: string): ResolvedEmote
  * Fetches the Twitch native emote catalogs from Helix for the input picker/autocomplete:
  * global emotes, the channel's emotes, and (with the `user:read:emotes` scope) the
  * emotes this account is entitled to send. Helix requires a Client-Id and a user token,
- * so callers pass them in; any failure (including a missing scope → 401) yields `[]`.
+ * so callers pass them in. Each fetch answers `undefined` when it failed (transport or API
+ * error, including a missing scope), distinct from an empty list Helix answered as empty.
  */
 export class TwitchEmoteProvider {
-  async fetchGlobal(helix: HelixFetch): Promise<ResolvedEmote[]> {
-    return (await this.#fetchPage(`${HELIX}/chat/emotes/global`, helix)) ?? []
+  /** Twitch's global emotes, or `undefined` when the fetch failed. */
+  fetchGlobal(helix: HelixFetch): Promise<ResolvedEmote[] | undefined> {
+    return this.#fetchPage(`${HELIX}/chat/emotes/global`, helix)
   }
 
   /**
@@ -53,8 +61,12 @@ export class TwitchEmoteProvider {
     return this.#fetchPage(url, helix)
   }
 
-  /** All emotes the account can send (paginated). Returns `[]` if the scope wasn't granted. */
-  async fetchUser(userId: string, helix: HelixFetch): Promise<ResolvedEmote[]> {
+  /**
+   * The emotes the account can send (paginated), or `undefined` when the first page failed (a
+   * scope that wasn't granted included). When a later page fails, the pages read come back with
+   * `complete: false`, so a caller can tell them from the whole list.
+   */
+  async fetchUser(userId: string, helix: HelixFetch): Promise<UserEmotes | undefined> {
     const out: ResolvedEmote[] = []
     let cursor: string | undefined
     for (let page = 0; page < USER_EMOTE_PAGES; page += 1) {
@@ -62,7 +74,7 @@ export class TwitchEmoteProvider {
       const url = cursor === undefined ? base : `${base}&after=${encodeURIComponent(cursor)}`
       const body = await this.#fetchRaw(url, helix)
       if (body === undefined) {
-        break
+        return page === 0 ? undefined : { emotes: out, complete: false }
       }
       const template = body.template ?? DEFAULT_TEMPLATE
       for (const raw of body.data ?? []) {
@@ -73,7 +85,7 @@ export class TwitchEmoteProvider {
         break
       }
     }
-    return out
+    return { emotes: out, complete: true }
   }
 
   async #fetchPage(url: string, helix: HelixFetch): Promise<ResolvedEmote[] | undefined> {

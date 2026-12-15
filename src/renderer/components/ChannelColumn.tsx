@@ -7,7 +7,13 @@ import {
   useRef,
   useState
 } from 'react'
-import type { ChannelInfo, ChatMessage, HeldActionHandler, SendReply } from '@shared/model'
+import type {
+  ChannelInfo,
+  ChatMessage,
+  HeldActionHandler,
+  HiddenSevenTvSet,
+  SendReply
+} from '@shared/model'
 import { canReplyToMessage } from '@shared/identity'
 import { CharCount } from '@renderer/components/CharCount'
 import { EmojiAutocomplete } from '@renderer/components/EmojiAutocomplete'
@@ -71,6 +77,10 @@ interface ChannelColumnProps {
   jumpTo?: JumpTarget | undefined
   /** Report a jump handled (by its `seq`), so the parent stops passing it. Stable. */
   onJumpHandled: (seq: number) => void
+  /** The settings' hidden 7TV sets, for every channel; its identity changes only when they do. */
+  hiddenSevenTvSets: readonly HiddenSevenTvSet[]
+  /** Hide a source's 7TV set in a channel, or show it again, through the settings. */
+  onToggleHiddenSevenTvSet: (entry: HiddenSevenTvSet) => void
 }
 
 interface ContextMenuState {
@@ -105,7 +115,9 @@ export function ChannelColumn({
   onHeaderContextMenu,
   menuNote,
   jumpTo,
-  onJumpHandled
+  onJumpHandled,
+  hiddenSevenTvSets,
+  onToggleHiddenSevenTvSet
 }: ChannelColumnProps): ReactElement {
   const sectionRef = useRef<HTMLElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -124,7 +136,7 @@ export function ChannelColumn({
   const [flashing, setFlashing] = useState(false)
   // Who can be @-mentioned: everyone seen chatting in this column's buffer, newest first.
   const chatters = useMemo(() => recentChatters(messages), [messages])
-  const emoji = useEmojiInput(channel.id, inputRef, setDraft, chatters)
+  const emoji = useEmojiInput(channel.id, inputRef, setDraft, chatters, hiddenSevenTvSets)
 
   // On a YouTube channel/handle column (not a single video), offer one-click "add all of this
   // creator's live + waiting-room streams". The target is the id's suffix (@handle, UC… channel
@@ -496,6 +508,8 @@ export function ChannelColumn({
           <EmojiPicker
             catalog={emoji.catalog}
             columnEmotes={emoji.columnEmotes}
+            hiddenSetCount={hiddenSevenTvSets.length}
+            onToggleHiddenSet={onToggleHiddenSevenTvSet}
             onPick={(insert) => {
               emoji.insertText(insert)
             }}

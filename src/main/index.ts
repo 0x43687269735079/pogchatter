@@ -1079,7 +1079,8 @@ void app
     rateTimer.unref()
 
     const emotes = new EmoteEngine(undefined, () => config.settings().emoteProviders, undefined, {
-      linkedScopes: (scope) => sourceManager.linkedEmoteScopes(scope)
+      linkedScopes: (scope) => sourceManager.linkedEmoteScopes(scope),
+      hiddenSevenTvSets: () => config.settings().hiddenSevenTvSets
     })
     emoteEngine = emotes
     // Rows go straight to the renderer, not through emitEvent: see retokenizeColumns.

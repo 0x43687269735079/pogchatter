@@ -418,17 +418,26 @@ describe('EmoteEngine list', () => {
     ])
   })
 
-  it('lists Twitch channel emotes as channel ahead of third-party global, unlike tokenize', async () => {
+  it('lists third-party global ahead of the Twitch channel emote of that code, as tokenize ranks them', async () => {
     const engine = newEngine()
     globalCatalog = { bttv: [emote('bttv', 'Clash', 'global')] }
     await engine.loadGlobals()
-    engine.setTwitchChannel(OWN.channelId, [emote('twitch', 'Clash', 'twitch-channel')])
+    engine.setTwitchChannel(OWN.channelId, [
+      emote('twitch', 'Clash', 'twitch-channel'),
+      emote('twitch', 'SubOnly', 'twitch-channel')
+    ])
 
-    // list shape, changes with source tags
+    // list order, changed: the list follows the order chat resolves a word in. It used to put the
+    // Twitch channel's emote ahead of third-party global, so the picker offered an image the word
+    // did not render as. A Twitch channel emote nothing outranks is still listed, as channel.
     expect(listed(engine, OWN)).toEqual([
-      { code: 'Clash', url: 'https://cdn.example/twitch/twitch-channel/Clash', tag: 'channel' }
+      { code: 'Clash', url: 'https://cdn.example/bttv/global/Clash', tag: 'global' },
+      { code: 'SubOnly', url: 'https://cdn.example/twitch/twitch-channel/SubOnly', tag: 'channel' }
     ])
     expect(rendered(engine, 'Clash', OWN)).toBe('https://cdn.example/bttv/global/Clash')
+    expect(rendered(engine, 'SubOnly', OWN)).toBe(
+      'https://cdn.example/twitch/twitch-channel/SubOnly'
+    )
   })
 
   it("lists a YouTube channel's member emoji in that column only, without tokenizing them", () => {

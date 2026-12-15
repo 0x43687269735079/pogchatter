@@ -17,6 +17,7 @@ import {
   DEFAULT_SETTINGS,
   type AccountAgeSettings,
   type BanRule,
+  type HiddenSevenTvSet,
   type HighlightRule,
   type ModerationRule,
   type Platform,
@@ -62,6 +63,7 @@ import { YouTubeLoginModal } from '@renderer/components/YouTubeLoginModal'
 import { seenIdCapacity, SeenMessageIds } from '@renderer/chatEvents'
 import { ingestChatBatch, type IngestResult } from '@renderer/chatIngestion'
 import { BacklogGate } from '@renderer/backlogGate'
+import { toggleHiddenSet } from '@renderer/favourites'
 import { applyEventsToChannels, type MessageMap, resolveHeldMessage } from '@renderer/chatState'
 import {
   DONATIONS_COLUMN_ID,
@@ -957,6 +959,14 @@ export function App(): ReactElement {
     updateSettings({ accountAge: { ...settingsRef.current.accountAge, ...patch } })
   }
 
+  // Hide a source's 7TV set in a channel, or show it again, against the latest list (same
+  // anti-clobber pattern). The column's emote list follows through its own re-fetch.
+  function toggleHiddenSevenTvSet(entry: HiddenSevenTvSet): void {
+    updateSettings({
+      hiddenSevenTvSets: toggleHiddenSet(settingsRef.current.hiddenSevenTvSets, entry)
+    })
+  }
+
   // Add/remove a user-card Monitor entry against the latest list (same anti-clobber pattern).
   function toggleMonitoredUser(platform: Platform, userId: string, handle: string): void {
     const monitored = settingsRef.current.monitoredUsers
@@ -1117,6 +1127,8 @@ export function App(): ReactElement {
           menuNote={columnNotes[column.id]}
           jumpTo={jumpTarget?.channelId === column.id ? jumpTarget : undefined}
           onJumpHandled={consumeJump}
+          hiddenSevenTvSets={settings.hiddenSevenTvSets}
+          onToggleHiddenSevenTvSet={toggleHiddenSevenTvSet}
         />
       )
     }

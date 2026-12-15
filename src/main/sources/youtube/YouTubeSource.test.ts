@@ -2601,7 +2601,8 @@ describe('YouTubeSource stream target across a video change', () => {
     )
     let manager: SourceManager | undefined
     const engine = new EmoteEngine(undefined, undefined, undefined, {
-      linkedScopes: (scope) => manager?.linkedEmoteScopes(scope) ?? []
+      linkedScopes: (scope) => manager?.linkedEmoteScopes(scope) ?? [],
+      hiddenSevenTvSets: () => []
     })
     manager = new SourceManager(
       () => {},

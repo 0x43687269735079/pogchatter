@@ -1,7 +1,13 @@
 import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AppSettings, ColumnEmotes, SettingsSaveResult } from '@shared/model'
+import type {
+  AppSettings,
+  ChatEvent,
+  ColumnEmotes,
+  HiddenSevenTvSet,
+  SettingsSaveResult
+} from '@shared/model'
 import type { ChannelService } from '@main/ipc'
 
 // The settings handler runs against a real ConfigStore in a temp folder; only Electron is mocked
@@ -52,6 +58,9 @@ vi.mock('@main/emotes/providers/sevenTv', () => ({
 const { ConfigStore } = await import('@main/ConfigStore')
 const { registerIpc } = await import('@main/ipc')
 const { EmoteEngine } = await import('@main/emotes/EmoteEngine')
+const { fetchSevenTvChannel } = await import('@main/emotes/providers/sevenTv')
+const { EventBacklog } = await import('@main/EventBacklog')
+const { retokenizeColumns } = await import('@main/retokenizeColumns')
 type IpcDeps = Parameters<typeof registerIpc>[0]
 type EmoteScope = import('@main/emotes/EmoteEngine').EmoteScope
 
@@ -199,14 +208,20 @@ describe('chat:getEmotes', () => {
     }
   }
 
-  /** An engine with the Moss columns linked to each other, every column's scope loaded. */
-  async function loadedEngine(): Promise<InstanceType<typeof EmoteEngine>> {
+  /**
+   * An engine with the Moss columns linked to each other, every column's scope loaded. Given a
+   * settings store, it reads the hidden 7TV sets from it as the app does; without one, none.
+   */
+  async function loadedEngine(
+    store?: InstanceType<typeof ConfigStore>
+  ): Promise<InstanceType<typeof EmoteEngine>> {
     const links = new Map([
       [keyOf(TWITCH_MOSS), [YOUTUBE_MOSS]],
       [keyOf(YOUTUBE_MOSS), [TWITCH_MOSS]]
     ])
     const engine = new EmoteEngine(undefined, undefined, undefined, {
-      linkedScopes: (scope) => links.get(keyOf(scope)) ?? []
+      linkedScopes: (scope) => links.get(keyOf(scope)) ?? [],
+      hiddenSevenTvSets: () => store?.settings().hiddenSevenTvSets ?? []
     })
     engines.push(engine)
     for (const scope of COLUMNS.values()) {
@@ -373,6 +388,249 @@ describe('chat:getEmotes', () => {
   it('answers the empty shape for an id that is not a string', async () => {
     const engine = await loadedEngine()
     expect(getEmotes(engine, new Map(), 42)).toEqual({ sources: [], emotes: [] })
+  })
+
+  // The settings handler, this handler and the buffered re-tokenize on one real store and one real
+  // engine, wired as the app wires them. The Twitch channels also serve a 7TV set here.
+  describe('with hidden 7TV sets', () => {
+    const WINDOW_MS = 250
+    const MOSS_COLUMN = 'twitch:mossflower'
+    const MOSS_YOUTUBE_COLUMN = 'youtube:@mossflower'
+    const FERN_COLUMN = 'twitch:tidalfern'
+    const MOSS = keyOf(TWITCH_MOSS)
+    const HIDE_MOSS: HiddenSevenTvSet = { channel: MOSS, source: MOSS }
+    const SEVEN_TV = new Map([
+      [MOSS, 'mossWAVE'],
+      [keyOf(TWITCH_FERN), 'fernWAVE']
+    ])
+
+    async function wire(store: InstanceType<typeof ConfigStore>) {
+      const engine = await loadedEngine(store)
+      const backlog = new EventBacklog()
+      const pushed: ChatEvent[] = []
+      engine.onIndexChanged((changed) => {
+        retokenizeColumns(changed, {
+          columns: () =>
+            [...COLUMNS].map(([id, scope]) => ({ id, platform: scope.platform, scope })),
+          engine,
+          backlog,
+          push: (event) => {
+            pushed.push(event)
+          }
+        })
+      })
+      handlers.clear()
+      registerIpc({
+        ...hooks(),
+        manager: {
+          emoteScope: (id: string) => COLUMNS.get(id),
+          emoteSourceName: () => undefined
+        },
+        rendererUrl: RENDERER,
+        appFilePath: '/nonexistent/index.html',
+        sendDebug: false,
+        getConfigStore: () => store,
+        getAuthStore: () => ({ refreshPersistence: vi.fn() }),
+        getEmoteEngine: () => engine
+      } as unknown as IpcDeps)
+      return {
+        engine,
+        pushed,
+        /** A chat line arriving in a column: tokenized against it as it stands, then buffered. */
+        say: (columnId: string, id: string, text: string): void => {
+          const scope = COLUMNS.get(columnId)
+          if (scope === undefined) {
+            throw new Error(`${columnId} is not one of the fixture's columns`)
+          }
+          backlog.record({
+            kind: 'message',
+            channelId: columnId,
+            message: {
+              id,
+              platform: scope.platform,
+              channelId: columnId,
+              timestamp: 1_700_000_000_000,
+              author: {
+                id: 'u-42',
+                name: 'mossflower',
+                displayName: 'Mossflower',
+                badges: [],
+                roles: { broadcaster: false, moderator: false }
+              },
+              fragments: engine.tokenize([{ type: 'text', text }], scope.platform, scope.channelId)
+            }
+          })
+        },
+        /** A column's buffered rows as a reader sees them: each emote as `<code>`. */
+        rows: (columnId: string): string[] =>
+          backlog
+            .messagesFor(columnId)
+            .map((row) =>
+              row.fragments.map((f) => (f.type === 'emote' ? `<${f.code}>` : f.text)).join('')
+            ),
+        row: (columnId: string) => backlog.messagesFor(columnId)[0]
+      }
+    }
+
+    function invoke(channel: string, arg: unknown): unknown {
+      const handler = handlers.get(channel)
+      if (handler === undefined) {
+        throw new Error(`${channel} was not registered`)
+      }
+      return handler({ senderFrame: { url: `${RENDERER}/` } }, arg)
+    }
+
+    function emotesOf(columnId: string): ColumnEmotes {
+      return invoke('chat:getEmotes', columnId) as ColumnEmotes
+    }
+
+    function codes(answer: ColumnEmotes): string[] {
+      return answer.emotes.map((emote) => emote.code)
+    }
+
+    function hiddenFlags(answer: ColumnEmotes): Array<[string, boolean]> {
+      return answer.sources.map((source) => [source.key, source.sevenTvHidden])
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.mocked(fetchSevenTvChannel).mockImplementation((platform, channelId) => {
+        const code = SEVEN_TV.get(`${platform}:${channelId}`)
+        return Promise.resolve({
+          setId: undefined,
+          emotes:
+            code === undefined
+              ? []
+              : [
+                  {
+                    code,
+                    provider: '7tv',
+                    url: `https://cdn.7tv.app/emote/${code}/2x.webp`,
+                    zeroWidth: false,
+                    animated: false
+                  }
+                ]
+        })
+      })
+    })
+    afterEach(() => {
+      vi.mocked(fetchSevenTvChannel).mockImplementation(() =>
+        Promise.resolve({ setId: undefined, emotes: [] })
+      )
+      vi.useRealTimers()
+    })
+
+    it("drops a hidden set's code from that channel's answer and marks the source, no other's", async () => {
+      const store = new ConfigStore()
+      await wire(store)
+      // Shown: the channel's own set is listed there and, through the link, in its YouTube peer.
+      expect(codes(emotesOf(MOSS_COLUMN))).toContain('mossWAVE')
+      expect(hiddenFlags(emotesOf(MOSS_COLUMN))).toEqual([
+        [MOSS, false],
+        [keyOf(YOUTUBE_MOSS), false],
+        ['global', false]
+      ])
+
+      expect(invoke('chat:setSettings', { hiddenSevenTvSets: [HIDE_MOSS] })).toMatchObject({
+        ok: true
+      })
+
+      const answer = emotesOf(MOSS_COLUMN)
+      expect(answer.sources[0]).toEqual({
+        key: MOSS,
+        origin: 'channel',
+        label: 'This channel',
+        sevenTvHidden: true,
+        hideable: true
+      })
+      expect(hiddenFlags(answer)).toEqual([
+        [MOSS, true],
+        [keyOf(YOUTUBE_MOSS), false],
+        ['global', false]
+      ])
+      // The same source's BTTV emote is still there, and so is the linked channel's.
+      expect(codes(answer)).toEqual([
+        `jam_${TWITCH_MOSS.channelId}`,
+        `jam_${YOUTUBE_MOSS.channelId}`
+      ])
+      // The YouTube peer still lists the set, and an unrelated channel its own.
+      const peer = emotesOf(MOSS_YOUTUBE_COLUMN)
+      expect(codes(peer)).toContain('mossWAVE')
+      expect(hiddenFlags(peer)).toEqual([
+        [keyOf(YOUTUBE_MOSS), false],
+        [MOSS, false],
+        ['global', false]
+      ])
+      const fern = emotesOf(FERN_COLUMN)
+      expect(codes(fern)).toContain('fernWAVE')
+      expect(hiddenFlags(fern)).toEqual([
+        [keyOf(TWITCH_FERN), false],
+        ['global', false]
+      ])
+    })
+
+    it('re-renders the buffered rows of that channel on a hide, and again on a show', async () => {
+      const store = new ConfigStore()
+      const wired = await wire(store)
+      const changed = vi.spyOn(wired.engine, 'resolutionInputsChanged')
+      const line = `hi mossWAVE jam_${TWITCH_MOSS.channelId}`
+      wired.say(MOSS_COLUMN, 'moss-1', line)
+      wired.say(MOSS_YOUTUBE_COLUMN, 'moss-yt-1', 'hi mossWAVE')
+      wired.say(FERN_COLUMN, 'fern-1', 'hi fernWAVE')
+      expect(wired.rows(MOSS_COLUMN)).toEqual([`hi <mossWAVE> <jam_${TWITCH_MOSS.channelId}>`])
+
+      invoke('chat:setSettings', { hiddenSevenTvSets: [HIDE_MOSS] })
+      expect(changed).toHaveBeenCalledOnce()
+      vi.advanceTimersByTime(WINDOW_MS)
+
+      expect(wired.rows(MOSS_COLUMN)).toEqual([`hi mossWAVE <jam_${TWITCH_MOSS.channelId}>`])
+      expect(wired.pushed).toEqual([
+        {
+          kind: 'fragments',
+          channelId: MOSS_COLUMN,
+          rows: [{ id: 'moss-1', fragments: wired.row(MOSS_COLUMN)?.fragments }]
+        }
+      ])
+      expect(wired.rows(MOSS_YOUTUBE_COLUMN)).toEqual(['hi <mossWAVE>'])
+      expect(wired.rows(FERN_COLUMN)).toEqual(['hi <fernWAVE>'])
+
+      wired.pushed.length = 0
+      invoke('chat:setSettings', { hiddenSevenTvSets: [] })
+      vi.advanceTimersByTime(WINDOW_MS)
+
+      expect(wired.rows(MOSS_COLUMN)).toEqual([`hi <mossWAVE> <jam_${TWITCH_MOSS.channelId}>`])
+      expect(wired.pushed).toEqual([
+        {
+          kind: 'fragments',
+          channelId: MOSS_COLUMN,
+          rows: [{ id: 'moss-1', fragments: wired.row(MOSS_COLUMN)?.fragments }]
+        }
+      ])
+      expect(codes(emotesOf(MOSS_COLUMN))).toContain('mossWAVE')
+      expect(emotesOf(MOSS_COLUMN).sources[0]).toMatchObject({ key: MOSS, sevenTvHidden: false })
+    })
+
+    it('keeps the set shown, and re-renders nothing, when the hide could not be saved', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const store = new ConfigStore()
+      const wired = await wire(store)
+      const changed = vi.spyOn(wired.engine, 'resolutionInputsChanged')
+      wired.say(MOSS_COLUMN, 'moss-1', 'hi mossWAVE')
+      mkdirSync(TEMP)
+
+      expect(invoke('chat:setSettings', { hiddenSevenTvSets: [HIDE_MOSS] })).toMatchObject({
+        ok: false,
+        settings: { hiddenSevenTvSets: [] }
+      })
+
+      expect(changed).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(WINDOW_MS)
+      expect(wired.pushed).toEqual([])
+      expect(wired.rows(MOSS_COLUMN)).toEqual(['hi <mossWAVE>'])
+      const answer = emotesOf(MOSS_COLUMN)
+      expect(codes(answer)).toContain('mossWAVE')
+      expect(answer.sources[0]).toMatchObject({ key: MOSS, sevenTvHidden: false })
+    })
   })
 })
 

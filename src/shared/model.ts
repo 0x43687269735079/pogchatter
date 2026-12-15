@@ -376,12 +376,16 @@ export interface EmoteSourceInfo {
   hideable: boolean
 }
 
-/** A column's emotes and the sources they come from, ordered by precedence. */
+/** A column's emotes and the sources they come from. */
 export interface ColumnEmotes {
   /** The column's channel scope key; absent until the column's scope resolves. */
   channel?: string
+  /** The column's own channel, the channels linked to it, the account, then global. */
   sources: EmoteSourceInfo[]
-  /** Each code once, from the first source in `sources` order that has it. */
+  /**
+   * Each code once, as the emote chat renders for it in the column: third-party emotes win in
+   * `sources` order, then the Twitch channel's own emotes, then Twitch's global ones.
+   */
   emotes: ChannelEmote[]
 }
 

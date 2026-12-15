@@ -14,7 +14,7 @@ vi.mock('@main/emotes/providers/ffz', () => ({
 }))
 vi.mock('@main/debugLog', () => ({ debugLog: vi.fn() }))
 
-import type { EmoteProviderSettings, Fragment } from '@shared/model'
+import type { EmoteProviderSettings, Fragment, HiddenSevenTvSet } from '@shared/model'
 import { debugLog } from '@main/debugLog'
 import {
   EmoteEngine,
@@ -889,16 +889,27 @@ describe('EmoteEngine column scoping', () => {
       .mockImplementation((platform, id) => Promise.resolve(byKey.get(`${platform}:${id}`) ?? []))
   }
 
-  /** Stands in for SourceManager.linkedEmoteScopes: a link table a test can change mid-flight. */
+  /**
+   * Stands in for SourceManager.linkedEmoteScopes and the settings' hidden 7TV sets: a link table
+   * and a hidden list a test can change mid-flight.
+   */
   function linkTable(): {
     inputs: ColumnInputs
     set: (scope: EmoteScope, linked: EmoteScope[]) => void
+    hide: (entries: HiddenSevenTvSet[]) => void
   } {
     const links = new Map<string, EmoteScope[]>()
+    let hidden: HiddenSevenTvSet[] = []
     return {
-      inputs: { linkedScopes: (scope) => links.get(keyOf(scope)) ?? [] },
+      inputs: {
+        linkedScopes: (scope) => links.get(keyOf(scope)) ?? [],
+        hiddenSevenTvSets: () => hidden
+      },
       set: (scope, linked) => {
         links.set(keyOf(scope), linked)
+      },
+      hide: (entries) => {
+        hidden = entries
       }
     }
   }
@@ -1194,7 +1205,84 @@ describe('EmoteEngine column scoping', () => {
     ).toBe(false)
   })
 
-  it('lists each code once, from own, Twitch channel, linked, user, then the two globals', async () => {
+  it("lists a linked 7TV emote, as chat renders it, over the Twitch channel's of that name", async () => {
+    vi.mocked(fetchSevenTvChannel).mockImplementation((platform, id) =>
+      Promise.resolve({
+        setId: undefined,
+        emotes: `${platform}:${id}` === keyOf(YOUTUBE_MOSS) ? [sevenTvEmote('mossSub')] : []
+      })
+    )
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    await load(engine, TWITCH_MOSS)
+    await load(engine, YOUTUBE_MOSS)
+    engine.setTwitchChannel(TWITCH_MOSS.channelId, [twitchEmote('mossSub')])
+
+    expect(rendered(engine, 'mossSub', TWITCH_MOSS)).toBe('http://e/mossSub')
+    // The picker offers the emote the word will render as, under the linked channel's 7TV set.
+    expect(listed(engine, TWITCH_MOSS)).toEqual([
+      { code: 'mossSub', url: 'http://e/mossSub', origin: 'linked', source: keyOf(YOUTUBE_MOSS) }
+    ])
+  })
+
+  it('lists every code with the emote chat renders for it, whichever layers share it', async () => {
+    // The Twitch channel's own emotes collide with every third-party source and with Twitch
+    // global; each third-party source also collides with Twitch global.
+    serveBttv([
+      [TWITCH_MOSS, [bttvFrom('own', 'inOwn'), bttvFrom('own', 'ownOnly')]],
+      [YOUTUBE_MOSS, [bttvFrom('linked', 'inLinked'), bttvFrom('linked', 'linkedGlobal')]],
+      [ACCOUNT, [bttvFrom('user', 'inUser'), bttvFrom('user', 'userGlobal')]]
+    ])
+    vi.mocked(fetchBttvGlobal).mockResolvedValue([
+      bttvFrom('global', 'inGlobal'),
+      bttvFrom('global', 'globalGlobal')
+    ])
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    await engine.loadGlobals()
+    await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+    await load(engine, TWITCH_MOSS)
+    await load(engine, YOUTUBE_MOSS)
+    engine.setTwitchChannel(TWITCH_MOSS.channelId, [
+      twitchEmote('inOwn'),
+      twitchEmote('inLinked'),
+      twitchEmote('inUser'),
+      twitchEmote('inGlobal'),
+      twitchEmote('inTwitchGlobal'),
+      twitchEmote('channelOnly')
+    ])
+    engine.setTwitchGlobal([
+      twitchEmote('linkedGlobal'),
+      twitchEmote('userGlobal'),
+      twitchEmote('globalGlobal'),
+      twitchEmote('inTwitchGlobal'),
+      twitchEmote('Kappa')
+    ])
+
+    const list = listed(engine, TWITCH_MOSS)
+    expect(list.map((entry) => entry.code).sort()).toEqual(
+      [
+        'inOwn',
+        'ownOnly',
+        'inLinked',
+        'linkedGlobal',
+        'inUser',
+        'userGlobal',
+        'inGlobal',
+        'globalGlobal',
+        'inTwitchGlobal',
+        'channelOnly',
+        'Kappa'
+      ].sort()
+    )
+    expect(list.map(({ code, url }) => [code, url])).toEqual(
+      list.map(({ code }) => [code, rendered(engine, code, TWITCH_MOSS)])
+    )
+  })
+
+  it('lists each code once, from own, linked, user, global, Twitch channel, then Twitch global', async () => {
     serveBttv([
       [TWITCH_MOSS, [bttvFrom('own', 'ownJAM'), bttvFrom('own', 'Clash')]],
       [YOUTUBE_MOSS, [bttvFrom('linked', 'Shared1'), bttvFrom('linked', 'linkedJAM')]],
@@ -1223,13 +1311,15 @@ describe('EmoteEngine column scoping', () => {
     expect(listed(engine, TWITCH_MOSS)).toEqual([
       { code: 'ownJAM', url: 'http://b/own/ownJAM', origin: 'channel', source: own },
       { code: 'Clash', url: 'http://b/own/Clash', origin: 'channel', source: own },
-      { code: 'Sub', url: 'http://cdn/Sub', origin: 'channel', source: own },
-      { code: 'Shared1', url: 'http://cdn/Shared1', origin: 'channel', source: own },
+      // The linked channel's emote outranks the Twitch channel's of the same name, as in chat.
+      { code: 'Shared1', url: 'http://b/linked/Shared1', origin: 'linked', source: linked },
       { code: 'linkedJAM', url: 'http://b/linked/linkedJAM', origin: 'linked', source: linked },
       { code: 'Shared2', url: 'http://b/user/Shared2', origin: 'user', source: 'user' },
       { code: 'userJAM', url: 'http://b/user/userJAM', origin: 'user', source: 'user' },
       { code: 'Shared3', url: 'http://b/global/Shared3', origin: 'global', source: 'global' },
       { code: 'globalJAM', url: 'http://b/global/globalJAM', origin: 'global', source: 'global' },
+      // The Twitch channel's own emotes come after every third-party source, still as the channel's.
+      { code: 'Sub', url: 'http://cdn/Sub', origin: 'channel', source: own },
       { code: 'Kappa', url: 'http://cdn/Kappa', origin: 'global', source: 'global' }
     ])
   })
@@ -1284,5 +1374,193 @@ describe('EmoteEngine column scoping', () => {
     expect(engine.list().sources).toEqual([
       { key: 'global', origin: 'global', sevenTvHidden: false }
     ])
+  })
+
+  describe('hidden 7TV sets', () => {
+    /** A 7TV emote whose url names the layer it came from. */
+    function sevenTvFrom(layer: string, code: string): ResolvedEmote {
+      return {
+        code,
+        provider: '7tv',
+        url: `http://e/${layer}/${code}`,
+        zeroWidth: false,
+        animated: false
+      }
+    }
+
+    /** Serve each named scope's 7TV set; any other scope has none. */
+    function serveSevenTv(catalogs: Array<[EmoteScope, ResolvedEmote[]]>): void {
+      const byKey = new Map(catalogs.map(([scope, emotes]) => [keyOf(scope), emotes]))
+      vi.mocked(fetchSevenTvChannel)
+        .mockReset()
+        .mockImplementation((platform, id) =>
+          Promise.resolve({ setId: undefined, emotes: byKey.get(`${platform}:${id}`) ?? [] })
+        )
+    }
+
+    function hiddenFlags(engine: EmoteEngine, column?: EmoteScope): Array<[string, boolean]> {
+      return engine.list(column).sources.map((source) => [source.key, source.sevenTvHidden])
+    }
+
+    it("leaves a hidden source's 7TV code as text and unlisted, its BTTV emote still resolving", async () => {
+      serveSevenTv([[TWITCH_MOSS, [sevenTvFrom('moss', 'mossWAVE'), sevenTvFrom('moss', 'Clash')]]])
+      serveBttv([[TWITCH_MOSS, [bttvFrom('moss', 'mossJAM'), bttvFrom('moss', 'Clash')]]])
+      const table = linkTable()
+      const engine = engineWith(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      const own = keyOf(TWITCH_MOSS)
+      // Shown: the set resolves, and outranks BTTV for a code both have.
+      expect(rendered(engine, 'mossWAVE', TWITCH_MOSS)).toBe('http://e/moss/mossWAVE')
+      expect(rendered(engine, 'Clash', TWITCH_MOSS)).toBe('http://e/moss/Clash')
+      expect(hiddenFlags(engine, TWITCH_MOSS)).toEqual([
+        [own, false],
+        ['global', false]
+      ])
+
+      table.hide([{ channel: own, source: own }])
+
+      expect(rendered(engine, 'mossWAVE', TWITCH_MOSS)).toBeUndefined()
+      const tokenizer = engine.tokenizerFor(TWITCH_MOSS.platform, TWITCH_MOSS.channelId)
+      expect(tokenizer([{ type: 'text', text: 'hi mossWAVE mossJAM' }])).toEqual([
+        { type: 'text', text: 'hi mossWAVE ' },
+        expect.objectContaining({ type: 'emote', code: 'mossJAM', url: 'http://b/moss/mossJAM' })
+      ])
+      // The same source's BTTV emotes are untouched, and show through where 7TV had the code.
+      expect(rendered(engine, 'mossJAM', TWITCH_MOSS)).toBe('http://b/moss/mossJAM')
+      expect(rendered(engine, 'Clash', TWITCH_MOSS)).toBe('http://b/moss/Clash')
+      expect(listed(engine, TWITCH_MOSS)).toEqual([
+        { code: 'mossJAM', url: 'http://b/moss/mossJAM', origin: 'channel', source: own },
+        { code: 'Clash', url: 'http://b/moss/Clash', origin: 'channel', source: own }
+      ])
+      expect(hiddenFlags(engine, TWITCH_MOSS)).toEqual([
+        [own, true],
+        ['global', false]
+      ])
+    })
+
+    it('hides a set in the one channel only, and shows it again when the entry goes', async () => {
+      serveSevenTv([
+        [YOUTUBE_MOSS, [sevenTvFrom('moss-youtube', 'youtubeWAVE')]],
+        [TWITCH_FERN, [sevenTvFrom('fern', 'fernWAVE')]]
+      ])
+      const table = linkTable()
+      table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+      table.set(YOUTUBE_MOSS, [TWITCH_MOSS])
+      const engine = engineWith(table.inputs)
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      table.hide([{ channel: twitch, source: youtube }])
+      // The source says it is hidden before it has loaded.
+      expect(hiddenFlags(engine, TWITCH_MOSS)).toEqual([
+        [twitch, false],
+        [youtube, true],
+        ['global', false]
+      ])
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS)
+      await load(engine, TWITCH_FERN)
+
+      expect(rendered(engine, 'youtubeWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(listed(engine, TWITCH_MOSS)).toEqual([])
+      // The channel the set belongs to still has it, and so does an unrelated channel its own.
+      expect(rendered(engine, 'youtubeWAVE', YOUTUBE_MOSS)).toBe(
+        'http://e/moss-youtube/youtubeWAVE'
+      )
+      expect(hiddenFlags(engine, YOUTUBE_MOSS)).toEqual([
+        [youtube, false],
+        [twitch, false],
+        ['global', false]
+      ])
+      expect(rendered(engine, 'fernWAVE', TWITCH_FERN)).toBe('http://e/fern/fernWAVE')
+
+      table.hide([])
+      expect(rendered(engine, 'youtubeWAVE', TWITCH_MOSS)).toBe('http://e/moss-youtube/youtubeWAVE')
+      expect(listed(engine, TWITCH_MOSS)).toEqual([
+        {
+          code: 'youtubeWAVE',
+          url: 'http://e/moss-youtube/youtubeWAVE',
+          origin: 'linked',
+          source: youtube
+        }
+      ])
+      expect(hiddenFlags(engine, TWITCH_MOSS)).toEqual([
+        [twitch, false],
+        [youtube, false],
+        ['global', false]
+      ])
+    })
+
+    it("hides the account's own set per channel, and never the global one", async () => {
+      serveSevenTv([[ACCOUNT, [sevenTvFrom('user', 'userWAVE')]]])
+      vi.mocked(fetchSevenTvGlobal).mockResolvedValue({
+        setId: undefined,
+        emotes: [sevenTvFrom('global', 'globalWAVE')]
+      })
+      const table = linkTable()
+      const engine = engineWith(table.inputs)
+      await engine.loadGlobals()
+      await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+      await load(engine, TWITCH_MOSS)
+      const moss = keyOf(TWITCH_MOSS)
+      table.hide([
+        { channel: moss, source: 'user' },
+        { channel: moss, source: 'global' }
+      ])
+
+      expect(rendered(engine, 'userWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(rendered(engine, 'globalWAVE', TWITCH_MOSS)).toBe('http://e/global/globalWAVE')
+      expect(hiddenFlags(engine, TWITCH_MOSS)).toEqual([
+        [moss, false],
+        ['user', true],
+        ['global', false]
+      ])
+      expect(listed(engine, TWITCH_MOSS).map((emote) => emote.code)).toEqual(['globalWAVE'])
+      // Another channel, and a column with no channel yet, still have the account's set.
+      expect(rendered(engine, 'userWAVE', TWITCH_FERN)).toBe('http://e/user/userWAVE')
+      expect(rendered(engine, 'userWAVE', undefined)).toBe('http://e/user/userWAVE')
+      expect(hiddenFlags(engine)).toEqual([
+        ['user', false],
+        ['global', false]
+      ])
+    })
+
+    it('leaves an entry unused once its column is on another channel', async () => {
+      serveSevenTv([
+        [YOUTUBE_MOSS, [sevenTvFrom('moss-youtube', 'youtubeWAVE')]],
+        [YOUTUBE_MOSS_ALT, [sevenTvFrom('alt', 'altWAVE')]],
+        [TWITCH_MOSS, [sevenTvFrom('moss-twitch', 'twitchWAVE')]]
+      ])
+      const table = linkTable()
+      table.set(YOUTUBE_MOSS, [TWITCH_MOSS])
+      table.set(YOUTUBE_MOSS_ALT, [TWITCH_MOSS, YOUTUBE_MOSS])
+      const engine = engineWith(table.inputs)
+      await load(engine, YOUTUBE_MOSS)
+      await load(engine, YOUTUBE_MOSS_ALT)
+      await load(engine, TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      const twitch = keyOf(TWITCH_MOSS)
+      // Made while the column was on the first YouTube channel: its own set and its Twitch peer's.
+      table.hide([
+        { channel: youtube, source: youtube },
+        { channel: youtube, source: twitch }
+      ])
+      expect(rendered(engine, 'youtubeWAVE', YOUTUBE_MOSS)).toBeUndefined()
+      expect(rendered(engine, 'twitchWAVE', YOUTUBE_MOSS)).toBeUndefined()
+
+      // The column now resolves on another broadcaster's channel, with the same sources in reach.
+      expect(rendered(engine, 'altWAVE', YOUTUBE_MOSS_ALT)).toBe('http://e/alt/altWAVE')
+      expect(rendered(engine, 'youtubeWAVE', YOUTUBE_MOSS_ALT)).toBe(
+        'http://e/moss-youtube/youtubeWAVE'
+      )
+      expect(rendered(engine, 'twitchWAVE', YOUTUBE_MOSS_ALT)).toBe(
+        'http://e/moss-twitch/twitchWAVE'
+      )
+      expect(hiddenFlags(engine, YOUTUBE_MOSS_ALT)).toEqual([
+        [keyOf(YOUTUBE_MOSS_ALT), false],
+        [twitch, false],
+        [youtube, false],
+        ['global', false]
+      ])
+    })
   })
 })

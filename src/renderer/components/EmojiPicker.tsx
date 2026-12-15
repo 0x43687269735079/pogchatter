@@ -5,7 +5,7 @@ import {
   useMemo,
   useState
 } from 'react'
-import type { ColumnEmotes } from '@shared/model'
+import { type ColumnEmotes, type HiddenSevenTvSet, MAX_HIDDEN_SEVENTV_SETS } from '@shared/model'
 import { type EmojiCatalog, buildSuggestions, groupEmoteSets } from '@renderer/emoji'
 import { type GridDirection, moveGridIndex } from '@renderer/listNav'
 
@@ -59,6 +59,10 @@ function handleGridKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
 interface EmojiPickerProps {
   catalog: EmojiCatalog | undefined
   columnEmotes: ColumnEmotes
+  /** How many 7TV sets the settings hide, across every channel; a hide at the cap is refused. */
+  hiddenSetCount: number
+  /** Hide a source's 7TV set in this column's channel, or show it again. */
+  onToggleHiddenSet: (entry: HiddenSevenTvSet) => void
   onPick: (insert: string) => void
   onClose: () => void
 }
@@ -67,12 +71,20 @@ interface EmojiPickerProps {
 export function EmojiPicker({
   catalog,
   columnEmotes,
+  hiddenSetCount,
+  onToggleHiddenSet,
   onPick,
   onClose
 }: EmojiPickerProps): ReactElement {
-  const { emotes } = columnEmotes
+  const { emotes, channel } = columnEmotes
+  const emoteSets = useMemo(
+    () => groupEmoteSets(columnEmotes.emotes, columnEmotes.sources),
+    [columnEmotes]
+  )
   const [query, setQuery] = useState('')
-  const [tab, setTab] = useState(emotes.length > 0 ? EMOTES_TAB : 'people')
+  // A hidden set has no emotes but keeps its header, which is the only place to show it again.
+  const [tab, setTab] = useState(emoteSets.length > 0 ? EMOTES_TAB : 'people')
+  const [hideRefused, setHideRefused] = useState(false)
   const trimmed = query.trim()
 
   const results = useMemo(
@@ -80,13 +92,18 @@ export function EmojiPicker({
       catalog === undefined || trimmed === '' ? [] : buildSuggestions(trimmed, emotes, catalog, 80),
     [catalog, emotes, trimmed]
   )
-  const emoteSets = useMemo(
-    () => groupEmoteSets(columnEmotes.emotes, columnEmotes.sources),
-    [columnEmotes]
-  )
+
+  // Showing a set always goes through; hiding one more at the cap is refused here and sends nothing.
+  function toggleHiddenSet(entry: HiddenSevenTvSet, hidden: boolean): void {
+    const refused = !hidden && hiddenSetCount >= MAX_HIDDEN_SEVENTV_SETS
+    setHideRefused(refused)
+    if (!refused) {
+      onToggleHiddenSet(entry)
+    }
+  }
 
   const tabs = [
-    ...(emotes.length > 0 ? [{ id: EMOTES_TAB, icon: '★' }] : []),
+    ...(emoteSets.length > 0 ? [{ id: EMOTES_TAB, icon: '★' }] : []),
     ...(catalog?.categories.map((category) => ({
       id: category.id,
       icon: TAB_ICON[category.id] ?? '·'
@@ -161,12 +178,28 @@ export function EmojiPicker({
             ))}
           </div>
           <div className="pc-picker-grid" onKeyDown={handleGridKeyDown}>
+            {tab === EMOTES_TAB && hideRefused ? (
+              <div className="pc-picker-empty" role="alert">
+                {MAX_HIDDEN_SEVENTV_SETS} 7TV sets are hidden already. Show one to hide another.
+              </div>
+            ) : null}
             {tab === EMOTES_TAB
               ? emoteSets.map((set) => (
                   <Fragment key={set.id}>
                     <div className="pc-picker-sethead">
                       {set.label}
-                      <span className="ct">{set.emotes.length}</span>
+                      <span className="ct">{set.hidden ? 'hidden' : set.emotes.length}</span>
+                      {set.canHide && channel !== undefined ? (
+                        <button
+                          type="button"
+                          className="pc-x"
+                          onClick={() => {
+                            toggleHiddenSet({ channel, source: set.source }, set.hidden)
+                          }}
+                        >
+                          {set.hidden ? 'Show' : 'Hide'}
+                        </button>
+                      ) : null}
                     </div>
                     {set.emotes.map((emote) => (
                       <button

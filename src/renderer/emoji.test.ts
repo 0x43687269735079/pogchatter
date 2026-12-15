@@ -159,4 +159,66 @@ describe('groupEmoteSets', () => {
     ])
     expect(groupEmoteSets([], SOURCES)).toEqual([])
   })
+
+  /** SOURCES with the 7TV set of the source `key` hidden. */
+  function withHidden(key: string): EmoteSourceInfo[] {
+    return SOURCES.map((entry) => (entry.key === key ? { ...entry, sevenTvHidden: true } : entry))
+  }
+
+  it("keeps a hidden source's 7TV set in its place as a set with no emotes", () => {
+    const sets = groupEmoteSets(
+      [
+        emote('cB', 'bttv', OWN),
+        emote('lB', 'bttv', LINKED),
+        emote('l7', '7tv', LINKED),
+        emote('g7', '7tv', 'global')
+      ],
+      withHidden(LINKED)
+    )
+    expect(sets.map((set) => [set.label, set.hidden, set.emotes.map((e) => e.code)])).toEqual([
+      ['BetterTTV · This channel', false, ['cB']],
+      ['7TV · Moss Flower (YouTube)', true, []],
+      ['BetterTTV · Moss Flower (YouTube)', false, ['lB']],
+      ['7TV · Global', false, ['g7']]
+    ])
+  })
+
+  it('keeps the hidden set of a source with no other emotes, and no other empty set', () => {
+    expect(groupEmoteSets([], withHidden('user'))).toEqual([
+      {
+        id: 'user|7tv',
+        label: '7TV · Your emotes',
+        source: 'user',
+        provider: '7tv',
+        hidden: true,
+        canHide: true,
+        emotes: []
+      }
+    ])
+  })
+
+  it('lets only the 7TV set of a hideable source be hidden', () => {
+    const sets = groupEmoteSets(
+      [
+        emote('c7', '7tv', OWN),
+        emote('cB', 'bttv', OWN),
+        emote('cT', 'twitch', OWN),
+        emote('u7', '7tv', 'user'),
+        emote('g7', '7tv', 'global')
+      ],
+      SOURCES
+    )
+    expect(sets.map((set) => [set.source, set.provider, set.canHide])).toEqual([
+      [OWN, 'twitch', false],
+      [OWN, '7tv', true],
+      [OWN, 'bttv', false],
+      ['user', '7tv', true],
+      ['global', '7tv', false]
+    ])
+    // A column with no channel yet: the account's source is there, but nothing can be hidden.
+    const unresolved = [{ ...source('user', 'user', 'Your emotes'), hideable: false }]
+    expect(groupEmoteSets([emote('u7', '7tv', 'user')], unresolved)).toEqual([
+      expect.objectContaining({ id: 'user|7tv', hidden: false, canHide: false })
+    ])
+  })
 })

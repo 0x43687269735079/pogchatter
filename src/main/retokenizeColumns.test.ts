@@ -23,6 +23,7 @@ import {
   type ChatEvent,
   type ChatMessage,
   type Fragment,
+  type HiddenSevenTvSet,
   type Platform
 } from '@shared/model'
 import { EmoteEngine, type EmoteScope, type IndexChange } from '@main/emotes/EmoteEngine'
@@ -476,12 +477,14 @@ describe('retokenizeColumns with the engine', () => {
    */
   function wire(columns: Column[], capacity = 500) {
     const links = new Map<string, EmoteScope[]>()
+    const hidden: HiddenSevenTvSet[] = []
     const counts = { linkReads: 0 }
     const engine = new EmoteEngine(undefined, undefined, undefined, {
       linkedScopes: (scope) => {
         counts.linkReads += 1
         return links.get(keyOf(scope)) ?? []
-      }
+      },
+      hiddenSevenTvSets: () => hidden
     })
     engines.push(engine)
     const backlog = new EventBacklog(() => capacity)
@@ -512,6 +515,11 @@ describe('retokenizeColumns with the engine', () => {
       },
       unlink: (): void => {
         links.clear()
+      },
+      /** The hidden 7TV sets as the settings now hold them, announced as a settings change is. */
+      hide: (entries: HiddenSevenTvSet[]): void => {
+        hidden.splice(0, hidden.length, ...entries)
+        engine.resolutionInputsChanged()
       },
       /** A column's buffered emote fragments, in order, as `[code, url]`. */
       emotes: (column: Column): Array<[string, string]> =>
@@ -786,6 +794,32 @@ describe('retokenizeColumns with the engine', () => {
       ['mossWave', 'https://seventv.example/mossWave.webp']
     ])
     expect(refreshedColumns(wired.pushed)).toEqual([TWITCH_COLUMN.id])
+  })
+
+  it("restores the 7TV match in a buffered row when the channel's hidden set is shown again", async () => {
+    serveSevenTv(TWITCH_SCOPE, ['mossWave'])
+    const wired = wire([TWITCH_COLUMN])
+    wired.engine.setTwitchGlobal([twitchNative('mossWave')])
+    await wired.load(TWITCH_SCOPE)
+    await vi.advanceTimersByTimeAsync(WINDOW_MS)
+    wired.say(TWITCH_COLUMN, 'moss-1', 'gg mossWave')
+    const own = keyOf(TWITCH_SCOPE)
+    expect(wired.emotes(TWITCH_COLUMN)).toEqual([
+      ['mossWave', 'https://seventv.example/mossWave.webp']
+    ])
+
+    // Hidden: the word falls to the Twitch catalogue's emote of the same name.
+    wired.hide([{ channel: own, source: own }])
+    await vi.advanceTimersByTimeAsync(WINDOW_MS)
+    expect(wired.emotes(TWITCH_COLUMN)).toEqual([
+      ['mossWave', 'https://static-cdn.example/mossWave/2.0']
+    ])
+
+    wired.hide([])
+    await vi.advanceTimersByTimeAsync(WINDOW_MS)
+    expect(wired.emotes(TWITCH_COLUMN)).toEqual([
+      ['mossWave', 'https://seventv.example/mossWave.webp']
+    ])
   })
 
   it("never revises an emote Twitch tagged itself, or a cheer's artwork and amount", async () => {

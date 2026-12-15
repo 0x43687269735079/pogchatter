@@ -691,6 +691,11 @@ function applyFeatureSettings(deps: IpcDeps, patch: object): void {
     // Drop/re-fetch third-party emotes and stop/restart the 7TV socket to match the toggles.
     void deps.getEmoteEngine()?.applyProviderSettings()
   }
+  if ('hiddenSevenTvSets' in patch) {
+    // The engine reads the hidden sets each time it resolves a column; this makes the rows already
+    // rendered follow the saved list.
+    deps.getEmoteEngine()?.resolutionInputsChanged()
+  }
   if ('baseCurrency' in patch) {
     // Tell the panel the new base right away, so it follows the setting even if rates can't be
     // fetched (offline) — the base must not stay on the currency the panel opened with.

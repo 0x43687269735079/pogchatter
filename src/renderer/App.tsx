@@ -70,6 +70,7 @@ import {
   moveColumnBy,
   moveColumnTo,
   reconcileColumnOrder,
+  savedColumnOrder,
   type Column
 } from '@renderer/columnOrder'
 import { playPing, showPing } from '@renderer/ping'
@@ -482,6 +483,8 @@ export function App(): ReactElement {
   // The persisted order is applied exactly once (after settings hydrate); later changes come only
   // from explicit moves, which write straight back to settings.
   const storedOrderAppliedRef = useRef(false)
+  // Set when a failed save rolled `columnOrder` back: the next reconcile shows the saved order.
+  const restoreSavedOrderRef = useRef(false)
 
   // Keep a local column order that survives status/channel updates within a session; reconcile
   // against the authoritative membership (chat channels from main + monitor views from settings +
@@ -489,6 +492,18 @@ export function App(): ReactElement {
   // persisted in settings.columnOrder) stay put; everything else slots in by the default rule —
   // flagged leftmost, monitors second, chats after (see columnOrder.ts).
   useEffect(() => {
+    const membership = {
+      flaggedVisible,
+      donationsVisible: settings.donationsPanel,
+      monitorIds,
+      channelIds: channels.map((channel) => channel.id)
+    }
+    // The rollback replaced settings.columnOrder with main's copy, which re-ran this effect.
+    if (restoreSavedOrderRef.current) {
+      restoreSavedOrderRef.current = false
+      setOrder(savedColumnOrder(membership, settingsRef.current.columnOrder))
+      return
+    }
     // Decide (and consume) the one-shot stored-order application here, not inside the updater:
     // StrictMode double-invokes updaters, and a ref mutation in the first pass would make the
     // second pass return the default order, dropping the persisted arrangement in development.
@@ -497,15 +512,7 @@ export function App(): ReactElement {
       storedOrderAppliedRef.current = true
     }
     const stored = applyStored ? settingsRef.current.columnOrder : undefined
-    setOrder((prev) =>
-      reconcileColumnOrder(prev, {
-        flaggedVisible,
-        donationsVisible: settings.donationsPanel,
-        monitorIds,
-        channelIds: channels.map((channel) => channel.id),
-        stored
-      })
-    )
+    setOrder((prev) => reconcileColumnOrder(prev, { ...membership, stored }))
   }, [channels, monitorIds, flaggedVisible, settings.columnOrder, settings.donationsPanel])
 
   // Chat columns and monitor views in one ordered list, so both move and reorder the same way.
@@ -877,7 +884,8 @@ export function App(): ReactElement {
     setSettingsSaveError((shown) => saveErrorAfter(shown, outcome))
   }
 
-  // Put the keys of a failed save that nothing has edited since back to what main holds.
+  // Put the keys of a failed save that nothing has edited since back to what main holds. The
+  // columns shown follow a rolled-back order; the tab picked this session stays selected.
   function rollBackFailedSave(
     keys: readonly (keyof AppSettings)[],
     saveSeq: number,
@@ -887,6 +895,9 @@ export function App(): ReactElement {
     for (const key of stale) {
       // The edit never landed, so a load still in flight should adopt the stored value.
       preHydrationEditsRef.current.delete(key)
+    }
+    if (stale.includes('columnOrder')) {
+      restoreSavedOrderRef.current = true
     }
     setSettings((prev) => rollBackSettings(prev, saved, stale))
   }

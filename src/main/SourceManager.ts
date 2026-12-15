@@ -70,7 +70,9 @@ function within(work: Promise<void>, ms: number): Promise<Outcome> {
  * - Once a removal has been asked for, the source is not connected again (unless the removal
  *   fails).
  * - A connect that fails, or has not settled within the bound, is shown as an error on its column
- *   unless the source was stopped, connected again or removed meanwhile. The bound is per step,
+ *   unless the source was stopped, connected again or removed meanwhile, and {@link list} shows
+ *   it too until the source reports a status of its own or a later connect succeeds (a failed
+ *   stop is shown the same way). The bound is per step,
  *   so a reconnect can take three of them (90 s) before it is given up on: waiting for a stalled
  *   earlier connect, then for the stop, then for its own connect.
  */
@@ -91,6 +93,11 @@ export class SourceManager {
   readonly #lifecycleSeq = new WeakMap<ChatSource, number>()
   /** Sources whose removal has been asked for and has not failed: never connected again. */
   readonly #removing = new WeakSet<ChatSource>()
+  /**
+   * Per source, the lifecycle failure last shown on its column, until the source reports a status
+   * of its own or a later connect succeeds. {@link list} shows it in place of the source's status.
+   */
+  readonly #failures = new WeakMap<ChatSource, SourceStatus>()
   readonly #onEvent: (event: ChatEvent) => void
   readonly #onDuplicate: (channelId: string) => void
   readonly #onScopeReleased: (scope: EmoteScope) => void
@@ -129,6 +136,7 @@ export class SourceManager {
       this.#onEvent({ kind: 'replace', channelId: source.id, message })
     }
     const onStatus = (status: SourceStatus): void => {
+      this.#failures.delete(source)
       this.#onEvent({ kind: 'status', channelId: source.id, status })
       this.#reportIdentityIfResolved(source)
     }
@@ -207,15 +215,22 @@ export class SourceManager {
    * Connect `source` and wait for it, at most {@link LIFECYCLE_BOUND_MS}. Never rejects: a
    * failure (also one that arrives after the bound) and reaching the bound are each shown on the
    * column if this connect is still the source's latest lifecycle step. A connect that comes up
-   * after the bound replaces the error with the source's own status.
+   * after the bound, or after an earlier failure, replaces the error with the source's own status.
    */
   async #connect(source: ChatSource, fallbackMessage: string): Promise<void> {
     const seq = this.#nextLifecycle(source)
-    const connecting = (async () => source.connect())().catch((error: unknown) => {
-      if (this.#lifecycleSeq.get(source) === seq) {
-        this.#reportFailure(source, error, fallbackMessage)
+    const connecting = (async () => source.connect())().then(
+      () => {
+        if (this.#lifecycleSeq.get(source) === seq) {
+          this.#clearFailure(source)
+        }
+      },
+      (error: unknown) => {
+        if (this.#lifecycleSeq.get(source) === seq) {
+          this.#reportFailure(source, error, fallbackMessage)
+        }
       }
-    })
+    )
     const outcome = await within(connecting, LIFECYCLE_BOUND_MS)
     if (outcome.kind === 'timed-out' && this.#lifecycleSeq.get(source) === seq) {
       this.#reportFailure(source, new Error('Connecting timed out'), fallbackMessage)
@@ -254,14 +269,20 @@ export class SourceManager {
     if (this.#sources.get(source.id) !== source) {
       return
     }
-    this.#onEvent({
-      kind: 'status',
-      channelId: source.id,
-      status: {
-        state: 'error',
-        message: error instanceof Error ? error.message : fallbackMessage
-      }
-    })
+    const status: SourceStatus = {
+      state: 'error',
+      message: error instanceof Error ? error.message : fallbackMessage
+    }
+    this.#failures.set(source, status)
+    this.#onEvent({ kind: 'status', channelId: source.id, status })
+  }
+
+  /** Replace a failure shown on the source's column with the source's own status. */
+  #clearFailure(source: ChatSource): void {
+    if (!this.#failures.delete(source) || this.#sources.get(source.id) !== source) {
+      return
+    }
+    this.#onEvent({ kind: 'status', channelId: source.id, status: source.status() })
   }
 
   list(): ChannelInfo[] {
@@ -270,7 +291,7 @@ export class SourceManager {
         id: source.id,
         platform: source.platform,
         label: this.#labels.get(source.id) ?? source.id,
-        status: source.status(),
+        status: this.#failures.get(source) ?? source.status(),
         streamerKey: source.streamerKey?.() ?? legacyStreamerKey(source.id)
       }
       const restriction = source.sendRestriction?.()

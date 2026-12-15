@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EmoteScope, SourceManager } from '@main/SourceManager'
 import { BaseChatSource, type UnattendedBanResult } from '@main/sources/ChatSource'
-import type { ChatEvent, ChatMessage, Platform } from '@shared/model'
+import type { ChatEvent, ChatMessage, Platform, SourceStatus } from '@shared/model'
 
 class FakeSource extends BaseChatSource {
   readonly platform: Platform = 'twitch'
@@ -751,6 +751,10 @@ describe('SourceManager source lifecycles', () => {
       return new Promise((resolve, reject) => this.disconnectGates.push({ resolve, reject }))
     }
     async send(): Promise<void> {}
+    /** Test hook: the source reports a status of its own, as a real one does while connecting. */
+    report(status: SourceStatus): void {
+      this.setStatus(status)
+    }
     count(call: 'connect' | 'disconnect'): number {
       return this.calls.filter((entry) => entry === call).length
     }
@@ -985,6 +989,63 @@ describe('SourceManager source lifecycles', () => {
       [source.id, 'Connecting timed out'],
       [source.id, 'gave up late']
     ])
+  })
+
+  it('replaces the timeout with the source’s own status when the connect comes up late', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager, events } = await managerWith(source)
+
+    void manager.reconnectAll()
+    await settle()
+    source.report({ state: 'live' }) // chat flows while connect() is still out
+    await vi.advanceTimersByTimeAsync(BOUND_MS)
+    expect(errorsOf(events)).toEqual([[source.id, 'Connecting timed out']])
+
+    events.length = 0
+    source.connectGates[1]?.resolve()
+    await settle()
+
+    expect(events).toEqual([{ kind: 'status', channelId: source.id, status: { state: 'live' } }])
+    expect(manager.list()[0]?.status).toEqual({ state: 'live' })
+  })
+
+  it('lists a connect that has not settled within the bound as timed out', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+
+    void manager.reconnectAll()
+    await settle()
+    source.report({ state: 'live' })
+    await vi.advanceTimersByTimeAsync(BOUND_MS)
+
+    expect(manager.list()[0]?.status).toEqual({ state: 'error', message: 'Connecting timed out' })
+  })
+
+  it('keeps a failed connect in the channel list until the source reports again', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+
+    void manager.reconnectAll()
+    await settle()
+    expect(source.count('connect')).toBe(2)
+    source.connectGates[1]?.reject(new Error('reconnect boom'))
+    await settle()
+    expect(manager.list()[0]?.status).toEqual({ state: 'error', message: 'reconnect boom' })
+
+    source.report({ state: 'connecting' })
+    expect(manager.list()[0]?.status).toEqual({ state: 'connecting' })
+  })
+
+  it('keeps a failed stop in the channel list', async () => {
+    const source = new GatedSource('youtube:aaaaaaaaaaa')
+    const { manager } = await managerWith(source)
+    source.holdDisconnects = true
+
+    void manager.reconnectAll()
+    source.disconnectGates[0]?.reject(new Error('socket stuck'))
+    await settle()
+
+    expect(manager.list()[0]?.status).toEqual({ state: 'error', message: 'socket stuck' })
   })
 
   it('shows no timeout for a connect that was stopped before the bound', async () => {

@@ -252,7 +252,10 @@ export function emoteLines(message: ChatMessage, known: Map<string, string>): Lo
   return out
 }
 
-/** A moderation removal, at the time it was observed. */
+/**
+ * A moderation removal at `at`: the platform's time for it when it sent one, else the time it was
+ * observed here.
+ */
 export function clearLine(target: ClearTarget, at: number): Record<string, unknown> {
   if (target.messageId !== undefined) {
     return { t: at, k: 'del', id: target.messageId }

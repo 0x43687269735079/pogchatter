@@ -10,8 +10,10 @@
  *   kept as a real example of an action type that must be skipped and counted, never thrown on).
  *
  * Sanitization: tracking params replaced with placeholders, opaque continuation tokens replaced
- * with placeholders, all non-consumed renderer bodies trimmed. Message ids, author handles/channel
- * ids and chat text are public chat data and kept verbatim.
+ * with placeholders, all non-consumed renderer bodies trimmed. The video id, topic and object id,
+ * message ids, author handle and channel id are synthetic values in the real formats: each
+ * message id keeps the real envelope and its embedded send time, the object id is still the
+ * base64 of the topic, and the topic still names the video. Chat text is made up, same shape.
  */
 export const liveChatBootstrap2 = {
   continuationContents: {
@@ -21,8 +23,8 @@ export const liveChatBootstrap2 = {
           invalidationContinuationData: {
             invalidationId: {
               objectSource: 1056,
-              objectId: 'Y2hhdH5FV3JYMjUwWmhrbw==',
-              topic: 'chat~EWrX250Zhko',
+              objectId: 'Y2hhdH5zeW50aFZpZDAwQQ==',
+              topic: 'chat~synthVid00A',
               subscribeToGcmTopics: true,
               protoCreationTimestampMs: '1780277026544'
             },
@@ -42,22 +44,22 @@ export const liveChatBootstrap2 = {
           addChatItemAction: {
             item: {
               liveChatTextMessageRenderer: {
-                message: { runs: [{ text: "I don't remember that" }] },
-                authorName: { simpleText: '@twwaq' },
-                id: 'ChwKGkNNbVZzN2p2NUpRREZXNVBxd0lkV1JNbzlB',
+                message: { runs: [{ text: "I can't believe this" }] },
+                authorName: { simpleText: '@synth01' },
+                id: 'ChwKGkNNbVZzN2p2NUpRREZWTlpUakVkVFZOSE1R',
                 timestampUsec: '1780276678943725',
-                authorExternalChannelId: 'UCgm9Nfocs9_tcPYeJ7xdqTA'
+                authorExternalChannelId: 'UCsynthAuthor0000000001A'
               }
             }
           }
         },
         {
           clickTrackingParams: 'click-tracking-2',
-          removeChatItemAction: { targetItemId: 'ChwKGkNJM3h3cWJ2NUpRREZmSGVQd1FkcVZBSjVB' }
+          removeChatItemAction: { targetItemId: 'ChwKGkNJM3h3cWJ2NUpRREZWTlpUaklkVFZOSE1n' }
         },
         {
           clickTrackingParams: 'click-tracking-2',
-          removeChatItemAction: { targetItemId: 'ChwKGkNKcWY5S0R2NUpRREZXcnRQd1FkNTlBQS1n' }
+          removeChatItemAction: { targetItemId: 'ChwKGkNKcWY5S0R2NUpRREZWTlpUak1kVFZOSE13' }
         }
       ],
       header: {

@@ -4,7 +4,7 @@ import { matchesPattern, messageText } from '@renderer/match'
 /**
  * Whether the built-in flagged-messages panel is shown: always when the owner asked for it at
  * launch, otherwise only once there's something to review — a watchlist term is configured, or a
- * held-for-review message has been seen this session.
+ * held-for-review message or an author flagged by an account-age rule has been seen this session.
  */
 export function flaggedViewVisible(state: {
   alwaysShow: boolean

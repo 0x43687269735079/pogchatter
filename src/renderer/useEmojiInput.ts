@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type RefObject, useCallback, useEffect, useRef, useState } from 'react'
-import type { ChannelEmote } from '@shared/model'
+import type { ChannelEmote, ColumnEmotes, EmoteLink, HiddenSevenTvSet } from '@shared/model'
+import { linkedKeys } from '@shared/emoteLinks'
 import {
   type EmojiCatalog,
   type Suggestion,
@@ -22,13 +23,22 @@ const MIN_MENTION_QUERY = 1
 const MAX_SUGGESTIONS = 10
 /** Stable default, so a caller without chatters doesn't re-create `refresh` every render. */
 const NO_CHATTERS: readonly Chatter[] = []
+/** The settings that change which emotes main lists for a column. */
+interface ResolutionInputs {
+  hiddenSevenTvSets: readonly HiddenSevenTvSet[]
+  emoteLinks: readonly EmoteLink[]
+}
+/** Stable default, so a caller that passes no inputs doesn't re-fetch on every render. */
+const NO_RESOLUTION_INPUTS: ResolutionInputs = { hiddenSevenTvSets: [], emoteLinks: [] }
+/** What a column has until its first `getEmotes` answer arrives. */
+const NO_COLUMN_EMOTES: ColumnEmotes = { sources: [], emotes: [] }
 
 /** One autocomplete row: an emoji, an emote, or a chatter to mention. */
 export type ComposerSuggestion = Suggestion | UserSuggestion
 
 export interface EmojiInput {
   catalog: EmojiCatalog | undefined
-  emotes: ChannelEmote[]
+  columnEmotes: ColumnEmotes
   open: boolean
   suggestions: ComposerSuggestion[]
   activeIndex: number
@@ -67,6 +77,21 @@ export function autocompleteAction(
     default:
       return undefined
   }
+}
+
+/**
+ * The sources hidden in `channel` and the channels manually linked with it, in one string that is
+ * the same for the same entries in any order. A column whose channel is not known yet has neither.
+ */
+function resolutionKey(inputs: ResolutionInputs, channel: string | undefined): string {
+  if (channel === undefined) {
+    return ''
+  }
+  const sources = inputs.hiddenSevenTvSets
+    .filter((entry) => entry.channel === channel)
+    .map((entry) => entry.source)
+  const linked = linkedKeys(inputs.emoteLinks, channel)
+  return JSON.stringify([sources.toSorted(), linked.toSorted()])
 }
 
 /** What the composer can complete from. */
@@ -108,15 +133,20 @@ function suggestionsAt(
  *   inputRef: The composer element.
  *   setDraft: Writes the controlled draft.
  *   chatters: Recent chatters offered after `@` (see `recentChatters`); empty disables mentions.
+ *   resolutionInputs: The settings' hidden 7TV sets and manual emote links; the column's emotes
+ *     are fetched again when the hidden entries for the column's own channel, or the links
+ *     holding it, change, since main's answer follows those.
  */
 export function useEmojiInput(
   channelId: string,
   inputRef: RefObject<HTMLInputElement | HTMLTextAreaElement | null>,
   setDraft: (value: string) => void,
-  chatters: readonly Chatter[] = NO_CHATTERS
+  chatters: readonly Chatter[] = NO_CHATTERS,
+  resolutionInputs: ResolutionInputs = NO_RESOLUTION_INPUTS
 ): EmojiInput {
+  const { hiddenSevenTvSets, emoteLinks } = resolutionInputs
   const [catalog, setCatalog] = useState<EmojiCatalog | undefined>(undefined)
-  const [emotes, setEmotes] = useState<ChannelEmote[]>([])
+  const [columnEmotes, setColumnEmotes] = useState<ColumnEmotes>(NO_COLUMN_EMOTES)
   const [open, setOpen] = useState(false)
   const [suggestions, setSuggestions] = useState<ComposerSuggestion[]>([])
   const [activeIndex, setActiveIndex] = useState(0)
@@ -140,13 +170,13 @@ export function useEmojiInput(
   }, [])
 
   // Custom emotes (esp. Twitch native channel emotes) finish loading on the main side a few
-  // seconds after a column connects, so re-pull them on demand (mount, picker open, focus)
-  // rather than only once at mount.
+  // seconds after a column connects, so re-pull them on demand (mount, picker open, focus, a 7TV
+  // set hidden or shown, a link made or removed) rather than only once at mount.
   const refreshEmotes = useCallback(() => {
     void window.chat
       .getEmotes(channelId)
-      .then((list) => {
-        setEmotes(list)
+      .then((answer) => {
+        setColumnEmotes(answer)
         // A late-loading catalog may now serve an emote whose image failed earlier; nudge any
         // broken emote images in older messages to re-attempt so they refresh instead of staying broken.
         emoteRetryBus.signalRefresh()
@@ -159,6 +189,20 @@ export function useEmojiInput(
   useEffect(() => {
     refreshEmotes()
   }, [refreshEmotes])
+
+  // Main leaves out only the sets hidden in the column's own channel, and adds only the channels
+  // linked with it, so only a change to those entries changes its answer. A settings patch is
+  // sent before this effect runs, so the fetch reads the saved lists.
+  const channel = columnEmotes.channel
+  const lastInputsRef = useRef<ResolutionInputs>({ hiddenSevenTvSets, emoteLinks })
+  useEffect(() => {
+    const previous = resolutionKey(lastInputsRef.current, channel)
+    const current: ResolutionInputs = { hiddenSevenTvSets, emoteLinks }
+    lastInputsRef.current = current
+    if (resolutionKey(current, channel) !== previous) {
+      refreshEmotes()
+    }
+  }, [refreshEmotes, hiddenSevenTvSets, emoteLinks, channel])
 
   // Restore focus + caret after a programmatic value change (selection/insertion).
   useEffect(() => {
@@ -185,7 +229,11 @@ export function useEmojiInput(
       return
     }
     const caret = el.selectionStart ?? el.value.length
-    const found = suggestionsAt(el.value, caret, { emotes, catalog, chatters })
+    const found = suggestionsAt(el.value, caret, {
+      emotes: columnEmotes.emotes,
+      catalog,
+      chatters
+    })
     if (found === undefined) {
       setOpen(false)
       tokenRef.current = undefined
@@ -195,7 +243,7 @@ export function useEmojiInput(
     setSuggestions(found.list)
     setActiveIndex(0)
     setOpen(found.list.length > 0)
-  }, [catalog, emotes, chatters, inputRef])
+  }, [catalog, columnEmotes, chatters, inputRef])
 
   const choose = useCallback(
     (index: number) => {
@@ -255,7 +303,7 @@ export function useEmojiInput(
 
   return {
     catalog,
-    emotes,
+    columnEmotes,
     open,
     suggestions,
     activeIndex,

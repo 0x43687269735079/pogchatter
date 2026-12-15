@@ -1,7 +1,13 @@
 import type { Innertube } from 'youtubei.js'
 import type { ChatMessage, ClearTarget } from '@shared/model'
+import { devFlag } from '@main/debugLog'
 import { isAuthError } from '@main/sources/youtube/authError'
-import { normalizeAction, unknownActionKeys, type RawAction } from '@main/sources/youtube/normalize'
+import {
+  normalizeAction,
+  platformUsec,
+  unknownActionKeys,
+  type RawAction
+} from '@main/sources/youtube/normalize'
 import { captureUnknownAction } from '@main/sources/youtube/unknownCapture'
 
 const MIN_TIMEOUT_MS = 1000
@@ -72,9 +78,17 @@ const BROKEN_THRESHOLD = 10
 // unknown-free action-bearing polls. Quiet polls (no actions) advance neither streak.
 const DEGRADED_POLLS = 3
 const DEGRADED_UNKNOWN_SHARE = 0.25
-// Dev diagnostic (POGCHATTER_YT_SIGNALER_DEBUG): log the continuation mode and the Top→Live switch
-// once, to tell whether the poll is in push-capable "invalidation" mode or plain timed polling.
-const SIGNALER_DEBUG = process.env['POGCHATTER_YT_SIGNALER_DEBUG'] === '1'
+// How many passed-on message ids a reader remembers (oldest forgotten first) to drop the repeats a
+// reload answer carries. A reload repeats only the chat's recent lines, far fewer than this.
+const DISPATCHED_IDS_MAX = 20_000
+/**
+ * Dev diagnostic (`POGCHATTER_YT_SIGNALER_DEBUG=1`, dev builds only): log the continuation mode and
+ * the Top→Live switch once, to tell whether the poll is in push-capable "invalidation" mode or
+ * plain timed polling.
+ */
+function signalerDebug(): boolean {
+  return devFlag('POGCHATTER_YT_SIGNALER_DEBUG')
+}
 
 interface ContinuationData {
   continuation?: string
@@ -138,6 +152,57 @@ function asReloadContinuation(record: Record<string, unknown>): string | undefin
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object'
 }
+
+/**
+ * Every send time YouTube put on a chat item (`timestampUsec`, epoch microseconds): its renderer's
+ * own and, for a message held for review, the wrapped item's. Empty when the item carries none —
+ * the normalizer substitutes the local clock then, which must not decide whether a line is history.
+ */
+function itemTimes(item: unknown): number[] {
+  if (!isRecord(item)) {
+    return []
+  }
+  const times: number[] = []
+  for (const renderer of Object.values(item)) {
+    if (!isRecord(renderer)) {
+      continue
+    }
+    const usec = platformUsec(renderer['timestampUsec'])
+    if (usec !== undefined) {
+      times.push(usec)
+    }
+    times.push(...itemTimes(renderer['autoModeratedItem']))
+  }
+  return times
+}
+
+/** The send times on the item an action adds, or on the item it puts in place of another. */
+function actionTimes(action: RawAction): number[] {
+  return itemTimes(action.addChatItemAction?.item ?? action.replaceChatItemAction?.replacementItem)
+}
+
+/** The continuation to ask next, and whether YouTube offered it as a reload of the chat. */
+function nextContinuation(
+  cont: RawContinuation | undefined
+): { data: ContinuationData; reload: boolean } | undefined {
+  const delta = cont?.invalidationContinuationData ?? cont?.timedContinuationData
+  if (delta !== undefined) {
+    return { data: delta, reload: false }
+  }
+  const reload = cont?.reloadContinuationData
+  return reload === undefined ? undefined : { data: reload, reload: true }
+}
+
+/**
+ * What the answer to the reader's current continuation holds:
+ * - `opening`: the chat's recent lines as of connecting (the page snapshot, or the first poll's
+ *   answer) — all history;
+ * - `reload`: the recent lines again (after a view switch, or a reload continuation mid-session) —
+ *   lines this reader already passed on are dropped, and only a line YouTube timestamps after the
+ *   newest opening line is live;
+ * - `delta`: new lines only — all live.
+ */
+type AnswerMode = 'opening' | 'reload' | 'delta'
 
 /** Depth-first search for the first object node satisfying `match`. */
 function findNode(
@@ -211,15 +276,35 @@ export interface LiveChatHandlers {
  * When a {@link YouTubeSignaler} is attached (via {@link setSignalDriven}/{@link nudge}), the push
  * drives latency instead: each signal triggers an immediate poll and the timer relaxes to a slow
  * {@link SAFETY_NET_MS} backstop, falling back to adaptive polling if the signaler drops.
+ *
+ * The client is asked from `getActions` for every poll, never kept: the owner hands out the
+ * current client of the login this reader was opened under, so a refreshed session is used from
+ * the next poll on. While it returns undefined (that login is over) nothing is sent and the poll
+ * counts as failed.
  */
 export class LiveChatReader {
-  readonly #actions: Innertube['actions']
+  readonly #getActions: () => Innertube['actions'] | undefined
   readonly #sourceId: string
   readonly #endpoint: string
   readonly #isReplay: boolean
   readonly #handlers: LiveChatHandlers
   #continuation: string | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
+  /**
+   * What the answer to {@link #continuation} holds (see {@link AnswerMode}). It belongs to the
+   * continuation, not to one dispatch: asking the same continuation again (after a failure, or
+   * because YouTube handed it back) keeps the mode. A replay reader's lines are all history
+   * whatever the mode.
+   */
+  #mode: AnswerMode = 'opening'
+  /**
+   * The newest send time YouTube put on any opening item (`timestampUsec`): in a reload, only a
+   * line timestamped after it is live. Undefined while no opening item carried a time — every
+   * reload line is history then. Only YouTube's item times set it, never the local clock.
+   */
+  #fenceUsec: number | undefined
+  /** Ids of messages passed on, to drop their repeats from a reload (see DISPATCHED_IDS_MAX). */
+  readonly #dispatchedIds = new Set<string>()
   #running = false
   #failures = 0
   /** Consecutive 200 responses with no readable continuation (see {@link END_CONFIRM_POLLS}). */
@@ -265,13 +350,13 @@ export class LiveChatReader {
   #degraded = false
 
   constructor(
-    actions: Innertube['actions'],
+    getActions: () => Innertube['actions'] | undefined,
     sourceId: string,
     continuation: string,
     isReplay: boolean,
     handlers: LiveChatHandlers
   ) {
-    this.#actions = actions
+    this.#getActions = getActions
     this.#sourceId = sourceId
     this.#continuation = continuation
     this.#isReplay = isReplay
@@ -378,8 +463,12 @@ export class LiveChatReader {
       if (publishUsec !== undefined) {
         payload['invalidationPayloadLastPublishAtUsec'] = publishUsec
       }
+      const actions = this.#getActions()
+      if (actions === undefined) {
+        throw new Error('no client for the login this reader was opened under')
+      }
       const response = await withTimeout(
-        this.#actions.execute(this.#endpoint, payload),
+        actions.execute(this.#endpoint, payload),
         POLL_TIMEOUT_CEILING_MS
       )
       // stop() may have run while the request was in flight — don't dispatch or reschedule.
@@ -440,11 +529,13 @@ export class LiveChatReader {
     // review queue) when the page offered it, else the unfiltered "Live chat" view (getInfo's
     // continuation defaults to filtered "Top chat"). Either way, surface the snapshot's actions first
     // — it already carries the chat's pending state, and the reload we switch to is not guaranteed to
-    // replay it; the renderer dedups by id, so any overlap is absorbed.
+    // replay it; where it does, the reader drops the reload's repeats of what it passed on here.
     const switchTo = this.#initialSwitchContinuation(live)
     if (switchTo !== undefined) {
       const snapshot = live.actions ?? []
       this.#dispatch(snapshot)
+      // The reload on the new continuation holds the recent messages again.
+      this.#mode = 'reload'
       this.#unreadable = 0
       this.#switchedToLive = true
       this.#continuation = switchTo.continuation
@@ -454,20 +545,89 @@ export class LiveChatReader {
     const hadMessages = this.#dispatch(live.actions ?? []) > 0
     const cont = live.continuations?.[0]
     this.#logMode(cont)
-    const next =
-      cont?.invalidationContinuationData ??
-      cont?.timedContinuationData ??
-      cont?.reloadContinuationData
-    if (next?.continuation === undefined) {
+    const next = nextContinuation(cont)
+    if (next?.data.continuation === undefined) {
       return this.#confirmEnd() ? undefined : this.#registerFailure()
     }
     this.#unreadable = 0
-    this.#continuation = next.continuation
+    this.#advanceTo(next.data.continuation, next.reload)
     if (this.#failures > 0) {
       this.#failures = 0
       this.#handlers.onResume?.()
     }
-    return this.#nextInterval(next.timeoutMs, hadMessages, wasNudged)
+    return this.#nextInterval(next.data.timeoutMs, hadMessages, wasNudged)
+  }
+
+  /**
+   * Ask `continuation` next. The same continuation handed back holds what it held before, so the
+   * mode stays. A different one holds the recent lines again if YouTube offered it as a reload,
+   * else only new lines.
+   */
+  #advanceTo(continuation: string, reload: boolean): void {
+    if (continuation !== this.#continuation) {
+      this.#mode = reload ? 'reload' : 'delta'
+    }
+    this.#continuation = continuation
+  }
+
+  /**
+   * Whether an item with these send times, normalized to `message`, is history in the answer to
+   * the current continuation. In a reload a line is live only if YouTube timestamps all of it after
+   * the opening fence and the message's own time is YouTube's; equal to the fence stays history.
+   */
+  #isHistory(times: number[], message: ChatMessage): boolean {
+    if (this.#isReplay || this.#mode === 'opening') {
+      return true
+    }
+    if (this.#mode === 'delta') {
+      return false
+    }
+    if (this.#fenceUsec === undefined || message.platformTimestamp !== true) {
+      return true
+    }
+    // An empty list has no minimum (Infinity), so say outright that an untimed item is history.
+    return times.length === 0 || Math.min(...times) <= this.#fenceUsec
+  }
+
+  /** In the opening answer, move the fence up to the newest of these send times. */
+  #raiseFence(times: number[]): void {
+    if (this.#mode !== 'opening') {
+      return
+    }
+    for (const usec of times) {
+      if (this.#fenceUsec === undefined || usec > this.#fenceUsec) {
+        this.#fenceUsec = usec
+      }
+    }
+  }
+
+  /**
+   * The messages of one action to pass on: all of them, except that a reload's repeats of messages
+   * this reader already passed on are dropped. Remembers the ids it lets through.
+   */
+  #unseen(messages: ChatMessage[]): ChatMessage[] {
+    const fresh: ChatMessage[] = []
+    for (const message of messages) {
+      if (this.#mode === 'reload' && this.#dispatchedIds.has(message.id)) {
+        continue
+      }
+      this.#rememberDispatched(message.id)
+      fresh.push(message)
+    }
+    return fresh
+  }
+
+  #rememberDispatched(id: string): void {
+    if (this.#dispatchedIds.has(id)) {
+      return
+    }
+    this.#dispatchedIds.add(id)
+    if (this.#dispatchedIds.size > DISPATCHED_IDS_MAX) {
+      const oldest = this.#dispatchedIds.values().next()
+      if (oldest.done !== true) {
+        this.#dispatchedIds.delete(oldest.value)
+      }
+    }
   }
 
   /**
@@ -508,7 +668,7 @@ export class LiveChatReader {
 
   /** Dev diagnostic: log the continuation mode + invalidation topic once (signaler investigation). */
   #logMode(cont: RawContinuation | undefined): void {
-    if (!SIGNALER_DEBUG || this.#loggedMode || cont === undefined) {
+    if (this.#loggedMode || cont === undefined || !signalerDebug()) {
       return
     }
     this.#loggedMode = true
@@ -566,7 +726,7 @@ export class LiveChatReader {
       return
     }
     this.#pushBehind = behind
-    if (SIGNALER_DEBUG) {
+    if (signalerDebug()) {
       const time = new Date().toISOString().slice(11, 23)
       const msg = behind
         ? 'push fell behind (backstop found messages) — polling fast until signals resume'
@@ -610,7 +770,7 @@ export class LiveChatReader {
   }
 
   #logSwitch(snapshotActions: number, kind: string): void {
-    if (!SIGNALER_DEBUG) {
+    if (!signalerDebug()) {
       return
     }
     const time = new Date().toISOString().slice(11, 23)
@@ -626,7 +786,11 @@ export class LiveChatReader {
     return ceiling / 2 + Math.random() * (ceiling / 2)
   }
 
-  /** Normalize and emit the batch; returns the number of chat messages produced. */
+  /**
+   * Normalize and hand on one response's actions; returns how many messages it passed on. Messages
+   * and replacements that are history in this answer (see {@link #isHistory}) are marked
+   * `snapshot`: sent before this reader connected, they must never be auto-moderated or alerted on.
+   */
   #dispatch(actions: RawAction[]): number {
     const messages: ChatMessage[] = []
     const replacements: ChatMessage[] = []
@@ -642,7 +806,15 @@ export class LiveChatReader {
         batchUnknown += 1
       }
       const result = normalizeAction(this.#sourceId, action)
-      messages.push(...result.messages)
+      const times = actionTimes(action)
+      this.#raiseFence(times)
+      const fresh = this.#unseen(result.messages)
+      for (const message of [...fresh, ...result.replacements]) {
+        if (this.#isHistory(times, message)) {
+          message.snapshot = true
+        }
+      }
+      messages.push(...fresh)
       replacements.push(...result.replacements)
       clears.push(...result.clears)
     }

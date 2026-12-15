@@ -4,12 +4,14 @@ import type {
   AppSettings,
   AuthState,
   BanRule,
-  ChannelEmote,
+  ChannelChangeResult,
   ChannelInfo,
   ChatAction,
   ChatApi,
   ChatEvent,
   ChatMessage,
+  ColumnEmotes,
+  EmoteLinkMenu,
   ModerationExport,
   ModerationImport,
   ModerationRule,
@@ -18,14 +20,16 @@ import type {
   RawLogStatus,
   SendReply,
   SendResult,
+  SettingsSaveResult,
   TwitchLoginPrompt,
   UserModerationActivity,
+  UserNotesLoad,
   UserProfile,
   WindowControlsApi
 } from '@shared/model'
 import type { DonationsSnapshot } from '@shared/donations'
 import type { ChatterStatsResult } from '@shared/chatterStats'
-import type { UserHistoryProgress, UserHistoryResult } from '@shared/userHistory'
+import type { UserHistoryProgress, UserHistoryResult, UserHistoryScope } from '@shared/userHistory'
 import { createEventBuffer } from '@preload/eventBuffer'
 
 // Listen from preload time, not first subscription: main starts pushing batches the moment its
@@ -40,8 +44,8 @@ const api: ChatApi = {
   onEvents(callback: (events: ChatEvent[]) => void): () => void {
     return eventBuffer.subscribe(callback)
   },
-  getBacklog(): Promise<ChatEvent[]> {
-    return ipcRenderer.invoke('chat:getBacklog') as Promise<ChatEvent[]>
+  requestBacklog(): Promise<void> {
+    return ipcRenderer.invoke('chat:requestBacklog') as Promise<void>
   },
   getDonations(): Promise<DonationsSnapshot> {
     return ipcRenderer.invoke('chat:getDonations') as Promise<DonationsSnapshot>
@@ -49,16 +53,35 @@ const api: ChatApi = {
   getChatterStats(channelId: string): Promise<ChatterStatsResult> {
     return ipcRenderer.invoke('chat:getChatterStats', channelId) as Promise<ChatterStatsResult>
   },
+  getUserNotes(): Promise<UserNotesLoad> {
+    return ipcRenderer.invoke('chat:getUserNotes') as Promise<UserNotesLoad>
+  },
+  setUserNote(
+    platform: Platform,
+    userId: string,
+    text: string,
+    handle?: string
+  ): Promise<SendResult> {
+    return ipcRenderer.invoke(
+      'chat:setUserNote',
+      platform,
+      userId,
+      text,
+      handle
+    ) as Promise<SendResult>
+  },
   searchUserHistory(
     platform: Platform,
     userId: string,
-    requestId: number
+    requestId: number,
+    scope: UserHistoryScope
   ): Promise<UserHistoryResult> {
     return ipcRenderer.invoke(
       'chat:searchUserHistory',
       platform,
       userId,
-      requestId
+      requestId,
+      scope
     ) as Promise<UserHistoryResult>
   },
   cancelUserHistory(): Promise<void> {
@@ -139,8 +162,11 @@ const api: ChatApi = {
   selectYouTubeChannel(channelId: string): Promise<SendResult> {
     return ipcRenderer.invoke('chat:selectYouTubeChannel', channelId) as Promise<SendResult>
   },
-  getEmotes(channelId: string): Promise<ChannelEmote[]> {
-    return ipcRenderer.invoke('chat:getEmotes', channelId) as Promise<ChannelEmote[]>
+  getEmotes(channelId: string): Promise<ColumnEmotes> {
+    return ipcRenderer.invoke('chat:getEmotes', channelId) as Promise<ColumnEmotes>
+  },
+  getEmoteLinkMenu(columnId: string): Promise<EmoteLinkMenu> {
+    return ipcRenderer.invoke('chat:getEmoteLinkMenu', columnId) as Promise<EmoteLinkMenu>
   },
   refreshEmotes(): Promise<void> {
     return ipcRenderer.invoke('chat:refreshEmotes') as Promise<void>
@@ -163,8 +189,8 @@ const api: ChatApi = {
       UserModerationActivity | undefined
     >
   },
-  addChannel(platform: Platform, target: string): Promise<SendResult> {
-    return ipcRenderer.invoke('chat:addChannel', platform, target) as Promise<SendResult>
+  addChannel(platform: Platform, target: string): Promise<ChannelChangeResult> {
+    return ipcRenderer.invoke('chat:addChannel', platform, target) as Promise<ChannelChangeResult>
   },
   addYouTubeStreams(target: string, originChannelId?: string): Promise<AddStreamsResult> {
     return ipcRenderer.invoke(
@@ -173,8 +199,8 @@ const api: ChatApi = {
       originChannelId
     ) as Promise<AddStreamsResult>
   },
-  removeChannel(channelId: string): Promise<void> {
-    return ipcRenderer.invoke('chat:removeChannel', channelId) as Promise<void>
+  removeChannel(channelId: string): Promise<ChannelChangeResult> {
+    return ipcRenderer.invoke('chat:removeChannel', channelId) as Promise<ChannelChangeResult>
   },
   defaultLogDirectory(): Promise<string> {
     return ipcRenderer.invoke('chat:defaultLogDir') as Promise<string>
@@ -200,8 +226,8 @@ const api: ChatApi = {
   getSettings(): Promise<AppSettings> {
     return ipcRenderer.invoke('chat:getSettings') as Promise<AppSettings>
   },
-  setSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-    return ipcRenderer.invoke('chat:setSettings', patch) as Promise<AppSettings>
+  setSettings(patch: Partial<AppSettings>): Promise<SettingsSaveResult> {
+    return ipcRenderer.invoke('chat:setSettings', patch) as Promise<SettingsSaveResult>
   },
   rawLogStatus(): Promise<RawLogStatus> {
     return ipcRenderer.invoke('chat:rawLogStatus') as Promise<RawLogStatus>

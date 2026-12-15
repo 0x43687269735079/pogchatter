@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSy
 import { join } from 'node:path'
 import type { ChatMessage } from '@shared/model'
 import type { ChatterStatsSummary, ChatterSummary } from '@shared/chatterStats'
+import { isYouTubeMembershipCard } from '@shared/identity'
 import { isYouTubeChannelId, isYouTubeVideoId } from '@main/sources/channelId'
 
 /** How long writes are batched: chat is fast, and the record survives a few lost seconds. */
@@ -92,8 +93,9 @@ export interface ChatterStatsDeps {
  * stored only as the latest label. "Present in a stream" means chatted at least once there:
  * YouTube publishes no viewer list.
  *
- * Counted: ordinary chat from an identified account. Not counted: system lines (memberships,
- * gifts), moderation notices, messages held for review, and anything without a `UC…` channel id.
+ * Counted: ordinary chat from an identified account. Not counted: system lines, membership and
+ * gift cards, moderation notices, messages held for review, and anything without a `UC…` channel
+ * id.
  * A paid message with text (a Super Chat) counts as a message.
  *
  * Writes are batched and atomic (tmp + rename); a stream idle for half an hour is written and
@@ -433,11 +435,12 @@ function setAside(path: string, reason: unknown): boolean {
   return true
 }
 
-/** Ordinary chat from an identified YouTube account. */
+/** Ordinary chat from an identified YouTube account: never a system line or a membership card. */
 function countable(message: ChatMessage): boolean {
   return (
     message.platform === 'youtube' &&
     message.system !== true &&
+    !isYouTubeMembershipCard(message) &&
     message.moderationNotice !== true &&
     message.held === undefined &&
     message.backlog !== true &&

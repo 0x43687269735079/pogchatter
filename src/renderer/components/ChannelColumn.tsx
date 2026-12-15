@@ -7,11 +7,22 @@ import {
   useRef,
   useState
 } from 'react'
-import type { ChannelInfo, ChatMessage, HeldActionHandler, SendReply } from '@shared/model'
+import type {
+  ChannelInfo,
+  ChatMessage,
+  EmoteLink,
+  EmoteProviderSettings,
+  Favourite,
+  HeldActionHandler,
+  HiddenSevenTvSet,
+  SendReply
+} from '@shared/model'
+import { canReplyToMessage } from '@shared/identity'
 import { CharCount } from '@renderer/components/CharCount'
 import { EmojiAutocomplete } from '@renderer/components/EmojiAutocomplete'
 import { EmojiPicker } from '@renderer/components/EmojiPicker'
 import { atName, plainText } from '@renderer/format'
+import { composerEnterAction, isHeldEnter } from '@renderer/heldEnter'
 import { MessageContextMenu } from '@renderer/components/MessageContextMenu'
 import { MessageRow } from '@renderer/components/MessageRow'
 import { StatusChip } from '@renderer/components/StatusChip'
@@ -36,6 +47,8 @@ interface ChannelColumnProps {
   canMoveRight: boolean
   onActivate: (channelId: string) => void
   onRemove: (channelId: string) => void
+  /** Show a warning that columns opened here couldn't be saved (kept until dismissed). */
+  onSaveWarning: (warning: string) => void
   onMove: (channelId: string, direction: -1 | 1) => void
   onResize: (channelId: string, width: number) => void
   /** Open the "User activity" view for a message's author. */
@@ -68,6 +81,18 @@ interface ChannelColumnProps {
   jumpTo?: JumpTarget | undefined
   /** Report a jump handled (by its `seq`), so the parent stops passing it. Stable. */
   onJumpHandled: (seq: number) => void
+  /** The settings' hidden 7TV sets, for every channel; its identity changes only when they do. */
+  hiddenSevenTvSets: readonly HiddenSevenTvSet[]
+  /** The settings' manual emote links, for every channel; its identity changes only when they do. */
+  emoteLinks: readonly EmoteLink[]
+  /** Hide a source's 7TV set in a channel, or show it again, through the settings. */
+  onToggleHiddenSevenTvSet: (entries: readonly HiddenSevenTvSet[]) => void
+  /** The settings' favourites, shared by every column's picker. */
+  favourites: readonly Favourite[]
+  /** Star an emote or emoji, or unstar it, through the settings. */
+  onToggleFavourite: (favourite: Favourite) => void
+  /** The settings' emote providers, for the picker's favourite snapshots. */
+  emoteProviders: EmoteProviderSettings
 }
 
 interface ContextMenuState {
@@ -88,6 +113,7 @@ export function ChannelColumn({
   canMoveRight,
   onActivate,
   onRemove,
+  onSaveWarning,
   onMove,
   onResize,
   onUserActivity,
@@ -101,7 +127,13 @@ export function ChannelColumn({
   onHeaderContextMenu,
   menuNote,
   jumpTo,
-  onJumpHandled
+  onJumpHandled,
+  hiddenSevenTvSets,
+  emoteLinks,
+  onToggleHiddenSevenTvSet,
+  favourites,
+  onToggleFavourite,
+  emoteProviders
 }: ChannelColumnProps): ReactElement {
   const sectionRef = useRef<HTMLElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -120,7 +152,10 @@ export function ChannelColumn({
   const [flashing, setFlashing] = useState(false)
   // Who can be @-mentioned: everyone seen chatting in this column's buffer, newest first.
   const chatters = useMemo(() => recentChatters(messages), [messages])
-  const emoji = useEmojiInput(channel.id, inputRef, setDraft, chatters)
+  const emoji = useEmojiInput(channel.id, inputRef, setDraft, chatters, {
+    hiddenSevenTvSets,
+    emoteLinks
+  })
 
   // On a YouTube channel/handle column (not a single video), offer one-click "add all of this
   // creator's live + waiting-room streams". The target is the id's suffix (@handle, UC… channel
@@ -138,6 +173,9 @@ export function ChannelColumn({
     const result = await window.chat.addYouTubeStreams(target, channel.id)
     setStreamsBusy(false)
     setStreamsNote(result.ok ? `added ${result.added}/${result.total} streams` : result.error)
+    if (result.ok && result.warning !== undefined) {
+      onSaveWarning(result.warning)
+    }
   }
 
   // Clear the transient streams-result note a few seconds after it appears.
@@ -268,6 +306,9 @@ export function ChannelColumn({
 
   function startReply(message: ChatMessage): void {
     setMenu(undefined)
+    if (!canReplyToMessage(message)) {
+      return
+    }
     // Replying to a message already in a thread opens the thread modal (with its own composer)
     // instead of the inline reply, so the reply lands in — and the user sees — the whole thread.
     // The picked message rides along as that composer's target, so the reply answers it rather
@@ -485,14 +526,28 @@ export function ChannelColumn({
         {pickerOpen ? (
           <EmojiPicker
             catalog={emoji.catalog}
-            emotes={emoji.emotes}
-            onPick={(insert) => {
-              emoji.insertText(insert)
-            }}
+            columnEmotes={emoji.columnEmotes}
+            favourites={favourites}
+            emoteProviders={emoteProviders}
+            onToggleFavourite={onToggleFavourite}
+            hiddenSetCount={hiddenSevenTvSets.length}
+            onToggleHiddenSet={onToggleHiddenSevenTvSet}
+            onPick={
+              canSend
+                ? (insert) => {
+                    emoji.insertText(insert)
+                  }
+                : undefined
+            }
             onClose={() => {
-              // An explicit close (✕ or Escape) hands focus back to the composer caret.
+              // An explicit close (✕ or Escape) hands focus back to the composer caret, or to the
+              // picker button when the composer is disabled and cannot take focus.
               setPickerOpen(false)
-              inputRef.current?.focus()
+              if (canSend) {
+                inputRef.current?.focus()
+              } else {
+                emoteButtonRef.current?.focus()
+              }
             }}
           />
         ) : null}
@@ -555,10 +610,14 @@ export function ChannelColumn({
               if (emoji.onKeyDown(event)) {
                 return
               }
-              // Enter sends; Shift+Enter inserts a newline (the textarea's default).
-              if (event.key === 'Enter' && !event.shiftKey) {
+              // Enter sends and a held Enter's repeats do nothing; Shift+Enter inserts a newline
+              // (the textarea's default).
+              const enter = composerEnterAction(event)
+              if (enter !== undefined) {
                 event.preventDefault()
-                void submit()
+                if (enter === 'send') {
+                  void submit()
+                }
                 return
               }
               // Escape layers: autocomplete first (above), then the open picker (picking
@@ -588,8 +647,13 @@ export function ChannelColumn({
             ref={emoteButtonRef}
             type="button"
             className="emo"
-            disabled={!canSend}
             aria-label="Emoji picker"
+            onKeyDown={(event) => {
+              // A held Enter that closed the picker lands here; its repeats must not reopen it.
+              if (isHeldEnter(event)) {
+                event.preventDefault()
+              }
+            }}
             onClick={() => {
               if (!pickerOpen) {
                 emoji.refreshEmotes()

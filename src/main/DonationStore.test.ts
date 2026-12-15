@@ -396,9 +396,14 @@ describe('DonationStore removal by clear target', () => {
 })
 
 describe('DonationStore membership dedup', () => {
-  const context = { streamerKey: 'mossflower', creatorId: 'UC_mossflower' }
+  const context = { streamerKey: 'mossflower', creatorId: 'UC_mossflower00000000000' }
+  // A channel id in YouTube's own format. The default used to be `member-1`, which no YouTube
+  // author carries: a stored author id that is neither a channel id nor a `name:` key is now read
+  // back as a bare name from an earlier build, so that fixture stopped matching itself after a
+  // restart. The cases below that pass their own `member-N` ids never reload.
+  const MEMBER_ID = 'UCmember0000000000000001'
 
-  function membership(id: string, timestamp = 1_000, memberId = 'member-1'): ChatMessage {
+  function membership(id: string, timestamp = 1_000, memberId = MEMBER_ID): ChatMessage {
     return {
       id,
       platform: 'youtube',
@@ -463,6 +468,71 @@ describe('DonationStore membership dedup', () => {
     after.record(membership('p1', 1_000), 'youtube:a', context)
     after.record(membership('p1-b', 1_500), 'youtube:b', context)
     expect(after.list().map((d) => d.id)).toEqual(['p1'])
+  })
+
+  it('recognises the echo of a purchase an earlier build stored under a bare name', () => {
+    // An author without a channel id used to be stored under the bare name; their lines now carry
+    // the `name:` key. The stored record is read back under that key, so the other room's copy is
+    // still an echo of it.
+    const stored = {
+      id: 'p1',
+      channelId: 'youtube:a',
+      platform: 'youtube',
+      kind: 'membership',
+      author: { id: 'Some Member', displayName: 'Some Member' },
+      timestamp: 1_000,
+      value: { unit: 'count', count: 1 },
+      text: '',
+      read: false,
+      streamerKey: 'mossflower',
+      creatorId: 'UC_mossflower00000000000',
+      headerText: 'Welcome!'
+    }
+    writeFileSync(file, JSON.stringify({ donations: [stored] }))
+    const after = store()
+    expect(after.list().map((d) => d.author.id)).toEqual(['name:Some Member'])
+    after.record(membership('p1-b', 1_500, 'name:Some Member'), 'youtube:b', context)
+    expect(after.list().map((d) => d.id)).toEqual(['p1'])
+  })
+
+  it('reads stored author ids back in today’s form, whatever order they are stored in', () => {
+    const record = (id: string, platform: string, authorId: unknown): unknown => ({
+      id,
+      channelId: platform === 'youtube' ? 'youtube:a' : 'twitch:somechannel',
+      platform,
+      kind: 'membership_gift',
+      author: { id: authorId, displayName: 'Someone' },
+      timestamp: 1_000,
+      value: { unit: 'count', count: 1 },
+      text: '',
+      read: false,
+      streamerKey: 'mossflower'
+    })
+    const donations = [
+      record('bare', 'youtube', 'Some Member'),
+      record('named', 'youtube', 'name:Some Member'),
+      record('account', 'youtube', MEMBER_ID),
+      record('empty', 'youtube', ''),
+      record('untyped', 'youtube', 42),
+      record('twitch-login', 'twitch', 'somelogin')
+    ]
+    const expected = {
+      bare: 'name:Some Member',
+      named: 'name:Some Member',
+      account: MEMBER_ID,
+      empty: '',
+      untyped: '',
+      'twitch-login': 'somelogin'
+    }
+    for (const order of [donations, donations.toReversed()]) {
+      writeFileSync(file, JSON.stringify({ donations: order }))
+      const loaded = Object.fromEntries(
+        store()
+          .list()
+          .map((d) => [d.id, d.author.id])
+      )
+      expect(loaded).toEqual(expected)
+    }
   })
 
   it('collects a genuine second purchase once the window has passed', () => {

@@ -4,18 +4,26 @@ import type { UserHistoryProgress, UserHistoryResult } from '@shared/userHistory
 
 type Found = UserHistoryResult & { ok: true }
 
-/** Where a user card's log search stands. */
+/** Which logs a card's search reads: the chat it opened from, or every chat of the platform. */
+export type HistoryScopeKind = 'channel' | 'all'
+
+/** Where a user card's log search stands; `scope` is the search's (shown, running or failed). */
 export type UserHistoryState =
   | { status: 'idle' }
-  /** `previous`: the last result, still shown while a reload runs. */
-  | { status: 'loading'; progress?: UserHistoryProgress; previous?: Found }
-  | { status: 'done'; result: Found }
-  | { status: 'error'; error: string }
+  /** `previous`: the last result of the same scope, still shown while a reload runs. */
+  | {
+      status: 'loading'
+      scope: HistoryScopeKind
+      progress?: UserHistoryProgress
+      previous?: Found
+    }
+  | { status: 'done'; scope: HistoryScopeKind; result: Found }
+  | { status: 'error'; scope: HistoryScopeKind; error: string }
 
 export interface UserHistory {
   state: UserHistoryState
-  /** Start (or restart) the search. */
-  load: () => void
+  /** Start (or restart) the search in a scope; a running one is replaced. */
+  load: (scope: HistoryScopeKind) => void
   /** Stop a running search; the card goes back to what it showed before. */
   cancel: () => void
 }
@@ -29,10 +37,12 @@ export function shownResult(state: UserHistoryState): Found | undefined {
 }
 
 /**
- * One account's logged history for the user card, fetched only on request (the search reads every
- * log file of the platform). A reload keeps the previous rows until the new ones arrive. A result
- * that arrives after the card moved on — cancelled, closed, or showing another account — is
- * ignored, and leaving cancels the search in flight.
+ * One account's logged history for the user card, fetched only on request: from the chat the card
+ * opened from (`'channel'`), or from every logged chat of the platform (`'all'`). A reload of the
+ * same scope keeps the previous rows until the new ones arrive; switching scope clears them, so
+ * rows from other chats are never shown as this chat's. A result that arrives after the card moved
+ * on — cancelled, closed, or showing another account — is ignored, and leaving cancels the search
+ * in flight.
  *
  * Each load picks its own request id and sends it with the search, so progress is matched to the
  * search exactly: progress still in flight from a cancelled search never shows under the new one.
@@ -41,8 +51,9 @@ export function shownResult(state: UserHistoryState): Found | undefined {
  * Args:
  *   platform: The account's platform.
  *   userId: The account id; a change starts over from idle.
+ *   channelId: The column the card opened from (the `'channel'` scope); a change starts over.
  */
-export function useUserHistory(platform: Platform, userId: string): UserHistory {
+export function useUserHistory(platform: Platform, userId: string, channelId: string): UserHistory {
   const [state, setState] = useState<UserHistoryState>({ status: 'idle' })
   // Bumped on every load, cancel and account change: only the latest load may settle the state.
   const attemptRef = useRef(0)
@@ -65,31 +76,37 @@ export function useUserHistory(platform: Platform, userId: string): UserHistory 
     }
   }, [])
 
-  const load = useCallback((): void => {
-    attemptRef.current += 1
-    const attempt = attemptRef.current
-    loadingRef.current = true
-    requestIdRef.current += 1
-    setState((prev) => loadingFrom(prev))
-    void window.chat.searchUserHistory(platform, userId, requestIdRef.current).then(
-      (result) => {
-        settle(
-          attempt,
-          result.ok ? { status: 'done', result } : { status: 'error', error: result.error }
-        )
-      },
-      (error: unknown) => {
-        const text = error instanceof Error ? error.message : String(error)
-        settle(attempt, { status: 'error', error: text })
-      }
-    )
-  }, [platform, userId, settle])
+  const load = useCallback(
+    (scope: HistoryScopeKind): void => {
+      attemptRef.current += 1
+      const attempt = attemptRef.current
+      loadingRef.current = true
+      requestIdRef.current += 1
+      setState((prev) => loadingFrom(prev, scope))
+      const request = scope === 'all' ? { kind: 'all' as const } : { kind: scope, channelId }
+      void window.chat.searchUserHistory(platform, userId, requestIdRef.current, request).then(
+        (result) => {
+          settle(
+            attempt,
+            result.ok
+              ? { status: 'done', scope, result }
+              : { status: 'error', scope, error: result.error }
+          )
+        },
+        (error: unknown) => {
+          const text = error instanceof Error ? error.message : String(error)
+          settle(attempt, { status: 'error', scope, error: text })
+        }
+      )
+    },
+    [platform, userId, channelId, settle]
+  )
 
   const cancel = useCallback((): void => {
     stop()
     setState((prev) =>
       prev.status === 'loading' && prev.previous !== undefined
-        ? { status: 'done', result: prev.previous }
+        ? { status: 'done', scope: prev.scope, result: prev.previous }
         : { status: 'idle' }
     )
   }, [stop])
@@ -105,17 +122,19 @@ export function useUserHistory(platform: Platform, userId: string): UserHistory 
     []
   )
 
-  // Another account (or closing the card) abandons this one's search.
+  // Another account or chat (or closing the card) abandons this one's search.
   useEffect(() => {
     setState({ status: 'idle' })
     return stop
-  }, [platform, userId, stop])
+  }, [platform, userId, channelId, stop])
 
   return { state, load, cancel }
 }
 
-/** The loading state that replaces `prev`, keeping its result on screen. */
-function loadingFrom(prev: UserHistoryState): UserHistoryState {
-  const previous = shownResult(prev)
-  return previous === undefined ? { status: 'loading' } : { status: 'loading', previous }
+/** The loading state that replaces `prev`, keeping its result on screen when the scope is the same. */
+export function loadingFrom(prev: UserHistoryState, scope: HistoryScopeKind): UserHistoryState {
+  const previous = 'scope' in prev && prev.scope === scope ? shownResult(prev) : undefined
+  return previous === undefined
+    ? { status: 'loading', scope }
+    : { status: 'loading', scope, previous }
 }

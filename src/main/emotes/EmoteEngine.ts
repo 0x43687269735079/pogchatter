@@ -1,4 +1,10 @@
-import type { EmoteProviderSettings, Fragment, Platform } from '@shared/model'
+import type {
+  EmoteOrigin,
+  EmoteProviderSettings,
+  Fragment,
+  HiddenSevenTvSet,
+  Platform
+} from '@shared/model'
 import type { ResolvedEmote } from '@main/emotes/types'
 import {
   fetchSevenTvChannel,
@@ -19,11 +25,205 @@ type EmoteIndex = Map<string, ResolvedEmote>
 /** A loadable emote scope: the platform + channel id a third-party set loads under. */
 export type EmoteScope = { platform: Platform; channelId: string }
 
-/** What {@link EmoteEngine.onIndexChanged} reports: one channel scope, or the everywhere layer. */
-export type IndexChange = EmoteScope | 'shared'
+/**
+ * What {@link EmoteEngine.onIndexChanged} reports: one channel scope, or `'all'` when something
+ * every column resolves against changed.
+ */
+export type IndexChange = EmoteScope | 'all'
 
-interface ScopeTag {
-  scope: 'global' | 'channel' | 'library'
+/** 'user', 'global', or a scope key `platform:channelId`. */
+export type EmoteSourceKey = string
+
+/** What the engine reads about the open columns, each time it resolves one. */
+export interface ColumnInputs {
+  /** The scopes of the same streamer's other open columns; never `scope` itself. */
+  linkedScopes: (scope: EmoteScope) => readonly EmoteScope[]
+  /**
+   * The 7TV sets hidden per channel, as the settings hold them now; omitted, nothing is hidden.
+   * Each entry names the account whose set is hidden, by scope key.
+   */
+  hiddenSevenTvSets?: () => readonly HiddenSevenTvSet[]
+}
+
+/**
+ * What {@link EmoteEngine.list} returns for a column: its emotes, each code once and tagged with
+ * where it comes from, in the order chat resolves a word, and every source in the column's
+ * context, emotes or not: own, linked, account, global. A source's `hideKey` is the account scope
+ * key a hidden-set entry names to hide its 7TV set in this column: its own account. `global`, and
+ * every source of a column with no scope, has none. While its set is hidden, `showKeys` are the
+ * accounts whose entries hide it in this column, all of which showing it again removes: its own
+ * when stored, and every stored account among the column's sources that shares its set. They are
+ * sorted by code units, so every source of one hidden set carries the same list.
+ */
+export interface ColumnEmoteList {
+  emotes: Array<ResolvedEmote & { origin: EmoteOrigin; source: EmoteSourceKey }>
+  sources: Array<{
+    key: EmoteSourceKey
+    origin: EmoteOrigin
+    sevenTvHidden: boolean
+    hideKey?: string
+    showKeys?: string[]
+  }>
+}
+
+/**
+ * One scope's third-party emotes, its 7TV set apart from the rest, so a column that hides the set
+ * leaves out that index alone. Within a scope `sevenTv` outranks `others`.
+ */
+interface ScopeIndex {
+  sevenTv: EmoteIndex
+  /** BTTV over FFZ. */
+  others: EmoteIndex
+}
+
+/** One emote index as a column resolves it, tagged with the source it belongs to. */
+interface ColumnLayer {
+  index: EmoteIndex
+  origin: EmoteOrigin
+  source: EmoteSourceKey
+  /** Offered for composing, never matched in chat text: a YouTube channel's member emoji. */
+  listOnly?: true
+}
+
+/** The emote indexes one column resolves against, read when the view is built. */
+interface ColumnView {
+  /**
+   * Every index the column has, highest precedence first. This is the one place the order is
+   * written: `list` walks all of it, and a word is looked up in `lookupLayers`, which is this
+   * list without its list-only layers.
+   */
+  layers: ColumnLayer[]
+  lookupLayers: ColumnLayer[]
+  /** Every linked scope's key, loaded or not, ordered by scope key. */
+  linkedKeys: string[]
+  /** The sources whose 7TV set is left out of this column. */
+  hiddenSources: ReadonlySet<EmoteSourceKey>
+  /** The account a hidden-set entry names for each source that can be hidden in this column. */
+  hideKeys: ReadonlyMap<EmoteSourceKey, string>
+  /** For each hidden source, the stored accounts that hide it, sorted by code units. */
+  showKeys: ReadonlyMap<EmoteSourceKey, string[]>
+}
+
+/** A source of a column whose 7TV set can be hidden there. */
+interface HideableSource {
+  source: EmoteSourceKey
+  /** The scope key of the account the set belongs to, which is what a hidden-set entry names. */
+  account: string
+  /**
+   * The 7TV set last fetched for the account, through this source or else through another of the
+   * column's sources for the same account; undefined before a load, or when it has none.
+   */
+  setId: string | undefined
+}
+
+function scopeKey(scope: EmoteScope): string {
+  return `${scope.platform}:${scope.channelId}`
+}
+
+/** Plain code-unit order, the same on every machine and locale. */
+function compareCodeUnits(a: string, b: string): number {
+  if (a === b) {
+    return 0
+  }
+  return a < b ? -1 : 1
+}
+
+function emptyScopeIndex(): ScopeIndex {
+  return { sevenTv: new Map(), others: new Map() }
+}
+
+/**
+ * The sources, each one whose own set id is unknown taking the set id known for its account
+ * through another source here. An account has one 7TV set, and the signed-in account reaches a
+ * column on its own or a linked channel twice, fetched apart: once as that channel and once as
+ * `'user'`. When one of the two fetches failed, both still resolve as the one set. An account has
+ * no third fetch, so a source with no set id of its own has at most one to take, whatever order
+ * the sources come in.
+ */
+function withAccountSetIds(sources: readonly HideableSource[]): HideableSource[] {
+  const known = new Map<string, string>()
+  for (const { account, setId } of sources) {
+    if (setId !== undefined) {
+      known.set(account, setId)
+    }
+  }
+  return sources.map((source) =>
+    source.setId === undefined ? { ...source, setId: known.get(source.account) } : source
+  )
+}
+
+/** The 7TV sets of the sources whose account is stored as hidden, each with every such account. */
+function storedAccountsBySet(
+  sources: readonly HideableSource[],
+  stored: ReadonlySet<string>
+): Map<string, Set<string>> {
+  const bySet = new Map<string, Set<string>>()
+  for (const { account, setId } of sources) {
+    if (setId === undefined || !stored.has(account)) {
+      continue
+    }
+    const accounts = bySet.get(setId) ?? new Set<string>()
+    accounts.add(account)
+    bySet.set(setId, accounts)
+  }
+  return bySet
+}
+
+/**
+ * Which of a column's sources have their 7TV set hidden, given the accounts stored as hidden for
+ * the column's channel. A source is hidden when its account is stored, or when its set is also the
+ * set of a source here whose account is stored: one 7TV user's set is served to each of that
+ * user's connections, so it reaches a column through several sources. Hiding a source stores its
+ * own account. Showing a hidden one removes every stored account that hides it: its own, and each
+ * that shares its set. That list is sorted by code units, so it is the same for every source of
+ * the set and whatever order the sources come in; a source with no known set has its own account
+ * alone.
+ */
+function resolveHides(
+  sources: readonly HideableSource[],
+  stored: ReadonlySet<string>
+): Pick<ColumnView, 'hiddenSources' | 'hideKeys' | 'showKeys'> {
+  const storedBySet = storedAccountsBySet(sources, stored)
+  const hiddenSources = new Set<EmoteSourceKey>()
+  const hideKeys = new Map<EmoteSourceKey, string>()
+  const showKeys = new Map<EmoteSourceKey, string[]>()
+  for (const { source, account, setId } of sources) {
+    hideKeys.set(source, account)
+    const hiding = new Set(setId === undefined ? undefined : storedBySet.get(setId))
+    if (stored.has(account)) {
+      hiding.add(account)
+    }
+    if (hiding.size > 0) {
+      hiddenSources.add(source)
+      showKeys.set(source, [...hiding].sort(compareCodeUnits))
+    }
+  }
+  return { hiddenSources, hideKeys, showKeys }
+}
+
+/**
+ * A third-party source's layers in a column, 7TV first: both of its indexes, or only `others`
+ * while its 7TV set is hidden there.
+ */
+function sourceLayers(
+  source: EmoteSourceKey,
+  origin: EmoteOrigin,
+  index: ScopeIndex,
+  sevenTvHidden: boolean
+): ColumnLayer[] {
+  const indexes = sevenTvHidden ? [index.others] : [index.sevenTv, index.others]
+  return indexes.map((entry) => ({ index: entry, origin, source }))
+}
+
+/** The emote `code` renders as in a column, taking the first layer that has it. */
+function lookup(view: ColumnView, code: string): ResolvedEmote | undefined {
+  for (const layer of view.lookupLayers) {
+    const emote = layer.index.get(code)
+    if (emote !== undefined) {
+      return emote
+    }
+  }
+  return undefined
 }
 
 /**
@@ -34,6 +234,11 @@ interface ThirdPartyLists {
   ffz: ResolvedEmote[]
   bttv: ResolvedEmote[]
   sevenTv: ResolvedEmote[]
+  /**
+   * The id of the 7TV set `sevenTv` was last fetched from, kept and dropped with that list, so a
+   * failed reload keeps both. Compared for equality only, to tell that two scopes have one set.
+   */
+  sevenTvSetId: string | undefined
 }
 
 /** Lists are passed in increasing precedence; later entries override earlier ones. */
@@ -50,12 +255,11 @@ function buildIndex(lists: ResolvedEmote[][]): EmoteIndex {
 }
 
 /** Index a scope's lists, dropping disabled providers so their emotes never tokenize. */
-function indexLists(lists: ThirdPartyLists, enabled: EmoteProviderSettings): EmoteIndex {
-  return buildIndex([
-    enabled.ffz ? lists.ffz : [],
-    enabled.bttv ? lists.bttv : [],
-    enabled.sevenTv ? lists.sevenTv : []
-  ])
+function indexLists(lists: ThirdPartyLists, enabled: EmoteProviderSettings): ScopeIndex {
+  return {
+    sevenTv: buildIndex([enabled.sevenTv ? lists.sevenTv : []]),
+    others: buildIndex([enabled.ffz ? lists.ffz : [], enabled.bttv ? lists.bttv : []])
+  }
 }
 
 const ALL_PROVIDERS_ENABLED: EmoteProviderSettings = { sevenTv: true, bttv: true, ffz: true }
@@ -70,9 +274,11 @@ const RETRY_CAP_MS = 300_000
 // often than this.
 const NOT_FOUND_RECHECK_MS = 300_000
 
-// Every load rebuilds the shared library, so a burst of columns starting together would fan out one
-// 'shared' notification each. Coalesce them into one per window.
-const SHARED_NOTIFY_MS = 250
+// An 'all' notification re-tokenizes every column, and its causes come in bursts (columns opening
+// together at startup, a login loading several catalogues). Coalesce them into one per window.
+const ALL_NOTIFY_MS = 250
+
+const NO_COLUMN_INPUTS: ColumnInputs = { linkedScopes: () => [] }
 
 /** What a skipped 7TV fetch yields: no set id (so no EventAPI watch) and no emotes. */
 function emptySevenTvSet(): SevenTvSet {
@@ -103,7 +309,8 @@ async function settleProviders(
     lists: {
       ffz: ffz.status === 'fulfilled' ? ffz.value : (previous?.ffz ?? []),
       bttv: bttv.status === 'fulfilled' ? bttv.value : (previous?.bttv ?? []),
-      sevenTv: sevenTvSet?.emotes ?? previous?.sevenTv ?? []
+      sevenTv: sevenTvSet?.emotes ?? previous?.sevenTv ?? [],
+      sevenTvSetId: sevenTv.status === 'fulfilled' ? sevenTv.value.setId : previous?.sevenTvSetId
     },
     sevenTvSetId: sevenTvSet?.setId,
     complete:
@@ -160,26 +367,27 @@ function mutateSevenTv(lists: ThirdPartyLists, change: SevenTvSetChange): void {
  * emotes (from Helix), and tokenizes message text against them. Loaded 7TV sets are
  * kept live by a lazily started EventAPI client (`SevenTvEvents`).
  *
- * Lookup precedence, highest first: the current channel's third-party emotes, the
- * shared "library" (every added channel's third-party emotes + this account's own,
- * applied in *every* column), third-party global, Twitch channel, Twitch global;
- * within a third-party scope it's FFZ < BTTV < 7TV. The library + Twitch global layers
- * render everywhere so a 7TV/Twitch emote typed in a YouTube chat still shows for any
- * pogchatter/extension viewer; per-channel layers apply only in their own column.
+ * Lookup precedence in a column, highest first: the column's own channel's third-party emotes;
+ * those of the channels linked to it (the same streamer's other open columns, in scope-key order);
+ * this account's own third-party emotes; third-party global; the Twitch channel's native emotes
+ * (own column only); Twitch global. Within one third-party source it's FFZ < BTTV < 7TV. The
+ * account's own emotes and both global layers render in every column, so a 7TV/Twitch emote typed
+ * in a YouTube chat still shows; another streamer's emotes render only in that streamer's columns.
+ * A hidden 7TV set is hidden per column channel and names an account: every channel, linked or
+ * account source there that belongs to the account, or has the same 7TV set as one that does,
+ * resolves without that set.
  */
 export class EmoteEngine {
-  #global: EmoteIndex = new Map()
-  readonly #channels = new Map<string, EmoteIndex>()
+  #global: ScopeIndex = emptyScopeIndex()
+  readonly #channels = new Map<string, ScopeIndex>()
   readonly #pending = new Map<string, Promise<void>>()
   /**
    * Per-scope load generation: a load applies only if no newer load of the same scope began while
    * it was in flight, so a refresh that finished first is not overwritten by the older request.
    */
   readonly #loadGeneration = new Map<string, number>()
-  /** This account's own 7TV/BTTV/FFZ emotes (from its Twitch identity). */
-  #userEmotes: EmoteIndex = new Map()
-  /** Merged pool of every added channel's third-party emotes + #userEmotes; applied everywhere. */
-  #shared: EmoteIndex = new Map()
+  /** This account's own 7TV/BTTV/FFZ emotes (from its Twitch identity); applied in every column. */
+  #userEmotes: ScopeIndex = emptyScopeIndex()
   /** Twitch global + this account's usable emotes (Helix); applied in every column. */
   #twitchGlobal: EmoteIndex = new Map()
   /** Twitch channel emotes keyed by room id; applied only in that Twitch channel. */
@@ -207,27 +415,31 @@ export class EmoteEngine {
   readonly #createSocket: SocketFactory | undefined
   readonly #providers: () => EmoteProviderSettings
   readonly #now: () => number
+  readonly #column: ColumnInputs
   /** Index-change subscribers; see {@link onIndexChanged}. */
   readonly #indexListeners = new Set<(changed: IndexChange) => void>()
-  /** The in-flight 'shared' coalescing window, if one is open. */
-  #sharedNotifyTimer: ReturnType<typeof setTimeout> | undefined
+  /** The in-flight 'all' coalescing window, if one is open. */
+  #allNotifyTimer: ReturnType<typeof setTimeout> | undefined
   #disposed = false
 
   constructor(
     createSocket?: SocketFactory,
     providers?: () => EmoteProviderSettings,
-    now?: () => number
+    now?: () => number,
+    column?: ColumnInputs
   ) {
     this.#createSocket = createSocket
     this.#providers = providers ?? ((): EmoteProviderSettings => ALL_PROVIDERS_ENABLED)
     this.#now = now ?? Date.now
+    this.#column = column ?? NO_COLUMN_INPUTS
   }
 
   /**
    * Subscribe to emote-index changes so already-rendered messages can be re-tokenized: a channel's
    * set often finishes loading after its first messages (and the recent-messages backlog) arrived,
-   * and 7TV live updates land later still. Reports the channel scope whose index changed, or
-   * 'shared' for the layers that apply in every column. Returns the unsubscribe function.
+   * and 7TV live updates land later still. Reports the channel scope whose index changed (see
+   * {@link affects} for the columns that reaches), or 'all' when something every column resolves
+   * against changed. Returns the unsubscribe function.
    */
   onIndexChanged(listener: (changed: IndexChange) => void): () => void {
     this.#indexListeners.add(listener)
@@ -267,18 +479,45 @@ export class EmoteEngine {
     }
   }
 
-  /** Queue one 'shared' notification per {@link SHARED_NOTIFY_MS} window. */
-  #notifySharedChanged(): void {
-    if (this.#disposed || this.#sharedNotifyTimer !== undefined) {
+  /** Queue one 'all' notification per {@link ALL_NOTIFY_MS} window. */
+  #notifyAllChanged(): void {
+    if (this.#disposed || this.#allNotifyTimer !== undefined) {
       return
     }
-    this.#sharedNotifyTimer = setTimeout(() => {
-      this.#sharedNotifyTimer = undefined
-      this.#notifyIndexChanged('shared')
-    }, SHARED_NOTIFY_MS)
+    this.#allNotifyTimer = setTimeout(() => {
+      this.#allNotifyTimer = undefined
+      this.#notifyIndexChanged('all')
+    }, ALL_NOTIFY_MS)
   }
 
-  #indexLists(lists: ThirdPartyLists): EmoteIndex {
+  /**
+   * Report that something the engine reads through {@link ColumnInputs} changed (columns opened,
+   * closed or re-linked; a 7TV set hidden or shown), so every column's rows are resolved again.
+   * Coalesced like every 'all'.
+   */
+  resolutionInputsChanged(): void {
+    this.#notifyAllChanged()
+  }
+
+  /**
+   * Whether an index change reaches a column: every column for 'all'; otherwise the column on the
+   * changed scope and the columns linked to it. Only 'all' reaches a column with no scope yet.
+   */
+  affects(changed: IndexChange, column: EmoteScope | undefined): boolean {
+    if (changed === 'all') {
+      return true
+    }
+    if (column === undefined) {
+      return false
+    }
+    const changedKey = scopeKey(changed)
+    return (
+      scopeKey(column) === changedKey ||
+      this.#column.linkedScopes(column).some((linked) => scopeKey(linked) === changedKey)
+    )
+  }
+
+  #indexLists(lists: ThirdPartyLists): ScopeIndex {
     return indexLists(lists, this.#providers())
   }
 
@@ -301,8 +540,8 @@ export class EmoteEngine {
     this.#global = this.#indexLists(load.lists)
     this.#watchSevenTvSet(load.sevenTvSetId, 'global')
     logScopeLoad('global', load, isNotFound(load))
-    // The global layer applies in every column, so it rides the shared notification.
-    this.#notifySharedChanged()
+    // The global layer applies in every column.
+    this.#notifyAllChanged()
     this.#settleRetry('global', load.complete, () => this.loadGlobals())
   }
 
@@ -375,8 +614,8 @@ export class EmoteEngine {
 
   /**
    * Forget a channel (its column was removed): drop its index, lists, and re-fetch scope,
-   * stop its failure retries, unwatch its 7TV set, and rebuild the shared library so the
-   * channel's emotes stop tokenizing in the remaining columns.
+   * stop its failure retries, and unwatch its 7TV set. A channel that had loaded reports 'all', so
+   * the columns linked to it stop rendering its emotes.
    */
   releaseChannel(platform: Platform, channelId: string): void {
     const key = `${platform}:${channelId}`
@@ -389,7 +628,7 @@ export class EmoteEngine {
     // that load land, and a stale counter costs nothing.
     this.#unbindSevenTvScope(key)
     if (this.#channels.delete(key)) {
-      this.#rebuildShared()
+      this.#notifyAllChanged()
     }
   }
 
@@ -410,7 +649,6 @@ export class EmoteEngine {
     }
     this.#channelLists.set(key, load.lists)
     this.#channels.set(key, this.#indexLists(load.lists))
-    this.#rebuildShared()
     this.#watchSevenTvSet(load.sevenTvSetId, key)
     const notFound = isNotFound(load)
     this.#scopeState.set(key, { loadedAt: this.#now(), notFound })
@@ -420,9 +658,16 @@ export class EmoteEngine {
     this.#settleRetry(key, load.complete, () => this.#loadChannel(key, scope))
   }
 
-  /** Load this account's own 7TV/BTTV/FFZ emotes (from its Twitch id) into the shared pool. */
+  /**
+   * Load this account's own 7TV/BTTV/FFZ emotes (from its Twitch id), for every column. A different
+   * account from the one loaded before first drops that one's emotes, so they neither render while
+   * this load is in flight nor stand in for a provider that fails in it.
+   */
   async loadUserEmotes(platform: Platform, channelId: string): Promise<void> {
     const scope = { platform, channelId }
+    if (this.#userScope !== undefined && scopeKey(this.#userScope) !== scopeKey(scope)) {
+      this.clearUserEmotes()
+    }
     this.#userScope = scope
     await this.#loadUser(scope)
   }
@@ -444,7 +689,7 @@ export class EmoteEngine {
     this.#unbindSevenTvScope('user')
     this.#userLists = load.lists
     this.#userEmotes = this.#indexLists(load.lists)
-    this.#rebuildShared()
+    this.#notifyAllChanged()
     this.#watchSevenTvSet(load.sevenTvSetId, 'user')
     logScopeLoad('user', load, isNotFound(load))
     this.#settleRetry('user', load.complete, () => this.#loadUser(scope))
@@ -455,8 +700,8 @@ export class EmoteEngine {
     this.#clearRetry('user')
     this.#userScope = undefined
     this.#userLists = undefined
-    this.#userEmotes = new Map()
-    this.#rebuildShared()
+    this.#userEmotes = emptyScopeIndex()
+    this.#notifyAllChanged()
   }
 
   /** After a load: a complete one ends the scope's retry cycle, an incomplete one (re)schedules. */
@@ -512,9 +757,10 @@ export class EmoteEngine {
    * Re-apply the emote-provider toggles at runtime: a disabled provider's emotes drop out of
    * every scope immediately (and the 7TV EventAPI socket stops when 7TV is off); re-enabled
    * providers are re-fetched for everything already loaded — globals, every ensured channel,
-   * the account's own emotes — restarting the 7TV socket as its sets re-bind. Already-rendered
-   * messages keep their emote fragments (they were tokenized at arrival); only future messages
-   * reflect a toggle. Never rejects: a failed re-fetch leaves that scope's filtered emotes.
+   * the account's own emotes — restarting the 7TV socket as its sets re-bind. Each step reports
+   * an index change, so a subscriber re-tokenizing its buffered messages makes rows already
+   * rendered follow the toggle too. Never rejects: a failed re-fetch leaves that scope's filtered
+   * emotes.
    */
   async applyProviderSettings(): Promise<void> {
     // Re-index what's already loaded so a disabled provider's emotes vanish immediately, before the
@@ -528,7 +774,7 @@ export class EmoteEngine {
     if (this.#userLists !== undefined) {
       this.#userEmotes = this.#indexLists(this.#userLists)
     }
-    this.#rebuildShared()
+    this.#notifyAllChanged()
     await this.refreshEmotes()
   }
 
@@ -572,9 +818,9 @@ export class EmoteEngine {
       clearTimeout(timer)
     }
     this.#recheckTimers.clear()
-    if (this.#sharedNotifyTimer !== undefined) {
-      clearTimeout(this.#sharedNotifyTimer)
-      this.#sharedNotifyTimer = undefined
+    if (this.#allNotifyTimer !== undefined) {
+      clearTimeout(this.#allNotifyTimer)
+      this.#allNotifyTimer = undefined
     }
     this.#sevenTvEvents?.stop()
     this.#sevenTvEvents = undefined
@@ -622,54 +868,32 @@ export class EmoteEngine {
     if (scopes === undefined) {
       return
     }
-    let sharedDirty = false
     for (const scope of scopes) {
       if (scope === 'global' && this.#globalLists !== undefined) {
         mutateSevenTv(this.#globalLists, change)
         this.#global = this.#indexLists(this.#globalLists)
-        // Global emotes apply in every column, so they report as the everywhere layer.
-        this.#notifySharedChanged()
+        // Global emotes apply in every column.
+        this.#notifyAllChanged()
       } else if (scope === 'user' && this.#userLists !== undefined) {
         mutateSevenTv(this.#userLists, change)
         this.#userEmotes = this.#indexLists(this.#userLists)
-        sharedDirty = true
+        // So do the account's own.
+        this.#notifyAllChanged()
       } else {
         const lists = this.#channelLists.get(scope)
         if (lists !== undefined) {
           mutateSevenTv(lists, change)
           this.#channels.set(scope, this.#indexLists(lists))
           this.#notifyScopeKey(scope)
-          sharedDirty = true
         }
       }
     }
-    if (sharedDirty) {
-      this.#rebuildShared()
-    }
-  }
-
-  /**
-   * Rebuild the shared library = every added channel's third-party emotes + the user's own, and
-   * report it (coalesced) since it applies in every column.
-   */
-  #rebuildShared(): void {
-    const shared: EmoteIndex = new Map()
-    for (const index of this.#channels.values()) {
-      for (const [code, emote] of index) {
-        shared.set(code, emote)
-      }
-    }
-    for (const [code, emote] of this.#userEmotes) {
-      shared.set(code, emote)
-    }
-    this.#shared = shared
-    this.#notifySharedChanged()
   }
 
   /** Set the Twitch global + user emote catalog (Helix), or clear it on logout. */
   setTwitchGlobal(emotes: ResolvedEmote[]): void {
     this.#twitchGlobal = buildIndex([emotes])
-    this.#notifySharedChanged()
+    this.#notifyAllChanged()
   }
 
   /** Set a Twitch channel's native emotes (Helix), keyed by room id. */
@@ -681,7 +905,7 @@ export class EmoteEngine {
   clearTwitch(): void {
     this.#twitchGlobal = new Map()
     this.#twitchChannels.clear()
-    this.#notifySharedChanged()
+    this.#notifyAllChanged()
   }
 
   /**
@@ -694,93 +918,221 @@ export class EmoteEngine {
   }
 
   /**
-   * All emotes in effect for a scope, tagged `channel` or `global`. A channel emote
-   * shadows a global one with the same code (matching tokenize precedence), so each
-   * code appears once.
+   * The indexes a column resolves against right now. `tokenize`, `tokenizerFor` and `list` all read
+   * a column through this, and the links are read on every call, so none of them can hold a link
+   * that has since moved. A column with no scope yet has no own, linked or native channel layer.
+   * The hidden 7TV sets are read on every call too. Which sources they hide, the hide key of each
+   * source and the show keys of each hidden one are worked out here once (see
+   * {@link resolveHides}), and a hidden source's 7TV index is left out of its layers, so all three
+   * drop it together. The global 7TV set cannot be hidden, and a column with no scope hides
+   * nothing.
+   *
+   * The layers, highest precedence first: the column's own third-party emotes (origin `channel`,
+   * source its scope key), then its YouTube member emoji (the same, list-only); each linked
+   * channel's (`linked`, its scope key); the account's own (`user`, `'user'`); third-party global
+   * (`global`, `'global'`); the Twitch channel's native emotes (`channel`, the column's scope
+   * key); Twitch global with the account's usable Twitch emotes (`global`, `'global'`).
    */
-  list(scope?: EmoteScope): Array<ResolvedEmote & ScopeTag> {
-    const out: Array<ResolvedEmote & ScopeTag> = []
-    const seen = new Set<string>()
-    const push = (index: EmoteIndex | undefined, tag: ScopeTag['scope']): void => {
-      if (index === undefined) {
-        return
+  #viewFor(scope: EmoteScope | undefined): ColumnView {
+    const ownKey = scope === undefined ? undefined : scopeKey(scope)
+    const linkedKeys = scope === undefined ? [] : this.#linkedKeys(scope)
+    const hides =
+      ownKey === undefined
+        ? resolveHides([], new Set())
+        : resolveHides(this.#hideableSources(ownKey, linkedKeys), this.#hiddenAccountsIn(ownKey))
+    const { hiddenSources } = hides
+    const layers: ColumnLayer[] = [
+      ...(scope === undefined ? [] : this.#ownLayers(scope, hiddenSources)),
+      ...this.#loadedLayers(linkedKeys, 'linked', hiddenSources),
+      ...sourceLayers('user', 'user', this.#userEmotes, hiddenSources.has('user')),
+      ...sourceLayers('global', 'global', this.#global, false),
+      ...(scope === undefined ? [] : this.#twitchChannelLayers(scope)),
+      { index: this.#twitchGlobal, origin: 'global', source: 'global' }
+    ]
+    return {
+      layers,
+      lookupLayers: layers.filter((layer) => layer.listOnly !== true),
+      linkedKeys,
+      ...hides
+    }
+  }
+
+  /**
+   * The sources of the column on `ownKey` whose 7TV set can be hidden there, loaded or not, each
+   * with the account it belongs to and the set last fetched for it: the column's own channel and
+   * each linked one, which are their own accounts, and `'user'` while an account identity is set,
+   * whose account is that identity's scope key. That account is fetched a second time, as a
+   * channel, when its channel is the column's own or linked: see {@link withAccountSetIds}.
+   */
+  #hideableSources(ownKey: string, linkedKeys: readonly string[]): HideableSource[] {
+    const sources: HideableSource[] = [ownKey, ...linkedKeys].map((key) => ({
+      source: key,
+      account: key,
+      setId: this.#channelLists.get(key)?.sevenTvSetId
+    }))
+    if (this.#userScope !== undefined) {
+      sources.push({
+        source: 'user',
+        account: scopeKey(this.#userScope),
+        setId: this.#userLists?.sevenTvSetId
+      })
+    }
+    return withAccountSetIds(sources)
+  }
+
+  /** A column's own third-party layers, once loaded, then its YouTube member emoji, list-only. */
+  #ownLayers(scope: EmoteScope, hiddenSources: ReadonlySet<EmoteSourceKey>): ColumnLayer[] {
+    const key = scopeKey(scope)
+    const layers = this.#loadedLayers([key], 'channel', hiddenSources)
+    const emojis =
+      scope.platform === 'youtube' ? this.#youtubeEmojis.get(scope.channelId) : undefined
+    if (emojis !== undefined) {
+      layers.push({ index: emojis, origin: 'channel', source: key, listOnly: true })
+    }
+    return layers
+  }
+
+  /** A Twitch column's native channel emotes, once Helix has supplied them. */
+  #twitchChannelLayers(scope: EmoteScope): ColumnLayer[] {
+    const index =
+      scope.platform === 'twitch' ? this.#twitchChannels.get(scope.channelId) : undefined
+    return index === undefined ? [] : [{ index, origin: 'channel', source: scopeKey(scope) }]
+  }
+
+  /**
+   * The accounts, by scope key, stored as hidden for the column on `channel`. An entry made for
+   * another channel is not this column's: one left behind by a column that has since moved to
+   * another channel stays unused.
+   */
+  #hiddenAccountsIn(channel: string): Set<string> {
+    const hidden = new Set<string>()
+    for (const entry of this.#column.hiddenSevenTvSets?.() ?? []) {
+      if (entry.channel === channel) {
+        hidden.add(entry.source)
       }
-      for (const emote of index.values()) {
+    }
+    return hidden
+  }
+
+  /**
+   * The keys of the scopes linked to `scope`, ordered by scope key whatever order the links arrive
+   * in, so a code two of them define resolves the same on every call.
+   */
+  #linkedKeys(scope: EmoteScope): string[] {
+    return this.#column.linkedScopes(scope).map(scopeKey).sort(compareCodeUnits)
+  }
+
+  /**
+   * The layers, tagged `origin`, of the channel scopes among `keys` that have loaded, in the order
+   * given.
+   */
+  #loadedLayers(
+    keys: string[],
+    origin: EmoteOrigin,
+    hiddenSources: ReadonlySet<EmoteSourceKey>
+  ): ColumnLayer[] {
+    const loaded: ColumnLayer[] = []
+    for (const key of keys) {
+      const index = this.#channels.get(key)
+      if (index !== undefined) {
+        loaded.push(...sourceLayers(key, origin, index, hiddenSources.has(key)))
+      }
+    }
+    return loaded
+  }
+
+  /**
+   * All emotes a column can use, each code once, tagged with the origin and source of the layer
+   * it comes from. The first layer that has a code wins, in the order chat resolves a word (the
+   * view's layer order), so the emote listed for a code is the one that code renders as. A YouTube
+   * column's member emoji, which chat text is not matched against, are listed after the column's
+   * own third-party emotes. With no scope, only the layers every column has. `sources` names
+   * every source in the column's context whether or not it has emotes: its own scope, each linked
+   * scope, `'user'` while an account identity is set, and `'global'`. A source whose 7TV set is
+   * hidden in the column's channel says so there, and that set's emotes are not listed. Each
+   * source that can be hidden carries its `hideKey`, and each hidden one its `showKeys` (see
+   * {@link ColumnEmoteList}).
+   */
+  list(scope?: EmoteScope): ColumnEmoteList {
+    const view = this.#viewFor(scope)
+    const emotes: ColumnEmoteList['emotes'] = []
+    const seen = new Set<string>()
+    for (const layer of view.layers) {
+      for (const emote of layer.index.values()) {
         if (!seen.has(emote.code)) {
-          out.push({ ...emote, scope: tag })
+          emotes.push({ ...emote, origin: layer.origin, source: layer.source })
           seen.add(emote.code)
         }
       }
     }
-    const channelIndex =
-      scope === undefined ? undefined : this.#channels.get(`${scope.platform}:${scope.channelId}`)
-    const twitchChannelIndex =
-      scope?.platform === 'twitch' ? this.#twitchChannels.get(scope.channelId) : undefined
-    const youtubeEmojiIndex =
-      scope?.platform === 'youtube' ? this.#youtubeEmojis.get(scope.channelId) : undefined
-    push(channelIndex, 'channel')
-    push(twitchChannelIndex, 'channel')
-    push(youtubeEmojiIndex, 'channel')
-    push(this.#shared, 'library')
-    push(this.#global, 'global')
-    push(this.#twitchGlobal, 'global')
-    return out
+    const ownKey = scope === undefined ? undefined : scopeKey(scope)
+    return { emotes, sources: this.#sourcesOf(ownKey, view) }
+  }
+
+  /** The sources {@link list} reports for a column: own, linked by scope key, account, global. */
+  #sourcesOf(ownKey: string | undefined, view: ColumnView): ColumnEmoteList['sources'] {
+    const sources: ColumnEmoteList['sources'] = []
+    const add = (key: EmoteSourceKey, origin: EmoteOrigin): void => {
+      const hideKey = view.hideKeys.get(key)
+      const showKeys = view.showKeys.get(key)
+      sources.push({
+        key,
+        origin,
+        sevenTvHidden: view.hiddenSources.has(key),
+        ...(hideKey === undefined ? {} : { hideKey }),
+        ...(showKeys === undefined ? {} : { showKeys })
+      })
+    }
+    if (ownKey !== undefined) {
+      add(ownKey, 'channel')
+    }
+    for (const key of view.linkedKeys) {
+      add(key, 'linked')
+    }
+    if (this.#userScope !== undefined) {
+      add('user', 'user')
+    }
+    add('global', 'global')
+    return sources
   }
 
   tokenize(fragments: Fragment[], platform: Platform, channelId: string | undefined): Fragment[] {
-    const channelIndex =
-      channelId === undefined ? undefined : this.#channels.get(`${platform}:${channelId}`)
-    const twitchChannelIndex =
-      platform === 'twitch' && channelId !== undefined
-        ? this.#twitchChannels.get(channelId)
-        : undefined
-    if (
-      this.#global.size === 0 &&
-      this.#shared.size === 0 &&
-      this.#twitchGlobal.size === 0 &&
-      channelIndex === undefined &&
-      twitchChannelIndex === undefined
-    ) {
-      return fragments
+    return this.tokenizerFor(platform, channelId)(fragments)
+  }
+
+  /**
+   * A tokenizer for one column, resolved once: use it for a batch of that column's messages, so the
+   * column's links are read once rather than once per message. It reflects the indexes and links as
+   * they were when it was made; make a new one for each batch.
+   */
+  tokenizerFor(
+    platform: Platform,
+    channelId: string | undefined
+  ): (fragments: Fragment[]) => Fragment[] {
+    const view = this.#viewFor(channelId === undefined ? undefined : { platform, channelId })
+    if (view.lookupLayers.every((layer) => layer.index.size === 0)) {
+      return (fragments) => fragments
     }
-    const result: Fragment[] = []
-    for (const fragment of fragments) {
-      if (fragment.type === 'text' && fragment.verbatim !== true) {
-        this.#tokenizeText(fragment.text, channelIndex, twitchChannelIndex, result)
-      } else {
-        result.push(fragment)
+    return (fragments) => {
+      const result: Fragment[] = []
+      for (const fragment of fragments) {
+        if (fragment.type === 'text' && fragment.verbatim !== true) {
+          this.#tokenizeText(fragment.text, view, result)
+        } else {
+          result.push(fragment)
+        }
       }
+      return result
     }
-    return result
   }
 
-  #lookup(
-    code: string,
-    channelIndex: EmoteIndex | undefined,
-    twitchChannelIndex: EmoteIndex | undefined
-  ): ResolvedEmote | undefined {
-    return (
-      channelIndex?.get(code) ??
-      this.#shared.get(code) ??
-      this.#global.get(code) ??
-      twitchChannelIndex?.get(code) ??
-      this.#twitchGlobal.get(code)
-    )
-  }
-
-  #tokenizeText(
-    text: string,
-    channelIndex: EmoteIndex | undefined,
-    twitchChannelIndex: EmoteIndex | undefined,
-    out: Fragment[]
-  ): void {
+  #tokenizeText(text: string, view: ColumnView, out: Fragment[]): void {
     let buffer = ''
     for (const piece of text.split(/(\s+)/)) {
       if (piece === '') {
         continue
       }
-      const emote =
-        piece.trim() === '' ? undefined : this.#lookup(piece, channelIndex, twitchChannelIndex)
+      const emote = piece.trim() === '' ? undefined : lookup(view, piece)
       if (emote === undefined) {
         buffer += piece
         continue
@@ -795,7 +1147,8 @@ export class EmoteEngine {
         url: emote.url,
         provider: emote.provider,
         zeroWidth: emote.zeroWidth,
-        animated: emote.animated
+        animated: emote.animated,
+        matched: true
       })
     }
     if (buffer !== '') {

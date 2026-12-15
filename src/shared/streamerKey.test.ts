@@ -46,19 +46,26 @@ describe('legacyStreamerKey', () => {
 describe('streamerKeyOf for names outside the Latin alphabet', () => {
   it('falls back to the creator channel id, never to the per-video target', () => {
     // A Japanese channel name normalises to nothing; the video id would split one creator per room.
-    expect(streamerKeyOf('youtube', 'aaaaaaaaaaa', 'こんにちは', 'UCabc_DEF')).toBe('ucabcdef')
-    expect(streamerKeyOf('youtube', 'bbbbbbbbbbb', 'こんにちは', 'UCabc_DEF')).toBe('ucabcdef')
+    const creatorId = 'UCabc_DEF000000000000000'
+    expect(streamerKeyOf('youtube', 'aaaaaaaaaaa', 'こんにちは', creatorId)).toBe(
+      'ucabcdef000000000000000'
+    )
+    expect(streamerKeyOf('youtube', 'bbbbbbbbbbb', 'こんにちは', creatorId)).toBe(
+      'ucabcdef000000000000000'
+    )
   })
 
   it('still prefers a Latin name over the id', () => {
-    expect(streamerKeyOf('youtube', 'aaaaaaaaaaa', 'Moss Flower', 'UCabc_DEF')).toBe('mossflower')
+    expect(streamerKeyOf('youtube', 'aaaaaaaaaaa', 'Moss Flower', 'UCabc_DEF000000000000000')).toBe(
+      'mossflower'
+    )
   })
 })
 
 describe('streamerKeyOf across platforms', () => {
   it('matches a Twitch login with underscores to the same name spaced out on YouTube', () => {
     expect(streamerKeyOf('twitch', 'some_streamer')).toBe(
-      streamerKeyOf('youtube', 'aaaaaaaaaaa', 'Some Streamer', 'UCabc')
+      streamerKeyOf('youtube', 'aaaaaaaaaaa', 'Some Streamer', 'UCabc0000000000000000000')
     )
   })
 })
@@ -74,7 +81,9 @@ describe('normaliseStreamerKey', () => {
 describe('streamerKeyOf for a handle column', () => {
   it('keys a @handle column by the handle, not by whatever the creator calls themselves', () => {
     // The handle is the username a Twitch tab shares; the display name may be anything.
-    expect(streamerKeyOf('youtube', '@some_streamer', 'Fernsong', 'UCabc')).toBe('somestreamer')
+    expect(streamerKeyOf('youtube', '@some_streamer', 'Fernsong', 'UCabc0000000000000000000')).toBe(
+      'somestreamer'
+    )
     expect(streamerKeyOf('youtube', '@some_streamer')).toBe('somestreamer')
   })
 })
@@ -86,12 +95,17 @@ describe('streamerKeyOf for a column opened by video', () => {
         'youtube',
         'aaaaaaaaaaa',
         'Tidal Fern ch. Reef Collective',
-        'UCabc',
+        'UCabc0000000000000000000',
         '@Tidal_Fern'
       )
     ).toBe('tidalfern')
-    expect(streamerKeyOf('youtube', 'aaaaaaaaaaa', 'Tidal Fern ch. Reef Collective', 'UCabc')).toBe(
-      'tidalfernchreefcollective'
-    )
+    expect(
+      streamerKeyOf(
+        'youtube',
+        'aaaaaaaaaaa',
+        'Tidal Fern ch. Reef Collective',
+        'UCabc0000000000000000000'
+      )
+    ).toBe('tidalfernchreefcollective')
   })
 })

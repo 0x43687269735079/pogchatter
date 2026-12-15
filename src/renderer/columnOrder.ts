@@ -144,3 +144,13 @@ export function reconcileColumnOrder(prev: string[], options: ReconcileOptions):
   const unchanged = base.length === prev.length && base.every((id, i) => id === prev[i])
   return unchanged ? prev : base
 }
+
+/**
+ * The order a saved arrangement describes for the current columns, as a restart shows it: the
+ * default order first, with `saved` applied over it. Puts the columns back after a move whose save
+ * failed.
+ */
+export function savedColumnOrder(options: ReconcileOptions, saved: readonly string[]): string[] {
+  const defaultOrder = reconcileColumnOrder([], { ...options, stored: undefined })
+  return reconcileColumnOrder(defaultOrder, { ...options, stored: saved })
+}

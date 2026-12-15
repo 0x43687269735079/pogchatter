@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import type { AppSettings, AuthState, ChatEvent, ChatMessage } from '@shared/model'
+import type { AppSettings, ChatEvent, ChatMessage } from '@shared/model'
 import { BACKLOG_MESSAGES_PER_CHANNEL, DEFAULT_SETTINGS, MIN_BUFFER_SIZE } from '@shared/model'
-import { processEvents, seenIdCapacity, SeenMessageIds } from '@renderer/chatEvents'
+import { seenIdCapacity, SeenMessageIds, tagMessage } from '@renderer/chatEvents'
 
 function message(over: Partial<ChatMessage> = {}): ChatMessage {
   return {
@@ -30,207 +30,101 @@ function settings(over: Partial<AppSettings> = {}): AppSettings {
   return { ...DEFAULT_SETTINGS, ...over }
 }
 
-const AUTH: AuthState = {
-  twitch: { configured: true, loggedIn: true, userName: 'alice' },
-  youtube: { loggedIn: false, channels: [] },
-  credentialStorage: 'encrypted'
-}
+// The alerts a tagged message raises (count, sound, flash, notification, tab levels) are decided by
+// ingestChatBatch from what the batch changed in the buffers; chatIngestion.test.ts covers them.
+describe('tagMessage', () => {
+  const highlightAlice = { pattern: 'alice', isRegex: false, target: 'user' as const }
+  const watchWorld = {
+    rules: [{ pattern: 'world', isRegex: false }],
+    sound: true,
+    notify: true
+  }
 
-describe('processEvents', () => {
-  it('tags a highlighted message in place and alerts with the rule defaults (flash + sound on)', () => {
-    const event = messageEvent()
-    const result = processEvents(
-      [event],
-      settings({ highlights: [{ pattern: 'alice', isRegex: false, target: 'user' }] })
-    )
-    expect(event.message.ping).toEqual({ color: expect.any(String) })
-    expect(event.message.flagged).toBeUndefined()
-    expect(result.added).toBe(1)
-    expect(result.flashed).toEqual(new Set(['c']))
-    expect(result.sound).toBe(true)
-    expect(result.notify).toBeUndefined()
-  })
-
-  it('honours a rule that unticks flash/sound — the tag still applies, the alerts do not', () => {
-    const event = messageEvent()
-    const result = processEvents(
-      [event],
-      settings({
-        highlights: [
-          {
-            pattern: 'alice',
-            isRegex: false,
-            target: 'user',
-            color: '#f00',
-            flash: false,
-            sound: false
-          }
-        ]
-      })
-    )
-    expect(event.message.ping).toEqual({ color: '#f00' })
-    expect(result.flashed.size).toBe(0)
-    expect(result.sound).toBe(false)
-  })
-
-  it('tags a fetched backlog message but raises no alerts and no msg/s count', () => {
-    const event = messageEvent({ backlog: true })
-    const result = processEvents(
-      [event],
-      settings({ highlights: [{ pattern: 'alice', isRegex: false, target: 'user' }] })
-    )
-    // Still tagged (so it renders highlighted), but history must not alert or inflate the rate.
-    expect(event.message.ping).toEqual({ color: expect.any(String) })
-    expect(result.added).toBe(0)
-    expect(result.sound).toBe(false)
-    expect(result.flashed.size).toBe(0)
-    expect(result.notify).toBeUndefined()
-  })
-
-  it('builds the ★ notify payload only for a highlight rule with notify ticked (default off)', () => {
-    const rule = { pattern: 'alice', isRegex: false, target: 'user' as const }
-    const silent = processEvents([messageEvent()], settings({ highlights: [rule] }))
-    expect(silent.notify).toBeUndefined()
-
-    const result = processEvents(
-      [messageEvent()],
-      settings({ highlights: [{ ...rule, notify: true }] })
-    )
-    expect(result.notify).toEqual({ title: '★ Alice', body: 'hello world' })
-  })
-
-  it('keeps the last notifying highlight hit in a batch as the payload', () => {
-    const first = messageEvent()
-    const second = messageEvent({
-      id: 'm2',
-      author: { ...message().author, displayName: 'Bob' },
-      fragments: [{ type: 'text', text: 'hi again' }]
+  it('tags a highlighted message in place and reports the rule defaults (flash + sound on)', () => {
+    const tagged = message()
+    const hits = tagMessage(tagged, settings({ highlights: [highlightAlice] }))
+    expect(tagged.ping).toEqual({ color: '#e8b339' })
+    expect(tagged.flagged).toBeUndefined()
+    expect(hits).toEqual({
+      highlight: { color: '#e8b339', flash: true, sound: true, notify: false },
+      watchlist: false
     })
-    const result = processEvents(
-      [first, second],
-      settings({ highlights: [{ pattern: 'alice', isRegex: false, target: 'user', notify: true }] })
+  })
+
+  it('reports a rule that unticks flash/sound and ticks notify — the tag still applies', () => {
+    const tagged = message()
+    const rule = { ...highlightAlice, color: '#f00', flash: false, sound: false, notify: true }
+    const hits = tagMessage(tagged, settings({ highlights: [rule] }))
+    expect(tagged.ping).toEqual({ color: '#f00' })
+    expect(hits.highlight).toEqual({ color: '#f00', flash: false, sound: false, notify: true })
+  })
+
+  it('flags a watchlist hit in place', () => {
+    const tagged = message()
+    const hits = tagMessage(tagged, settings({ moderation: watchWorld }))
+    expect(tagged.flagged).toBe(true)
+    expect(tagged.termMatch).toBe(true)
+    expect(tagged.ping).toBeUndefined()
+    expect(hits).toEqual({ highlight: undefined, watchlist: true })
+  })
+
+  it('tags and reports both when a message hits a highlight and the watchlist', () => {
+    const tagged = message()
+    const hits = tagMessage(
+      tagged,
+      settings({ highlights: [highlightAlice], moderation: watchWorld })
     )
-    expect(result.notify).toEqual({ title: '★ Bob', body: 'hi again' })
+    expect(tagged.ping).toBeDefined()
+    expect(tagged.flagged).toBe(true)
+    expect(hits.highlight).toBeDefined()
+    expect(hits.watchlist).toBe(true)
   })
 
-  it('notifies as ⚑ when a message hits both a notify highlight and the watchlist', () => {
-    const event = messageEvent()
-    const result = processEvents(
-      [event],
-      settings({
-        highlights: [{ pattern: 'alice', isRegex: false, target: 'user', notify: true }],
-        moderation: { rules: [{ pattern: 'world', isRegex: false }], sound: true, notify: true }
-      })
+  it('tags history like any other line: whether it alerts is not decided here', () => {
+    for (const history of [{ backlog: true }, { snapshot: true }]) {
+      const tagged = message(history)
+      const hits = tagMessage(
+        tagged,
+        settings({ highlights: [highlightAlice], moderation: watchWorld })
+      )
+      expect(tagged.ping).toEqual({ color: '#e8b339' })
+      expect(tagged.flagged).toBe(true)
+      expect(hits.watchlist).toBe(true)
+    }
+  })
+
+  it('never tags system lines', () => {
+    const tagged = message({ system: true })
+    const hits = tagMessage(
+      tagged,
+      settings({ highlights: [highlightAlice], moderation: watchWorld })
     )
-    expect(event.message.ping).toBeDefined()
-    expect(event.message.flagged).toBe(true)
-    expect(result.notify).toEqual({ title: '⚑ Alice', body: 'hello world' })
+    expect(tagged.ping).toBeUndefined()
+    expect(tagged.flagged).toBeUndefined()
+    expect(hits).toEqual({ highlight: undefined, watchlist: false })
   })
 
-  it('flags a watchlist hit in place and builds the notify payload when notify is on', () => {
-    const event = messageEvent()
-    const result = processEvents(
-      [event],
-      settings({
-        moderation: { rules: [{ pattern: 'world', isRegex: false }], sound: false, notify: true }
-      })
-    )
-    expect(event.message.flagged).toBe(true)
-    expect(result.flashed).toEqual(new Set(['c']))
-    expect(result.sound).toBe(false)
-    expect(result.notify).toEqual({ title: '⚑ Alice', body: 'hello world' })
-  })
+  it('leaves a message that matches nothing untouched, keeping a flag it arrived with', () => {
+    const plain = message()
+    expect(tagMessage(plain, settings())).toEqual({ highlight: undefined, watchlist: false })
+    expect(plain).toEqual(message())
 
-  it('keeps the last watchlist hit as the notify payload and omits it when notify is off', () => {
-    const first = messageEvent()
-    const second = messageEvent({
-      id: 'm2',
-      author: { ...message().author, displayName: 'Bob' },
-      fragments: [{ type: 'text', text: 'world again' }]
-    })
-    const moderation = { rules: [{ pattern: 'world', isRegex: false }], sound: true, notify: true }
-    const result = processEvents([first, second], settings({ moderation }))
-    expect(result.notify).toEqual({ title: '⚑ Bob', body: 'world again' })
-    expect(result.sound).toBe(true)
-
-    const muted = processEvents(
-      [messageEvent()],
-      settings({ moderation: { ...moderation, notify: false } })
-    )
-    expect(muted.notify).toBeUndefined()
-  })
-
-  it('never tags system lines, but still counts them', () => {
-    const event = messageEvent({ system: true })
-    const result = processEvents(
-      [event],
-      settings({
-        highlights: [{ pattern: 'alice', isRegex: false, target: 'user' }],
-        moderation: { rules: [{ pattern: 'world', isRegex: false }], sound: true, notify: true }
-      })
-    )
-    expect(event.message.ping).toBeUndefined()
-    expect(event.message.flagged).toBeUndefined()
-    expect(result.added).toBe(1)
-    expect(result.flashed.size).toBe(0)
-    expect(result.sound).toBe(false)
-    expect(result.notify).toBeUndefined()
-  })
-
-  it('passes auth events through untouched and surfaces the last auth state', () => {
-    const stale: ChatEvent = { kind: 'auth', auth: { ...AUTH, credentialStorage: 'memory' } }
-    const fresh: ChatEvent = { kind: 'auth', auth: AUTH }
-    const result = processEvents([stale, fresh], settings())
-    expect(result.auth).toBe(AUTH)
-    expect(result.added).toBe(0)
-    expect(fresh).toEqual({ kind: 'auth', auth: AUTH })
-  })
-
-  it('counts only message events and ignores status/clear/channels events', () => {
-    const events: ChatEvent[] = [
-      messageEvent(),
-      { kind: 'status', channelId: 'c', status: { state: 'live' } },
-      { kind: 'clear', channelId: 'c', target: { messageId: 'm' } },
-      { kind: 'channels', channels: [] },
-      messageEvent({ id: 'm2' })
-    ]
-    const result = processEvents(events, settings())
-    expect(result.added).toBe(2)
-    expect(result.auth).toBeUndefined()
-  })
-
-  it('returns the empty outcome for an empty batch', () => {
-    expect(processEvents([], settings())).toEqual({
-      added: 0,
-      flashed: new Set(),
-      sound: false,
-      notify: undefined,
-      auth: undefined
-    })
+    const stamped = message({ flagged: true, flagReason: 'account under 7 days old' })
+    tagMessage(stamped, settings())
+    expect(stamped.flagged).toBe(true)
+    expect(stamped.flagReason).toBe('account under 7 days old')
+    expect(stamped.termMatch).toBeUndefined()
   })
 })
 
 describe('SeenMessageIds', () => {
-  const alerting = settings({
-    highlights: [{ pattern: 'alice', isRegex: false, target: 'user' }],
-    moderation: { rules: [{ pattern: 'world', isRegex: false }], sound: true, notify: true }
-  })
-
   it('passes a first delivery through and drops the re-send before the alert policy runs', () => {
     const seen = new SeenMessageIds()
-    const first = seen.filter([messageEvent()], 100)
-    expect(processEvents(first, alerting).sound).toBe(true)
-
-    const resend = seen.filter([messageEvent()], 100)
-    expect(resend).toEqual([])
-    const muted = processEvents(resend, alerting)
-    expect(muted.added).toBe(0)
-    expect(muted.sound).toBe(false)
-    expect(muted.flashed.size).toBe(0)
-    expect(muted.notify).toBeUndefined()
+    expect(seen.filter([messageEvent()], 100)).toHaveLength(1)
+    expect(seen.filter([messageEvent()], 100)).toEqual([])
   })
 
-  it('records a held/hidden replacement id so a later same-id message raises no alert (F3-6)', () => {
+  it('records a held/hidden replacement id so a later same-id message is dropped', () => {
     const seen = new SeenMessageIds()
     // An unbuffered held replacement surfaces a visible row; its id must be remembered.
     const replace: ChatEvent = {
@@ -239,30 +133,15 @@ describe('SeenMessageIds', () => {
       message: message({ held: { actions: [] } })
     }
     expect(seen.filter([replace], 100)).toHaveLength(1) // the replace itself passes through
-
-    const live = seen.filter([messageEvent()], 100)
-    expect(live).toEqual([]) // a later same-id message is dropped before the alert policy
-    expect(processEvents(live, alerting).sound).toBe(false)
+    // A later same-id message is dropped before the alert policy.
+    expect(seen.filter([messageEvent()], 100)).toEqual([])
   })
 
-  it('does not record a plain (approved/edited) replacement id (F3-6)', () => {
+  it('does not record a plain (approved/edited) replacement id', () => {
     const seen = new SeenMessageIds()
     // A plain replacement creates no row in the renderer, so it must not pre-empt a real message.
     seen.filter([{ kind: 'replace', channelId: 'c', message: message() }], 100)
     expect(seen.filter([messageEvent()], 100)).toHaveLength(1)
-  })
-
-  it('marks backlog ids as seen so the overlapping live delivery raises no alerts', () => {
-    const seen = new SeenMessageIds()
-    // Backlog fold: filter marks the ids; the caller tags via processEvents but ignores alerts.
-    const backlog = seen.filter([messageEvent()], 100)
-    processEvents(backlog, alerting)
-    const folded = backlog[0]
-    expect(folded?.kind === 'message' ? folded.message.flagged : undefined).toBe(true)
-
-    const live = seen.filter([messageEvent()], 100)
-    expect(live).toEqual([])
-    expect(processEvents(live, alerting).added).toBe(0)
   })
 
   it('tracks channels independently and passes non-message events through', () => {

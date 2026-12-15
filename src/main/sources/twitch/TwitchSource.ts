@@ -1,7 +1,12 @@
 import { ApiClient } from '@twurple/api'
 import { ChatClient, type ChatClientOptions } from '@twurple/chat'
 import type { ChatAction, ChatMessage, Platform, SendReply, UserProfile } from '@shared/model'
-import { BaseChatSource, type CurrentStream } from '@main/sources/ChatSource'
+import { LiveMessageIds } from '@shared/identity'
+import {
+  BaseChatSource,
+  type CurrentStream,
+  type UnattendedBanResult
+} from '@main/sources/ChatSource'
 import { channelId, normalizeTarget } from '@main/sources/channelId'
 import { debugLog } from '@main/debugLog'
 import {
@@ -12,6 +17,7 @@ import {
   normalizeTwitchNotice,
   normalizeTwitchSub,
   normalizeTwitchSubGift,
+  twitchClearTarget,
   type NormalizeOptions,
   type TwitchMenuContext,
   type TwitchUserNotice
@@ -26,6 +32,8 @@ import type { HelixFetch, TwitchAuthManager } from '@main/sources/twitch/TwitchA
 import type { TwitchBadgeProvider } from '@main/sources/twitch/TwitchBadgeProvider'
 import type { TwitchCheermoteProvider } from '@main/sources/twitch/TwitchCheermoteProvider'
 import type { TwitchEmoteProvider } from '@main/sources/twitch/TwitchEmoteProvider'
+import { buildLiveStatus, type LiveStatus } from '@main/sources/liveStatus'
+import { proxiedFetch } from '@main/net/proxy'
 
 interface Unbindable {
   unbind(): void
@@ -142,6 +150,33 @@ function actionError(error: unknown, label: string): Error {
 }
 
 /**
+ * The reason in a Helix error answer (`{"error", "status", "message"}`), else its HTTP status.
+ * The request has been answered by then, so a body that can't be read only loses the reason.
+ */
+async function helixErrorReason(response: Response): Promise<string> {
+  try {
+    const parsed: unknown = JSON.parse(await response.text())
+    const message = (parsed as { message?: unknown } | null)?.message
+    if (typeof message === 'string' && message !== '') {
+      return message
+    }
+  } catch {
+    // Fall through to the status.
+  }
+  return `HTTP ${response.status}`
+}
+
+/** The broadcast Helix last reported live. */
+interface LiveBroadcast {
+  viewers: number
+  streamId: string
+  startedAt: number
+  title: string
+  /** Helix `game_name`: the category, `''` when none is set. */
+  category: string
+}
+
+/**
  * Reads a Twitch channel's chat over IRC. Connects anonymously (read-only) when
  * logged out, or authenticated (read + send) once {@link TwitchAuthManager} has
  * credentials. Reconnect after login to switch modes.
@@ -165,9 +200,10 @@ export class TwitchSource extends BaseChatSource {
   #intentionalQuit = false
   // One re-login hint per connect when the Helix mod check is rejected for missing scopes.
   #modScopeNoticeShown = false
-  // Whether the logged-in user mods this channel, resolved once per login (keyed by user id;
-  // shared as a promise so concurrent right-clicks don't race duplicate Helix lookups).
-  #modStatus: { userId: string; isMod: Promise<boolean> } | undefined
+  // The Helix moderator check for the logged-in user (keyed by user id; shared as a promise so
+  // concurrent right-clicks don't race duplicate Helix lookups). Only a "moderator" answer is kept
+  // for the login; any other answer is dropped once it arrives, so the next check asks again.
+  #modStatus: { userId: string; isMod: Promise<boolean | undefined> } | undefined
   readonly #avatars = new TwitchAvatarProvider(
     () => this.#apiClient(),
     // Avatars resolve after the author's first messages already rendered; announce each one so
@@ -191,13 +227,18 @@ export class TwitchSource extends BaseChatSource {
   // Bounded so a very long session can't grow it unboundedly.
   readonly #announcedCommunityGifts = new Set<string>()
   // Latest Helix stream-live poll result; undefined = not live (or never polled / logged out).
-  #live: { viewers: number; streamId: string; startedAt: number; title: string } | undefined
+  #live: LiveBroadcast | undefined
   #liveTimer: NodeJS.Timeout | undefined
   // Bumped on every connect/disconnect so a stale poll chain (or in-flight call) stops itself.
   #pollGeneration = 0
   // Bumped on every connect/disconnect so an in-flight recent-messages fetch from a superseded
   // connection can't emit history into a newer one.
   #historyGeneration = 0
+  // Ids of chat messages Twitch itself delivered over this source's IRC connections: the only ids
+  // a reply may name as its parent (the history service and the renderer are not Twitch). Bounded
+  // (LIVE_IDS_PER_CHAT, oldest forgotten first); kept across reconnects, since a reconnect does not
+  // make an id less Twitch's, and gone with the source when its column is removed.
+  readonly #liveIds = new LiveMessageIds()
   readonly #historyEnabled: () => boolean
   readonly #rawSink: ((line: string, source: TwitchRawLineSource) => void) | undefined
   readonly #persistedStreamerKey: string | undefined
@@ -257,6 +298,13 @@ export class TwitchSource extends BaseChatSource {
         if (msg.command === 'USERNOTICE' && msg.tags.get('msg-id') === 'anongiftpaidupgrade') {
           this.#anonGiftUpgrade(msg.tags)
         }
+        // The room state sent on join names the room, so a quiet column signed out (no Helix
+        // lookup) gets its emote scope without waiting for a chat message. A settings change can
+        // send one without the tag; that leaves the room as it was.
+        const roomStateRoom = msg.command === 'ROOMSTATE' ? msg.tags.get('room-id') : undefined
+        if (roomStateRoom !== undefined && roomStateRoom !== '') {
+          this.#takeRoomId(roomStateRoom)
+        }
       }),
       client.onConnect(() => {
         this.#setConnected()
@@ -294,14 +342,12 @@ export class TwitchSource extends BaseChatSource {
           return
         }
         const roomId = msg.channelId ?? undefined
-        if (roomId !== undefined && roomId !== this.#roomId) {
-          this.#roomId = roomId
-          this.#emotes.ensureChannel('twitch', roomId)
-          void this.#loadChannelBadges(roomId)
-          void this.#loadChannelEmotes(roomId)
+        if (roomId !== undefined) {
+          this.#takeRoomId(roomId)
         }
         const message = normalizeTwitchMessage(this.id, text, msg, this.#normalizeOptions())
         message.fragments = this.#emotes.tokenize(message.fragments, 'twitch', this.#roomId)
+        this.#liveIds.add(message.id)
         this.emitMessage(message)
         this.#bufferPendingReward(message)
       }),
@@ -404,9 +450,10 @@ export class TwitchSource extends BaseChatSource {
           `${upgradeInfo.displayName} earned a new bits badge (${upgradeInfo.threshold} bits)`
         )
       }),
-      client.onMessageRemove((channel, messageId) => {
+      // Each removal carries the time Twitch sent it, when its line has one.
+      client.onMessageRemove((channel, messageId, msg) => {
         if (this.#matches(channel)) {
-          this.emitClear({ messageId })
+          this.emitClear(twitchClearTarget({ messageId }, msg.tags))
         }
       }),
       // CLEARCHAT: a ban/timeout purges the target user's lines; without a target, the whole chat.
@@ -416,7 +463,7 @@ export class TwitchSource extends BaseChatSource {
         }
         const userId = msg.targetUserId
         if (userId !== null) {
-          this.emitClear({ userId })
+          this.emitClear(twitchClearTarget({ userId }, msg.tags))
         }
       }),
       client.onBan((channel, _user, msg) => {
@@ -425,12 +472,12 @@ export class TwitchSource extends BaseChatSource {
         }
         const userId = msg.targetUserId
         if (userId !== null) {
-          this.emitClear({ userId })
+          this.emitClear(twitchClearTarget({ userId }, msg.tags))
         }
       }),
-      client.onChatClear((channel) => {
+      client.onChatClear((channel, msg) => {
         if (this.#matches(channel)) {
-          this.emitClear({})
+          this.emitClear(twitchClearTarget({}, msg.tags))
         }
       }),
       // Twitch acknowledges sends only by rejecting them via NOTICE; surface those so the
@@ -620,6 +667,14 @@ export class TwitchSource extends BaseChatSource {
   /** Deliver one already-within-limit message, bounded by {@link SEND_TIMEOUT_MS}, and echo it. */
   async #say(client: ChatClient, text: string, reply?: SendReply): Promise<void> {
     const replyTo = reply?.parentId
+    // Decided here, where the line goes out, from what this source received: the caller's word
+    // that the parent is a real message is not enough, and a reply publishes its parent's id.
+    if (replyTo !== undefined && !this.#liveIds.has(replyTo)) {
+      throw new Error(
+        'That message did not arrive live in this session, so it can’t be replied to — ' +
+          'message not sent'
+      )
+    }
     let timer: NodeJS.Timeout | undefined
     let timedOut = false
     const timeout = new Promise<never>((_, reject) => {
@@ -656,18 +711,21 @@ export class TwitchSource extends BaseChatSource {
   /**
    * Right-click moderation actions for a message: remove / timeout / ban, offered only when the
    * signed-in account can moderate this channel — the broadcaster always can; anyone else per
-   * Helix's moderated-channels list, cached per login. Empty when logged out or for viewers
-   * (Twitch's report/block flows are web-only). Best-effort UI, like the YouTube menu.
+   * Helix's moderated-channels list (a "moderator" answer is kept per login, any other is asked
+   * again next time). Empty when logged out or for viewers (Twitch's report/block flows are
+   * web-only); undefined when the moderator check could not be made. Best-effort UI, like the
+   * YouTube menu.
    */
-  async getMessageActions(menuToken: string): Promise<ChatAction[]> {
+  async getMessageActions(menuToken: string): Promise<ChatAction[] | undefined> {
     let context: TwitchMenuContext
     try {
       context = decodeTwitchMenuToken(menuToken)
     } catch {
       return []
     }
-    if (!(await this.#canModerate())) {
-      return []
+    const canModerate = await this.#canModerate()
+    if (canModerate !== true) {
+      return canModerate === undefined ? undefined : []
     }
     // Sub/gift cards come from USERNOTICEs, which Helix cannot delete — offer only the
     // user-targeted actions there.
@@ -721,6 +779,68 @@ export class TwitchSource extends BaseChatSource {
     } catch (error) {
       throw actionError(error, `${label} for ${target.userLogin}`)
     }
+  }
+
+  /**
+   * Ban a message's author with nobody confirming it (pre-ban). Twitch has one fixed ban call, so
+   * there is no menu item to pick; what the ban needs (the moderator check, the room id, a valid
+   * token, refreshed here if it is due) is resolved first. `proceed` is asked after all of that,
+   * and the ban is one Helix request made with nothing awaited in between, so a switch to dry run
+   * or off reaches every ban not yet sent. A false answer sends nothing (`abandoned`). `refused`
+   * when the signed-in account can't ban here, or changed or logged out while this was being
+   * prepared.
+   *
+   * The request is sent once. A network failure or a 5xx answers `unconfirmed`: the ban may have
+   * taken effect, so it is never resent here. A 401/403 throws {@link actionError}'s refusal (with
+   * its status); any other answer throws Twitch's reason.
+   */
+  async runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
+    const target = decodeTwitchMenuToken(menuToken)
+    const userId = this.#auth.userId
+    if (userId === undefined || (await this.#canModerate()) !== true) {
+      return 'refused'
+    }
+    const roomId = await this.#ensureRoomId()
+    if (roomId === undefined) {
+      throw new Error(`Could not resolve the Twitch id for "${this.#login}" — try again`)
+    }
+    const accessToken = await this.#auth.accessToken()
+    const clientId = this.#auth.clientId
+    if (accessToken === undefined || clientId === undefined || this.#auth.userId !== userId) {
+      return 'refused'
+    }
+    const query = new URLSearchParams({ broadcaster_id: roomId, moderator_id: userId })
+    const init: RequestInit = {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Client-Id': clientId,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ data: { user_id: target.userId } })
+    }
+    if (!proceed()) {
+      return 'abandoned'
+    }
+    let response: Response
+    try {
+      response = await proxiedFetch(`https://api.twitch.tv/helix/moderation/bans?${query}`, init)
+    } catch (error) {
+      debugLog('twitch', 'unattended ban unconfirmed: no answer', { error: String(error) })
+      return 'unconfirmed'
+    }
+    if (response.status >= 500) {
+      debugLog('twitch', 'unattended ban unconfirmed', { status: response.status })
+      return 'unconfirmed'
+    }
+    if (!response.ok) {
+      const reason = new Error(await helixErrorReason(response))
+      throw actionError(
+        Object.assign(reason, { statusCode: response.status }),
+        `ban user for ${target.userLogin}`
+      )
+    }
+    return 'sent'
   }
 
   /**
@@ -897,8 +1017,18 @@ export class TwitchSource extends BaseChatSource {
     if (this.#live === undefined) {
       this.setStatus({ state: 'connected' })
     } else {
-      this.setStatus({ state: 'live', viewers: this.#live.viewers })
+      this.setStatus(this.#liveStatus(this.#live))
     }
+  }
+
+  /** The live status for a Helix broadcast: viewers, title, category and start time. */
+  #liveStatus(live: LiveBroadcast): LiveStatus {
+    return buildLiveStatus({
+      viewers: live.viewers,
+      title: live.title,
+      category: live.category,
+      startedAt: live.startedAt
+    })
   }
 
   /**
@@ -920,7 +1050,8 @@ export class TwitchSource extends BaseChatSource {
                 viewers: stream.viewers,
                 streamId: stream.id,
                 startedAt: stream.startDate.getTime(),
-                title: stream.title
+                title: stream.title,
+                category: stream.gameName
               }
         this.#applyLiveStatus()
       }
@@ -943,18 +1074,20 @@ export class TwitchSource extends BaseChatSource {
   #applyLiveStatus(): void {
     const status = this.currentStatus
     if (status.state === 'connected' && this.#live !== undefined) {
-      this.setStatus({ state: 'live', viewers: this.#live.viewers })
+      this.setStatus(this.#liveStatus(this.#live))
     } else if (status.state === 'live') {
-      if (this.#live === undefined) {
-        this.setStatus({ state: 'connected' })
-      } else if (status.viewers !== this.#live.viewers) {
-        this.setStatus({ state: 'live', viewers: this.#live.viewers })
-      }
+      // setStatus drops an unchanged status, so a title or category change alone is still sent.
+      this.setStatus(
+        this.#live === undefined ? { state: 'connected' } : this.#liveStatus(this.#live)
+      )
     }
   }
 
-  /** Whether the signed-in account can moderate this channel (broadcaster, or cached mod check). */
-  async #canModerate(): Promise<boolean> {
+  /**
+   * Whether the signed-in account can moderate this channel (broadcaster, or the Helix check);
+   * undefined when the check could not be made (see {@link #checkModStatus}).
+   */
+  async #canModerate(): Promise<boolean | undefined> {
     const userId = this.#auth.userId
     if (userId === undefined) {
       return false
@@ -968,17 +1101,27 @@ export class TwitchSource extends BaseChatSource {
     return this.#modStatus.isMod
   }
 
-  /** Whether the user mods this channel, per Helix "Get Moderated Channels". */
-  async #checkModStatus(userId: string): Promise<boolean> {
+  /**
+   * Whether the user mods this channel, per Helix "Get Moderated Channels"; false too when Helix
+   * refuses the check (401/403: the login lacks the scope until a re-login). Undefined when the
+   * check could not be made (no client or room id, a network or other failure). Only a true
+   * answer stays in {@link #modStatus}.
+   */
+  async #checkModStatus(userId: string): Promise<boolean | undefined> {
     try {
       const api = this.#apiClient()
       const roomId = await this.#ensureRoomId()
       if (api === undefined || roomId === undefined) {
         this.#modStatus = undefined
-        return false
+        return undefined
       }
       const channels = await api.moderation.getModeratedChannelsPaginated(userId).getAll()
-      return channels.some((channel) => channel.id === roomId)
+      const isMod = channels.some((channel) => channel.id === roomId)
+      if (!isMod) {
+        // The account may be made a moderator mid-stream: the next check asks Helix again.
+        this.#modStatus = undefined
+      }
+      return isMod
     } catch (error) {
       // A 401/403 means the stored login predates `user:read:moderated_channels` — without the
       // hint a real moderator just sees an empty menu with no way to discover the re-login fix.
@@ -993,7 +1136,7 @@ export class TwitchSource extends BaseChatSource {
       // Don't cache the failure — a transient error (or a re-login) gets a fresh check on the
       // next menu open.
       this.#modStatus = undefined
-      return false
+      return statusCode === 401 || statusCode === 403 ? false : undefined
     }
   }
 
@@ -1031,6 +1174,20 @@ export class TwitchSource extends BaseChatSource {
       await this.#cheermotes.ensureChannel(this.#roomId, helix)
       void this.#loadChannelEmotes(this.#roomId)
     }
+  }
+
+  /**
+   * Take the room id the live chat connection reported, from a chat message or the join room
+   * state, and load that room's emotes and badges when it is new. Never fed from the backlog.
+   */
+  #takeRoomId(roomId: string): void {
+    if (roomId === this.#roomId) {
+      return
+    }
+    this.#roomId = roomId
+    this.#emotes.ensureChannel('twitch', roomId)
+    void this.#loadChannelBadges(roomId)
+    void this.#loadChannelEmotes(roomId)
   }
 
   /** This channel's numeric user/room id, resolved (and remembered) via Helix on first need. */

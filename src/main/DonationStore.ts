@@ -8,6 +8,7 @@ import {
   DONATION_RETENTION
 } from '@shared/donations'
 import { donationFrom } from '@shared/donationFrom'
+import { canonicalAuthorId } from '@shared/identity'
 import { membershipDedupKey } from '@shared/membershipKey'
 import { legacyStreamerKey, normaliseStreamerKey } from '@shared/streamerKey'
 
@@ -423,7 +424,9 @@ function sanitizeDonation(value: unknown): Donation | undefined {
     platform: platform as Platform,
     kind: kind as DonationKind,
     author: {
-      id: typeof author['id'] === 'string' ? author['id'] : '',
+      // A YouTube author stored under a bare name by an earlier build gets the `name:` key such
+      // an author carries today, so old and new records of one person share a key.
+      id: typeof author['id'] === 'string' ? canonicalAuthorId(platform, author['id']) : '',
       displayName: typeof author['displayName'] === 'string' ? author['displayName'] : ''
     },
     timestamp,

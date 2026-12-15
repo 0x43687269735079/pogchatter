@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatterSummary } from '@shared/chatterStats'
-import { viewChatters } from '@renderer/chatterStatsView'
+import type { ChatMessage } from '@shared/model'
+import { statsAuthor, viewChatters } from '@renderer/chatterStatsView'
 
 const row = (id: string, name: string, streams: number, messages: number, lastSeen: number) =>
   ({ id, name, streams, messages, firstSeen: 0, lastSeen }) satisfies ChatterSummary
@@ -31,7 +32,7 @@ describe('viewChatters', () => {
   it('filters by name case-insensitively, or by exact channel id', () => {
     expect(viewChatters(all, 'streams', 'bob').map((c) => c.name)).toEqual(['@Bobby'])
     expect(viewChatters(all, 'streams', ` ${ada.id} `).map((c) => c.name)).toEqual(['@ada'])
-    expect(viewChatters(all, 'streams', 'UCaaa')).toEqual([])
+    expect(viewChatters(all, 'streams', 'UCaaa')).toEqual([]) // invalid-id fixture: a prefix
   })
 
   it('caps the rows and leaves the input untouched', () => {
@@ -41,5 +42,49 @@ describe('viewChatters', () => {
 
   it('shows nothing for no chatters', () => {
     expect(viewChatters([], 'streams', '')).toEqual([])
+  })
+})
+
+describe('statsAuthor', () => {
+  const message = (
+    id: string,
+    authorId: string,
+    extra: Partial<ChatMessage> = {}
+  ): ChatMessage => ({
+    id,
+    platform: 'youtube',
+    channelId: 'youtube:@somecreator',
+    timestamp: 1,
+    author: {
+      id: authorId,
+      name: `@name-${id}`,
+      displayName: `@name-${id}`,
+      avatarUrl: `https://yt3.ggpht.com/${id}`,
+      badges: [{ type: 'member', label: 'Member' }],
+      roles: { broadcaster: false, moderator: true }
+    },
+    fragments: [{ type: 'text', text: 'hi' }],
+    ...extra
+  })
+
+  it('reuses the newest buffered author for that chatter, with their badges and roles', () => {
+    const buffered = [message('m1', ada.id), message('m2', bob.id), message('m3', ada.id)]
+    expect(statsAuthor(ada, buffered)).toBe(buffered[2]?.author)
+  })
+
+  it('skips system lines that carry the chatter id', () => {
+    const buffered = [message('m1', ada.id), message('m2', ada.id, { system: true })]
+    expect(statsAuthor(ada, buffered)).toBe(buffered[0]?.author)
+  })
+
+  it('builds a plain author from the stats row when nothing is buffered', () => {
+    expect(statsAuthor(cara, [message('m1', bob.id)])).toEqual({
+      id: cara.id,
+      name: '@cara',
+      displayName: '@cara',
+      badges: [],
+      roles: { broadcaster: false, moderator: false }
+    })
+    expect(statsAuthor(cara, []).id).toBe(cara.id)
   })
 })

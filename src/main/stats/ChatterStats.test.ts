@@ -93,6 +93,10 @@ describe('ChatterStats', () => {
     const store = stats()
     const skipped = [
       chat(ADA, '@ada', 1, { system: true }),
+      // Membership and gift cards are ordinary lines now, and still not chat.
+      chat(ADA, '@ada', 1, { highlight: { kind: 'membership' } }),
+      chat(ADA, '@ada', 1, { highlight: { kind: 'membership', notAPurchase: true } }),
+      chat(ADA, '@ada', 1, { highlight: { kind: 'membership_gift', count: 5 } }),
       chat(ADA, '@ada', 2, { moderationNotice: true }),
       chat(ADA, '@ada', 3, { held: { actions: [] } }),
       chat(ADA, '@ada', 4, { backlog: true }),

@@ -8,7 +8,15 @@ import {
   type ChatUser,
   type ParsedMessageTextPart
 } from '@twurple/chat'
-import type { Author, Badge, ChatMessage, Fragment, Highlight, ReplyContext } from '@shared/model'
+import type {
+  Author,
+  Badge,
+  ChatMessage,
+  ClearTarget,
+  Fragment,
+  Highlight,
+  ReplyContext
+} from '@shared/model'
 import { isHttpsImageFrom } from '@main/net/imageUrl'
 
 /**
@@ -271,6 +279,15 @@ function toBadges(user: ChatUser, resolve?: BadgeResolver): Badge[] {
   return badges
 }
 
+/** Twitch's `user-type` tag values and badge sets for Twitch's own staff (IRC tags reference). */
+const STAFF_TYPES = new Set(['staff', 'admin', 'global_mod'])
+
+function isStaff(user: ChatUser): boolean {
+  return (
+    STAFF_TYPES.has(user.userType ?? '') || [...STAFF_TYPES].some((type) => user.badges.has(type))
+  )
+}
+
 function toAuthor(user: ChatUser, options: NormalizeOptions): Author {
   const author: Author = {
     id: user.userId,
@@ -283,6 +300,9 @@ function toAuthor(user: ChatUser, options: NormalizeOptions): Author {
       vip: user.isVip,
       subscriber: user.isSubscriber || user.isFounder
     }
+  }
+  if (isStaff(user)) {
+    author.roles.staff = true
   }
   // Only carry a platform-provided colour; the renderer falls back to a theme palette.
   if (user.color) {
@@ -381,6 +401,37 @@ function tierLabel(plan: string): string | undefined {
   }
 }
 
+/**
+ * Mark the message's time as Twitch's own when the line carried a usable `tmi-sent-ts` tag. Twurple
+ * builds `date` from that tag alone (`new Date(Number(tag))`), so without one the time is not a
+ * platform time (and `date` is invalid). A tag beyond the largest date also gives an invalid
+ * `date`, so the message's built time has to be a real one too.
+ */
+function markPlatformTime(message: ChatMessage, tags: Map<string, string>): void {
+  const sent = tags.get('tmi-sent-ts')
+  const ms = sent === undefined ? Number.NaN : Number(sent)
+  if (Number.isFinite(ms) && ms > 0 && Number.isFinite(message.timestamp)) {
+    message.platformTimestamp = true
+  }
+}
+
+/**
+ * A removal (CLEARCHAT: ban, timeout, chat clear; CLEARMSG: one message) with the time Twitch sent
+ * it, when the line carried a usable `tmi-sent-ts` tag. The tag is read directly: Twurple's
+ * `ClearChat.date` and `ClearMsg.date` are `new Date(Number(tag))`, an invalid date without one.
+ * Without a usable tag the target is returned as it is, with no time.
+ *
+ * Args:
+ *   target: What was removed.
+ *   tags: The IRC tags of the CLEARCHAT or CLEARMSG line (Twurple's `msg.tags`).
+ */
+export function twitchClearTarget(target: ClearTarget, tags: Map<string, string>): ClearTarget {
+  const sent = tags.get('tmi-sent-ts')
+  const ms = sent === undefined ? Number.NaN : Number(sent)
+  const usable = Number.isFinite(ms) && ms > 0 && Number.isFinite(new Date(ms).getTime())
+  return usable ? { ...target, sentAt: ms } : target
+}
+
 /** The shared skeleton of a USERNOTICE-derived message (sub, resub, gift): identity + moderation. */
 function fromUserNotice(
   sourceId: string,
@@ -395,6 +446,7 @@ function fromUserNotice(
     author: toAuthor(msg.userInfo, options),
     fragments: []
   }
+  markPlatformTime(message, msg.tags)
   applyIdentity(message, msg.userInfo, options, true)
   return message
 }
@@ -542,6 +594,7 @@ export function normalizeTwitchMessage(
     // typing "Cheer100" in a plain message would render as a cheer.
     fragments: toFragments(text, msg, msg.bits > 0 ? options.cheermotes : undefined)
   }
+  markPlatformTime(message, msg.tags)
 
   applyIdentity(message, msg.userInfo, options, false)
 

@@ -4,6 +4,7 @@ import {
   memo,
   type ReactElement,
   type ReactNode,
+  useContext,
   useState
 } from 'react'
 import type { ChatMessage, Fragment as Frag, HeldAction, HeldActionHandler } from '@shared/model'
@@ -13,7 +14,9 @@ import { EmoteImg } from '@renderer/components/EmoteImg'
 import { GifImg } from '@renderer/components/GifImg'
 import { atName, clockHM } from '@renderer/format'
 import { contrastText, darken } from '@renderer/color'
-import { nameColor } from '@renderer/theme'
+import { RenderPrefsContext } from '@renderer/renderPrefs'
+import { authorNameColor, readableNameColor } from '@renderer/theme'
+import { noteKey } from '@renderer/userNotes'
 
 const PROVIDER_DOT: Record<string, string | undefined> = {
   '7tv': '#1bb8c4',
@@ -174,6 +177,111 @@ interface MessageRowProps {
 }
 
 /**
+ * The markers a moderator reviews by, shown on every kind of row with an author: a moderator note
+ * on the author (✎), and a flag for review (⚑) with why — a watchlist term or a new account.
+ */
+function ReviewTags({ message }: { message: ChatMessage }): ReactElement | null {
+  const { notes } = useContext(RenderPrefsContext)
+  const hasNote = notes.has(noteKey(message.platform, message.author.id))
+  if (!hasNote && message.flagged !== true) {
+    return null
+  }
+  return (
+    <>
+      {hasNote ? (
+        <span className="pc-note-tag" title="Has a moderator note — open the user card to read it">
+          ✎
+        </span>
+      ) : null}
+      {message.flagged === true ? (
+        <span className="pc-flag-tag" title={flagTitle(message)}>
+          ⚑
+        </span>
+      ) : null}
+    </>
+  )
+}
+
+/** What the markers of one row need beyond its message. */
+interface RowMarkersProps {
+  message: ChatMessage
+  monitored: boolean
+  originLabel?: string | undefined
+  originColor?: string | undefined
+  onOriginClick?: ((channelId: string, messageId: string) => void) | undefined
+  /**
+   * The row is a card (Super Chat, membership, sub, bits, held): its markers sit on the card's own
+   * colour, so each gets an opaque backing it is readable on whatever that colour is.
+   */
+  card?: boolean
+}
+
+/**
+ * The markers every kind of row leads with, in one order: where it came from (combined views),
+ * first-message, monitored author (👁), the review markers, and the moderator-removed badge.
+ */
+function RowMarkers({
+  message,
+  monitored,
+  originLabel,
+  originColor,
+  onOriginClick,
+  card
+}: RowMarkersProps): ReactElement {
+  const { theme } = useContext(RenderPrefsContext)
+  // The origin colour is corrected to read on the theme's background, like a chatter's name.
+  const origin =
+    originColor === undefined ? undefined : (readableNameColor(originColor, theme) ?? 'var(--fg)')
+  const markers = (
+    <>
+      {originLabel !== undefined ? (
+        <button
+          type="button"
+          className="pc-origin"
+          style={{ color: origin, borderColor: origin }}
+          title={`From ${originLabel} — click to open its chat`}
+          onClick={(event) => {
+            event.stopPropagation()
+            onOriginClick?.(message.channelId, message.id)
+          }}
+        >
+          {originLabel}
+        </button>
+      ) : null}
+      {message.highlight?.kind === 'first_message' ? (
+        <span className="pc-fm-tag">FIRST</span>
+      ) : null}
+      {monitored ? (
+        <span className="pc-mon-tag" title="Monitored user">
+          👁
+        </span>
+      ) : null}
+      <ReviewTags message={message} />
+      {message.deleted === true ? (
+        <span className="pc-del-tag" title="Hidden by a moderator — visible to you only">
+          HIDDEN
+        </span>
+      ) : null}
+    </>
+  )
+  return card === true ? <span className="pc-card-tags">{markers}</span> : markers
+}
+
+/** A card's class list: its own classes plus the monitored and moderator-removed accents. */
+function cardClass(base: string, message: ChatMessage, monitored: boolean): string {
+  return `${base}${monitored ? ' mon' : ''}${message.deleted === true ? ' del' : ''}`
+}
+
+/** Every reason a row is flagged for review: a watchlist term, an account-age flag, or both. */
+function flagTitle(message: ChatMessage): string {
+  const reasons = [
+    ...(message.termMatch === true ? ['matched a moderation term'] : []),
+    ...(message.flagReason !== undefined ? [message.flagReason] : [])
+  ]
+  return reasons.length === 0 ? 'Flagged for review' : `Flagged for review: ${reasons.join('; ')}`
+}
+
+/**
  * A YouTube automod "held for review" message: a compact card with the review header, the message,
  * and YouTube's Show / keep-Hidden review buttons. Both decisions are reversible, so they run on a
  * single click. Per-author moderation (remove/timeout/hide) isn't repeated here — right-click (or the
@@ -184,17 +292,23 @@ interface MessageRowProps {
 function HeldCard({
   message,
   palette,
+  monitored,
+  markers,
   onContextMenu,
   onHeldAction
 }: {
   message: ChatMessage
   palette: readonly string[]
+  monitored: boolean
+  /** The row's shared markers (see {@link RowMarkers}). */
+  markers: ReactNode
   onContextMenu?: ((message: ChatMessage, x: number, y: number) => void) | undefined
   onHeldAction?: HeldActionHandler | undefined
 }): ReactElement {
   const held = message.held
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
+  const { theme } = useContext(RenderPrefsContext)
   const name = message.author.displayName
 
   async function run(action: HeldAction): Promise<void> {
@@ -219,7 +333,7 @@ function HeldCard({
 
   return (
     <div
-      className="pc-held"
+      className={cardClass('pc-held', message, monitored)}
       data-msgid={message.id}
       onContextMenu={
         onContextMenu !== undefined
@@ -237,11 +351,12 @@ function HeldCard({
             <Avatar name={message.author.name} url={message.author.avatarUrl} palette={palette} />
             <span
               className="pc-user"
-              style={{ color: message.author.color ?? nameColor(name, palette) }}
+              style={{ color: authorNameColor(message.author, name, theme, palette) }}
             >
               {atName(name)}
             </span>
             <Badges badges={message.author.badges} />
+            {markers}
             <span className="pc-time">{clockHM(message.timestamp)}</span>
           </div>
           <div className="pc-held-text">{renderFragments(message.fragments)}</div>
@@ -284,6 +399,7 @@ export const MessageRow = memo(function MessageRow({
   inThread,
   threadReplyCount
 }: MessageRowProps): ReactElement {
+  const { theme } = useContext(RenderPrefsContext)
   const handleContextMenu =
     onContextMenu !== undefined
       ? (event: React.MouseEvent): void => {
@@ -294,6 +410,18 @@ export const MessageRow = memo(function MessageRow({
   const time = clockHM(message.timestamp)
   const name = message.author.displayName
   const highlight = message.highlight
+  const monitored = monitoredKeys?.has(`${message.platform}:${message.author.id}`) === true
+  // Every card leads with the same markers as a plain row, on a backing of their own.
+  const cardMarkers = (
+    <RowMarkers
+      message={message}
+      monitored={monitored}
+      originLabel={originLabel}
+      originColor={originColor}
+      onOriginClick={onOriginClick}
+      card
+    />
+  )
 
   // A YouTube automod "held for review" message renders as its own card with inline approve/remove
   // actions; the ⋮ menu (handleContextMenu) still offers per-author moderation (hide/ban/timeout).
@@ -302,6 +430,8 @@ export const MessageRow = memo(function MessageRow({
       <HeldCard
         message={message}
         palette={palette}
+        monitored={monitored}
+        markers={cardMarkers}
         onContextMenu={onContextMenu}
         onHeldAction={onHeldAction}
       />
@@ -312,8 +442,13 @@ export const MessageRow = memo(function MessageRow({
     const base = highlight.color ?? '#1976d2'
     const fg = contrastText(base)
     return (
-      <div className="pc-hl" data-msgid={message.id} onContextMenu={handleContextMenu}>
+      <div
+        className={cardClass('pc-hl', message, monitored)}
+        data-msgid={message.id}
+        onContextMenu={handleContextMenu}
+      >
         <div className="pc-sc-head" style={{ background: darken(base, 0.18), color: fg }}>
+          {cardMarkers}
           <span className="nm">{atName(name)}</span>
           <span className="pc-sc-time">{time}</span>
           <span className="amt">{highlight.displayAmount ?? ''}</span>
@@ -337,13 +472,14 @@ export const MessageRow = memo(function MessageRow({
     const hasBody = message.fragments.length > 0
     return (
       <div
-        className="pc-hl pc-hl-member-card"
+        className={cardClass('pc-hl pc-hl-member-card', message, monitored)}
         data-msgid={message.id}
         onContextMenu={handleContextMenu}
       >
         <div className="pc-hl-line pc-hl-member">
           <span className="ic">✦</span>
           <span>
+            {cardMarkers}
             <b>{atName(name)}</b> <span className="pc-member-head">{label}</span>
           </span>
         </div>
@@ -359,6 +495,7 @@ export const MessageRow = memo(function MessageRow({
       <>
         <span className="ic">★</span>
         <span>
+          {cardMarkers}
           <b>{atName(name)}</b> {highlight.headerText ?? 'subscribed'}
           {highlight.tier !== undefined ? ` (${highlight.tier})` : ''}
           {highlight.months !== undefined ? ` · ${highlight.months}mo` : ''}
@@ -369,7 +506,7 @@ export const MessageRow = memo(function MessageRow({
     if (message.fragments.length > 0) {
       return (
         <div
-          className="pc-hl pc-hl-member-card"
+          className={cardClass('pc-hl pc-hl-member-card', message, monitored)}
           data-msgid={message.id}
           onContextMenu={handleContextMenu}
         >
@@ -380,7 +517,7 @@ export const MessageRow = memo(function MessageRow({
     }
     return (
       <div
-        className="pc-hl pc-hl-line pc-hl-sub"
+        className={cardClass('pc-hl pc-hl-line pc-hl-sub', message, monitored)}
         data-msgid={message.id}
         onContextMenu={handleContextMenu}
       >
@@ -392,14 +529,19 @@ export const MessageRow = memo(function MessageRow({
   if (highlight?.kind === 'bits') {
     const count = highlight.amount ?? 0
     return (
-      <div className="pc-bits" data-msgid={message.id} onContextMenu={handleContextMenu}>
+      <div
+        className={cardClass('pc-bits', message, monitored)}
+        data-msgid={message.id}
+        onContextMenu={handleContextMenu}
+      >
         <span className="pc-time">{time}</span>
         <Avatar name={message.author.name} url={message.author.avatarUrl} palette={palette} />
         <span className="pc-body-txt">
+          {cardMarkers}
           <Badges badges={message.author.badges} />
           <span
             className="pc-user"
-            style={{ color: message.author.color ?? nameColor(name, palette) }}
+            style={{ color: authorNameColor(message.author, name, theme, palette) }}
           >
             {atName(name)}
           </span>
@@ -435,9 +577,8 @@ export const MessageRow = memo(function MessageRow({
   }
 
   const isFirst = highlight?.kind === 'first_message'
-  const monitored = monitoredKeys?.has(`${message.platform}:${message.author.id}`) === true
   const color =
-    message.self === true ? 'var(--accent)' : (message.author.color ?? nameColor(name, palette))
+    message.self === true ? 'var(--accent)' : authorNameColor(message.author, name, theme, palette)
   const classes = ['pc-msg']
   if (message.self === true) {
     classes.push('you')
@@ -489,36 +630,13 @@ export const MessageRow = memo(function MessageRow({
         <span className="pc-time">{time}</span>
         <Avatar name={message.author.name} url={message.author.avatarUrl} palette={palette} />
         <span className="pc-body-txt">
-          {originLabel !== undefined ? (
-            <button
-              type="button"
-              className="pc-origin"
-              style={{ color: originColor, borderColor: originColor }}
-              title={`From ${originLabel} — click to open its chat`}
-              onClick={(event) => {
-                event.stopPropagation()
-                onOriginClick?.(message.channelId, message.id)
-              }}
-            >
-              {originLabel}
-            </button>
-          ) : null}
-          {isFirst ? <span className="pc-fm-tag">FIRST</span> : null}
-          {monitored ? (
-            <span className="pc-mon-tag" title="Monitored user">
-              👁
-            </span>
-          ) : null}
-          {message.flagged === true ? (
-            <span className="pc-flag-tag" title="Matched a moderation term — review">
-              ⚑
-            </span>
-          ) : null}
-          {message.deleted === true ? (
-            <span className="pc-del-tag" title="Hidden by a moderator — visible to you only">
-              HIDDEN
-            </span>
-          ) : null}
+          <RowMarkers
+            message={message}
+            monitored={monitored}
+            originLabel={originLabel}
+            originColor={originColor}
+            onOriginClick={onOriginClick}
+          />
           {threadReplyCount !== undefined ? (
             <span
               className="pc-thread-tag"

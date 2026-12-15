@@ -17,19 +17,19 @@ function chunk(entries: unknown[]): string {
 
 describe('signaler request encoding', () => {
   it('builds the topic from a video id', () => {
-    expect(topicFor('EWrX250Zhko')).toBe('chat~EWrX250Zhko')
+    expect(topicFor('synthVid00A')).toBe('chat~synthVid00A')
   })
 
   it('encodes the chooseServer body (current API shape)', () => {
-    expect(chooseServerBody('chat~EWrX250Zhko')).toBe(
-      '[[null,null,null,[9,5],null,[["youtube_live_chat_web"],[1],[[["chat~EWrX250Zhko"]]]]],null,null,0]'
+    expect(chooseServerBody('chat~synthVid00A')).toBe(
+      '[[null,null,null,[9,5],null,[["youtube_live_chat_web"],[1],[[["chat~synthVid00A"]]]]],null,null,0]'
     )
   })
 
   it('encodes the bind body with the string request id and TYPE_BOOL-safe nesting', () => {
     const data =
-      '[[["1",[null,null,null,[9,5],null,[["youtube_live_chat_web"],[1],[[["chat~EWrX250Zhko"]]]],null,null,1],null,3]]]'
-    expect(bindBody('chat~EWrX250Zhko')).toBe(
+      '[[["1",[null,null,null,[9,5],null,[["youtube_live_chat_web"],[1],[[["chat~synthVid00A"]]]],null,null,1],null,3]]]'
+    expect(bindBody('chat~synthVid00A')).toBe(
       `count=1&ofs=0&req0___data__=${encodeURIComponent(data)}`
     )
   })

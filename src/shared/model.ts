@@ -8,7 +8,7 @@
 // compile time and never exists at runtime.
 import type { Donation, DonationsSnapshot, RateTable } from '@shared/donations'
 import type { ChatterStatsResult } from '@shared/chatterStats'
-import type { UserHistoryProgress, UserHistoryResult } from '@shared/userHistory'
+import type { UserHistoryProgress, UserHistoryResult, UserHistoryScope } from '@shared/userHistory'
 
 export type Platform = 'twitch' | 'youtube'
 
@@ -25,6 +25,8 @@ export interface Badge {
 export interface AuthorRoles {
   broadcaster: boolean
   moderator: boolean
+  /** Twitch staff, admin or global moderator (never auto-moderated). */
+  staff?: boolean
   vip?: boolean
   /** Twitch subscriber. */
   subscriber?: boolean
@@ -61,6 +63,12 @@ export type Fragment =
       /** Overlay/zero-width emote stacked on the preceding emote. */
       zeroWidth?: boolean
       animated?: boolean
+      /**
+       * Set on an emote the emote engine matched from a word of text against its catalogues, and
+       * on no other: an emote the platform tagged, a cheer's artwork and an emote rebuilt from the
+       * chat log have none. Only a matched emote is resolved again when the catalogues change.
+       */
+      matched?: true
     }
   | { type: 'mention'; text: string; userId?: string }
   /** A hyperlink — rendered as a clickable link (used for Twitch GIFs). */
@@ -168,8 +176,15 @@ export interface ChatMessage {
   menuToken?: string
   /** Set when the message matched a highlight rule; carries the resolved accent colour. */
   ping?: { color: string }
-  /** Set when the message matched a moderation watchlist term — flagged for a moderator to review. */
+  /**
+   * Set when the message is flagged for a moderator to review: it matched a moderation watchlist
+   * term ({@link termMatch}), its author was flagged as a new account ({@link flagReason}), or both.
+   */
   flagged?: boolean
+  /** Set when the message matched a moderation watchlist term. */
+  termMatch?: boolean
+  /** Why the author was flagged, independent of any watchlist term (e.g. "account under 7 days old"). */
+  flagReason?: string
   /**
    * Set on a YouTube message YouTube's automod held for review (only delivered to moderators/the
    * broadcaster): the explanatory header plus YouTube's own inline approve/remove actions. The
@@ -189,6 +204,26 @@ export interface ChatMessage {
    * received live: slotted into chronological position on arrival, and never alerted or auto-moderated.
    */
   backlog?: boolean
+  /**
+   * A YouTube message from the chat's opening snapshot (sent before this client connected), not
+   * received live: never auto-moderated.
+   */
+  snapshot?: boolean
+  /**
+   * `timestamp` is the platform's own send time. Absent when the platform sent none and the local
+   * clock was used instead, so such a time must not decide anything about the message's age.
+   */
+  platformTimestamp?: true
+  /**
+   * `id` was built by the normalizer from the message's content because the platform sent none: two
+   * different lines can share it, so it identifies nothing beyond display de-duplication.
+   */
+  syntheticId?: true
+}
+
+/** Whether a message is history (a fetched backlog or a chat's earlier lines), not a live line. */
+export function isHistoryMessage(m: Pick<ChatMessage, 'backlog' | 'snapshot'>): boolean {
+  return m.backlog === true || m.snapshot === true
 }
 
 /** A YouTube automod "held for review" message's header and inline moderation actions. */
@@ -247,6 +282,11 @@ export interface ChatAction {
   destructive: boolean
   /** A timeout action: the durations (seconds) YouTube offers, shown as a picker instead of a confirm. */
   timeoutDurations?: number[]
+  /**
+   * YouTube only: the menu item runs one moderation call directly, with no confirm dialog, duration
+   * picker or navigation in between. Pre-ban acts unattended only on such an item.
+   */
+  directModerate?: true
 }
 
 /**
@@ -260,7 +300,20 @@ export type SourceStatus =
   /** Chat connected. Used by Twitch, whose room is joinable regardless of stream-live status. */
   | { state: 'connected' }
   | { state: 'waiting'; scheduledStart?: number; degraded?: boolean }
-  | { state: 'live'; viewers?: number; degraded?: boolean }
+  /**
+   * Live, with what the platform says about the broadcast, each field only when known: concurrent
+   * viewers, title, category (Twitch), when it started (epoch ms; the renderer derives uptime) and
+   * likes (YouTube).
+   */
+  | {
+      state: 'live'
+      viewers?: number
+      title?: string
+      category?: string
+      startedAt?: number
+      likes?: number
+      degraded?: boolean
+    }
   | { state: 'ended' }
   | { state: 'replay' }
   | { state: 'error'; message: string }
@@ -269,6 +322,11 @@ export interface ClearTarget {
   /** Clear a single message; omit to clear by user or whole chat. */
   messageId?: string
   userId?: string
+  /**
+   * When the platform says the removal happened (epoch ms). Absent when it sent no usable time;
+   * the local clock is then the only time there is for it.
+   */
+  sentAt?: number
 }
 
 export interface ChannelInfo {
@@ -288,17 +346,57 @@ export interface ChannelInfo {
   sendRestriction?: string
 }
 
-/** A custom (7TV/BTTV/FFZ) emote usable in a channel, surfaced to the input autocomplete/picker. */
+/**
+ * Where a column gets an emote from, in precedence order: the column's own channel, the same
+ * streamer's other open channels, the signed-in account's own emotes, the global sets.
+ */
+export type EmoteOrigin = 'channel' | 'linked' | 'user' | 'global'
+
+/** An emote usable in a column, surfaced to the input autocomplete/picker. */
 export interface ChannelEmote {
   code: string
   url: string
   provider: EmoteProvider
   animated: boolean
+  origin: EmoteOrigin
+  /** The {@link EmoteSourceInfo.key} of the source it comes from. */
+  source: string
+}
+
+/** One source of a column's emotes, for the picker's section headers. */
+export interface EmoteSourceInfo {
+  /** `'user'`, `'global'`, or the scope key (`platform:channelId`) of a channel. */
+  key: string
+  origin: EmoteOrigin
+  /** Who the emotes belong to, e.g. "This channel" or "<name> (YouTube)". */
+  label: string
+  /** Whether this source's 7TV set is hidden in the column's channel. */
+  sevenTvHidden: boolean
   /**
-   * `channel` for the current channel's set, `global` for the provider's site-wide set,
-   * `library` for your own emotes + the other added channels' sets (usable in every column).
+   * The account scope key a {@link HiddenSevenTvSet} entry names to hide this source's 7TV set in
+   * the column's channel: the source's own account. Absent when the set can't be hidden: for
+   * `global`, and for every source of a column with no channel.
    */
-  scope: 'global' | 'channel' | 'library'
+  hideKey?: string
+  /**
+   * Present while the set is hidden: the account scope keys of every {@link HiddenSevenTvSet}
+   * entry that hides it in the column's channel, all of which showing it again removes. Sorted by
+   * code units, and the same list on every source of one hidden set.
+   */
+  showKeys?: string[]
+}
+
+/** A column's emotes and the sources they come from. */
+export interface ColumnEmotes {
+  /** The column's channel scope key; absent until the column's scope resolves. */
+  channel?: string
+  /** The column's own channel, the channels linked to it, the account, then global. */
+  sources: EmoteSourceInfo[]
+  /**
+   * Each code once, as the emote chat renders for it in the column: third-party emotes win in
+   * `sources` order, then the Twitch channel's own emotes, then Twitch's global ones.
+   */
+  emotes: ChannelEmote[]
 }
 
 /**
@@ -364,10 +462,40 @@ export interface MonitoredUser {
   userId: string
   /** Handle/display name at the time of adding, so the entry stays identifiable. */
   handle?: string
-  note?: string
   /** Epoch ms. */
   addedAt: number
 }
+
+/** The longest moderator note on a user, in UTF-16 code units after trimming. */
+export const MAX_USER_NOTE_LENGTH = 2000
+/** The most users with a note; past it a new note is refused (an old one is never dropped). */
+export const MAX_USER_NOTES = 10_000
+
+/**
+ * A moderator's note on one account (e.g. why they were highlighted), kept on this computer only.
+ * One per account, keyed by the immutable account id, independent of monitoring.
+ */
+export interface UserNote {
+  platform: Platform
+  /** The account id ({@link Author.id} — Twitch user id / YouTube channel id). */
+  userId: string
+  text: string
+  /** When the note was last saved (epoch ms). */
+  updatedAt: number
+  /** The account's name when the note was saved, so the notes file stays readable by hand. */
+  handle?: string
+}
+
+/**
+ * The stored notes and how the notes file loaded. `warned`: part of the file couldn't be used, so
+ * it was copied to `backupName` (in the app data folder) and the rest loaded; saving works.
+ * `blocked`: the file couldn't be read, or couldn't be copied, so nothing is saved until it is
+ * fixed. `problem` says which, for the user.
+ */
+export type UserNotesLoad =
+  | { status: 'ready'; notes: UserNote[] }
+  | { status: 'warned'; notes: UserNote[]; problem: string; backupName: string }
+  | { status: 'blocked'; notes: UserNote[]; problem: string }
 
 /** A YouTube channel the signed-in account can post as. */
 export interface YouTubeChannel {
@@ -472,6 +600,21 @@ export interface PrebanSettings {
   rules: BanRule[]
 }
 
+/**
+ * Account-age flagging: on an author's first live message in a chat, look up when their account
+ * was created and, when it is certainly younger than `underDays` days, flag their messages there
+ * for review (the moderation panel). The lookups query Twitch and YouTube for account creation
+ * dates; flags stay in the app and no moderation action is sent. Off by default.
+ */
+export interface AccountAgeSettings {
+  enabled: boolean
+  /** Flag accounts younger than this many days (whole 24-hour periods, 1–365). */
+  underDays: number
+}
+
+/** The account-age threshold used when none (or an invalid one) is set. */
+export const DEFAULT_AGE_DAYS = 7
+
 /** Moderation alerts: flag messages matching any watchlist term so a moderator can review them. */
 export interface ModerationSettings {
   rules: ModerationRule[]
@@ -563,6 +706,8 @@ export interface AppSettings {
   moderation: ModerationSettings
   /** Pre-ban auto-moderation (ban known-bad users on their first message). */
   preban: PrebanSettings
+  /** Flagging of new accounts by age (both platforms). */
+  accountAge: AccountAgeSettings
   /** Users whose messages are highlighted across all columns (user-card Monitor toggle). */
   monitoredUsers: MonitoredUser[]
   /** UI theme palette. */
@@ -639,7 +784,84 @@ export interface AppSettings {
    * a moderation term is set or the first held-for-review message arrives.
    */
   alwaysShowModerationPanel: boolean
+  /**
+   * The emote picker's favourites, in the order they were added; one per key, at most
+   * {@link MAX_FAVOURITES}.
+   */
+  favourites: Favourite[]
+  /**
+   * 7TV emote sets the user has hidden in a channel's columns, sorted by `channel` then `source`;
+   * one per pair, at most {@link MAX_HIDDEN_SEVENTV_SETS}.
+   */
+  hiddenSevenTvSets: HiddenSevenTvSet[]
+  /**
+   * Channels the user has linked so each shares the other's emotes, beside the automatic links.
+   * Sorted by `a` then `b`; one per pair, at most {@link MAX_EMOTE_LINKS}. Never groups donations.
+   */
+  emoteLinks: EmoteLink[]
 }
+
+/**
+ * Two channels whose columns share each other's emotes, linked by the user: the scope keys
+ * (`twitch:<user id>`, `youtube:<channel id>`) of one Twitch and one YouTube account, with `a < b`
+ * in code-unit order. Not transitive: A–B and B–C link A to B and B to C, never A to C.
+ */
+export interface EmoteLink {
+  a: string
+  b: string
+}
+
+/** A channel a column's emotes can be linked with, as the column's tab menu offers it. */
+export interface EmoteLinkTarget {
+  /** The channel's scope key. */
+  scope: string
+  /**
+   * Who the channel belongs to, with its platform, e.g. "<name> (YouTube)". When another target in
+   * the same answer would have the same label, also the login or handle its column was opened by,
+   * else its channel id: "<name> (YouTube, @handle)".
+   */
+  label: string
+  /**
+   * How it is linked to the column's channel: by a stored link (`manual`), by streamer name
+   * (`automatic`), by both (`both`, whose stored link can be removed while the name match stays),
+   * or not at all.
+   */
+  link: 'none' | 'manual' | 'automatic' | 'both'
+}
+
+/** What a column can link its emotes with. */
+export interface EmoteLinkMenu {
+  /** The column's scope key; absent while the column's scope is unresolved. */
+  scope?: string
+  /** One per open channel on the other platform, sorted by scope key; empty without `scope`. */
+  targets: EmoteLinkTarget[]
+  /**
+   * How many open columns on the other platform `targets` cannot offer yet: those whose own scope
+   * is unresolved, or every one of them while this column's scope is. Zero when the other platform
+   * has no open column.
+   */
+  waiting: number
+}
+
+/**
+ * A 7TV emote set hidden in one channel. `channel` is the scope key of the channel whose columns
+ * hide it (`twitch:<user id>` or `youtube:<channel id>`); `source` is the scope key of the account
+ * whose 7TV set is hidden, which may be `channel` itself or the signed-in account, and is never
+ * `'user'`. The entry hides that account's set wherever it reaches the channel's columns.
+ */
+export interface HiddenSevenTvSet {
+  channel: string
+  source: string
+}
+
+/**
+ * A favourite in the emote picker: an emoji by its native string, or an emote by its code. An
+ * emote favourite keeps a snapshot of how it looked (`provider`, `url`, `animated`), shown only
+ * while no loaded emote has that code.
+ */
+export type Favourite =
+  | { kind: 'emoji'; native: string }
+  | { kind: 'emote'; code: string; provider: EmoteProvider; url: string; animated: boolean }
 
 /**
  * Bounds for {@link AppSettings.bufferSize}. The ceiling is generous because off-screen rows render
@@ -649,10 +871,16 @@ export interface AppSettings {
 export const MIN_BUFFER_SIZE = 100
 export const MAX_BUFFER_SIZE = 5000
 export const DEFAULT_BUFFER_SIZE = 500
+/** Ceilings on {@link AppSettings.favourites} and {@link AppSettings.hiddenSevenTvSets}. */
+export const MAX_FAVOURITES = 200
+export const MAX_HIDDEN_SEVENTV_SETS = 500
+/** Ceiling on {@link AppSettings.emoteLinks}. */
+export const MAX_EMOTE_LINKS = 100
 /**
- * Messages retained per channel in main's replay ring ({@link ../main/EventBacklog | EventBacklog})
- * and replayed into a fresh renderer. Shared so the renderer can size its seen-id dedup window to
- * absorb a full replay (see `seenIdCapacity`).
+ * The capacity of main's replay ring ({@link ../main/EventBacklog | EventBacklog}) until the
+ * settings have loaded; twice this is the floor of the renderer's seen-id dedup window (see
+ * `seenIdCapacity`). Once settings are loaded the ring keeps {@link AppSettings.bufferSize} rows
+ * per channel, plus up to 200 review rows (flagged or held) carried past that, like the renderer.
  */
 export const BACKLOG_MESSAGES_PER_CHANNEL = 300
 /** The buffer sizes offered in Settings (each a clear step in the memory/history trade-off). */
@@ -681,6 +909,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   monitors: [],
   moderation: { rules: [], sound: true, notify: false },
   preban: { enabled: false, dryRun: true, rules: [] },
+  accountAge: { enabled: false, underDays: DEFAULT_AGE_DAYS },
   monitoredUsers: [],
   theme: 'ice',
   fontSize: DEFAULT_FONT_SIZE,
@@ -699,8 +928,24 @@ export const DEFAULT_SETTINGS: AppSettings = {
   donationsPanel: true,
   donationStreamers: [],
   chatterStats: true,
-  alwaysShowModerationPanel: false
+  alwaysShowModerationPanel: false,
+  favourites: [],
+  hiddenSevenTvSets: [],
+  emoteLinks: []
 }
+
+/**
+ * Result of a settings save. `settings` is what main holds afterwards: the saved settings, or on
+ * a failed write the last saved ones (with a pre-ban switch-off still in force, which `error`
+ * then says with {@link PREBAN_RESTART_NOTE}).
+ */
+export type SettingsSaveResult =
+  | { ok: true; settings: AppSettings }
+  | { ok: false; error: string; settings: AppSettings }
+
+/** Ends a failed save's error when live pre-ban was switched off in memory only. */
+export const PREBAN_RESTART_NOTE =
+  'Live auto-ban stays off for now, but a restart may turn it back on.'
 
 /** Result of a send attempt — never rejects across IPC, so failures are handled gracefully. */
 export type SendResult = { ok: true } | { ok: false; error: string }
@@ -719,15 +964,28 @@ export interface SendReply {
   threadAuthor?: string
 }
 
-/** Result of bulk-adding a YouTube channel's live + waiting-room streams as columns. */
+/**
+ * Result of opening or closing a column. The change takes effect even when the channel list can't
+ * be saved; `warning` then says what a restart will show instead.
+ */
+export type ChannelChangeResult = { ok: true; warning?: string } | { ok: false; error: string }
+
+/**
+ * Result of bulk-adding a YouTube channel's live + waiting-room streams as columns; `warning` says
+ * which opened streams' columns couldn't be saved (the first by name, the rest by count). They
+ * still count as added.
+ */
 export type AddStreamsResult =
-  | { ok: true; added: number; total: number; channelIds: string[] }
+  | { ok: true; added: number; total: number; channelIds: string[]; warning?: string }
   | { ok: false; error: string }
 
 /** Result of starting a Twitch device-code login: a code to enter, or an error. */
 export type TwitchLoginPrompt =
   | { userCode: string; verificationUri: string; expiresIn: number }
   | { error: string }
+
+/** A buffered row's new fragments, as a `fragments` event carries them. */
+export type FragmentRefresh = Pick<ChatMessage, 'id' | 'fragments'>
 
 /** Events pushed from the main process to the renderer. */
 export type ChatEvent =
@@ -738,6 +996,14 @@ export type ChatEvent =
    * Updates the buffered row without re-firing alerts or moving it; ignored if the row is gone.
    */
   | { kind: 'replace'; channelId: string; message: ChatMessage }
+  /**
+   * New fragments for rows of one chat, keyed by message id: a change to the emotes that resolve
+   * there made their text render differently. Only the fragments of a row still buffered change. It
+   * keeps its review state, deletion, flags and highlight as they are, nothing is tagged, counted or
+   * alerted, and an id that is no longer buffered is skipped. One event carries every changed row
+   * of the chat.
+   */
+  | { kind: 'fragments'; channelId: string; rows: FragmentRefresh[] }
   | { kind: 'status'; channelId: string; status: SourceStatus }
   /** The signed-in user's ability to send here changed (reason set = blocked, undefined = allowed). */
   | { kind: 'sendRestriction'; channelId: string; reason: string | undefined }
@@ -757,6 +1023,19 @@ export type ChatEvent =
   /** A collected donation's message was removed from chat by a moderator. */
   | { kind: 'donationsRemoved'; ids: string[] }
   /**
+   * Account-age flagging flagged an author in a chat: their messages still buffered there are flagged
+   * with `reason` (later ones arrive already flagged). Rows that have left the buffer are not brought
+   * back.
+   */
+  | {
+      kind: 'authorFlag'
+      channelId: string
+      authorId: string
+      reason: string
+    }
+  /** A moderator note was saved (`note`) or deleted (undefined) for one account. */
+  | { kind: 'userNote'; platform: Platform; userId: string; note: UserNote | undefined }
+  /**
    * Exchange rates arrived or were refreshed. `source` names the provider that supplied them, for the
    * panel's attribution line — carried on every update so a provider switch or a late first fetch keeps
    * the credit correct (it is not derivable from the table).
@@ -769,29 +1048,52 @@ export type ChatEvent =
    * which is not the same thing).
    */
   | { kind: 'baseCurrency'; base: string }
+  /**
+   * Main's retained chat history as message events, answering `requestBacklog`. Sent through the
+   * event stream behind every event it contains, so the renderer can tell which of its rows it
+   * already received live.
+   */
+  | { kind: 'replay'; events: ChatEvent[] }
 
 /** Surface exposed to the renderer through the preload context bridge. */
 export interface ChatApi {
   /** Subscribe to batched chat events. Returns an unsubscribe function. */
   onEvents(callback: (events: ChatEvent[]) => void): () => void
   /**
-   * Main's retained chat history as message events, replayed so a fresh renderer (startup race,
-   * crash-reload) can refill its buffers instead of opening empty.
+   * Ask main for its retained chat history, so a fresh renderer (startup race, crash-reload) can
+   * refill its buffers instead of opening empty. It arrives as a `replay` event in the stream.
    */
-  getBacklog(): Promise<ChatEvent[]>
+  requestBacklog(): Promise<void>
   /** The donations panel's opening state: stored donations, rates, and the session start. */
   getDonations(): Promise<DonationsSnapshot>
   /** Chatter statistics for the YouTube creator a column belongs to (see `ChatterStats`). */
   getChatterStats(channelId: string): Promise<ChatterStatsResult>
   /**
-   * Search the local chat logs for one account's messages, across every logged stream of its
-   * platform. Cancels any search already running (it resolves as cancelled). Never rejects.
-   * `requestId` (a positive integer the caller picks, new per search) tags its progress and result.
+   * Every moderator note on a user (kept on this computer) and how the notes file loaded. Rejects
+   * while main hasn't opened the notes yet.
+   */
+  getUserNotes(): Promise<UserNotesLoad>
+  /**
+   * Save one account's note (empty deletes it). Resolves once it is on disk, or with the reason it
+   * isn't; a saved change also arrives as a `userNote` event, for every window.
+   */
+  setUserNote(
+    platform: Platform,
+    userId: string,
+    text: string,
+    handle?: string
+  ): Promise<SendResult>
+  /**
+   * Search the local chat logs for one account's messages: in one chat's streams, or across every
+   * logged stream of its platform (`scope`). Cancels any search already running (it resolves as
+   * cancelled). Never rejects. `requestId` (a positive integer the caller picks, new per search)
+   * tags its progress and result.
    */
   searchUserHistory(
     platform: Platform,
     userId: string,
-    requestId: number
+    requestId: number,
+    scope: UserHistoryScope
   ): Promise<UserHistoryResult>
   /** Stop the running user-history search, if any. */
   cancelUserHistory(): Promise<void>
@@ -827,8 +1129,10 @@ export interface ChatApi {
   ): Promise<SendResult>
   /** Run a held-for-review message's inline action ({@link HeldAction.token}); approve/remove. */
   runHeldAction(channelId: string, token: string): Promise<SendResult>
-  /** Custom emotes (7TV/BTTV/FFZ global + this channel's) for input autocomplete and the picker. */
-  getEmotes(channelId: string): Promise<ChannelEmote[]>
+  /** A column's emotes, tagged with their sources, for input autocomplete and the picker. */
+  getEmotes(channelId: string): Promise<ColumnEmotes>
+  /** The channels a column's emotes can be linked with, read when its tab menu opens. */
+  getEmoteLinkMenu(columnId: string): Promise<EmoteLinkMenu>
   /** Reload emotes from every source (7TV/BTTV/FFZ, Twitch, YouTube) — the manual "refresh emotes". */
   refreshEmotes(): Promise<void>
   /** A Super Chat's reply thread (the donation first, then its replies) for the reply-thread view. */
@@ -849,10 +1153,11 @@ export interface ChatApi {
   /** Import pre-ban rules from a JSON file the user picks; returns the parsed rules. */
   importPrebanRules(): Promise<PrebanImport>
   /** Open a channel (persisted across restarts). The new column arrives via a `channels` event. */
-  addChannel(platform: Platform, target: string): Promise<SendResult>
+  addChannel(platform: Platform, target: string): Promise<ChannelChangeResult>
   /** Discover a YouTube channel's live + waiting-room streams and open each as its own column. */
   addYouTubeStreams(target: string, originChannelId?: string): Promise<AddStreamsResult>
-  removeChannel(channelId: string): Promise<void>
+  /** Close a channel's column (and drop it from the persisted list). */
+  removeChannel(channelId: string): Promise<ChannelChangeResult>
   /** The default chat-log directory, shown when none is set. */
   defaultLogDirectory(): Promise<string>
   /** Open a native folder picker for the chat-log directory; resolves to the chosen path or undefined. */
@@ -861,8 +1166,8 @@ export interface ChatApi {
   openLogDirectory(): Promise<void>
   /** The persisted app settings. */
   getSettings(): Promise<AppSettings>
-  /** Update one or more settings; returns the merged, persisted result. */
-  setSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  /** Update one or more settings; resolves once the file is written, or with why it wasn't. */
+  setSettings(patch: Partial<AppSettings>): Promise<SettingsSaveResult>
   /** The raw wire-level log's current state (on/off, file size, why it's off if disabled). */
   rawLogStatus(): Promise<RawLogStatus>
   /** Reveal the raw log directory in the OS file manager. */

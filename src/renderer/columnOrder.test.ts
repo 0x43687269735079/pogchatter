@@ -5,7 +5,8 @@ import {
   moveColumnBy,
   moveColumnTo,
   rankInsert,
-  reconcileColumnOrder
+  reconcileColumnOrder,
+  savedColumnOrder
 } from '@renderer/columnOrder'
 
 const MONITORS = new Set(['mon-1', 'mon-2'])
@@ -158,5 +159,40 @@ describe('reconcileColumnOrder', () => {
       stored: ['yt:gone', 'tw:a']
     })
     expect(next).toEqual(['donations', 'tw:a'])
+  })
+})
+
+// After a column move whose save failed, the columns go back to the order the saved setting
+// describes, as a restart would show them.
+describe('savedColumnOrder', () => {
+  const options = {
+    flaggedVisible: false,
+    monitorIds: new Set(['mon-1']),
+    channelIds: ['tw:a', 'yt:b']
+  }
+
+  it('is the default order when no arrangement was ever saved', () => {
+    expect(savedColumnOrder(options, [])).toEqual(['donations', 'mon-1', 'tw:a', 'yt:b'])
+  })
+
+  it('follows the saved arrangement', () => {
+    expect(savedColumnOrder(options, ['yt:b', 'mon-1', 'tw:a'])).toEqual([
+      'donations',
+      'yt:b',
+      'mon-1',
+      'tw:a'
+    ])
+  })
+
+  it('slots a column the saved arrangement does not name by the default rule', () => {
+    const withNew = { ...options, flaggedVisible: true, channelIds: ['tw:a', 'yt:b', 'tw:c'] }
+    expect(savedColumnOrder(withNew, ['yt:b', 'tw:a', 'yt:gone'])).toEqual([
+      'flagged',
+      'donations',
+      'mon-1',
+      'yt:b',
+      'tw:a',
+      'tw:c'
+    ])
   })
 })

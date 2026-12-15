@@ -185,6 +185,35 @@ describe('scanUserHistory', () => {
     expect(result.filesScanned).toBe(2)
   })
 
+  it("scoped to one chat's owners, reads only that creator's streams", async () => {
+    await writeSession()
+    const result = ok(await scanUserHistory(options({ owners: new Set([CREATOR_A]) })))
+    expect(result.rows.map((row) => row.message.id)).toEqual(['a1-1', 'a1-2', 'held-1', 'a1-emote'])
+    expect(result.streams.map((stream) => stream.owner)).toEqual([CREATOR_A])
+    expect(result.filesScanned).toBe(1)
+    expect(result.failures).toEqual([])
+  })
+
+  it('scoped to an owner that has logged nothing, finds nothing and reports no failure', async () => {
+    await writeSession()
+    const result = ok(await scanUserHistory(options({ owners: new Set(['@nobodyyet']) })))
+    expect(result.rows).toEqual([])
+    expect(result.total).toBe(0)
+    expect(result.filesScanned).toBe(0)
+    expect(result.failures).toEqual([])
+  })
+
+  it('lists only the named owner directories, never a path built from a name', async () => {
+    await writeSession()
+    const scoped = await listLogFiles(dir, 'youtube', new Set([CREATOR_B, '..', '../youtube']))
+    expect(scoped.files.map((file) => file.relative.split('/')[1])).toEqual([CREATOR_B])
+    expect(scoped.failures).toEqual([])
+    const all = await listLogFiles(dir, 'youtube')
+    expect(new Set(all.files.map((file) => file.relative.split('/')[1]))).toEqual(
+      new Set([CREATOR_A, CREATOR_B])
+    )
+  })
+
   it('names each stream from its header, and links every row to one', async () => {
     await writeSession()
     const result = ok(await scanUserHistory(options()))
@@ -330,6 +359,59 @@ describe('scanUserHistory', () => {
     expect(last?.bytesDone).toBe(last?.bytesTotal)
     expect(last?.bytesTotal).toBeGreaterThan(0)
   })
+
+  it('reads a log that grows during the search only as far as it was when listed', async () => {
+    await writeLogs([chat('before', VIDEO_A1, TARGET, BASE + 1)])
+    const path = join(dir, 'youtube', CREATOR_A, `${VIDEO_A1}.jsonl`)
+    const later = chat('during', VIDEO_A1, TARGET, BASE + 2)
+    const line = later.kind === 'message' ? JSON.stringify(messageLine(later.message)) : ''
+    let grown = false
+    const seen: Array<{ bytesDone: number; bytesTotal: number }> = []
+    const result = ok(
+      await scanUserHistory(
+        options({
+          now: () => 0,
+          onProgress: (progress) => seen.push(progress),
+          // Polled once the first chunk is read: the logger appends lines meanwhile.
+          cancelled: () => {
+            if (!grown) {
+              grown = true
+              appendFileSync(path, `${line}\n`.repeat(4))
+            }
+            return false
+          }
+        })
+      )
+    )
+    expect(grown).toBe(true)
+    expect(result.rows.map((row) => row.message.id)).toEqual(['before'])
+    expect(seen.length).toBeGreaterThan(0)
+    for (const progress of seen) {
+      expect(progress.bytesDone).toBeLessThanOrEqual(progress.bytesTotal)
+    }
+    expect(seen.at(-1)?.bytesDone).toBe(seen.at(-1)?.bytesTotal)
+  })
+
+  it('reads a log that grew between listing and reading only as far as it was listed', async () => {
+    await writeLogs([chat('listed', VIDEO_A1, TARGET, BASE + 1)])
+    const listing = await listLogFiles(dir, 'youtube')
+    const path = join(dir, 'youtube', CREATOR_A, `${VIDEO_A1}.jsonl`)
+    const later = chat('after-listing', VIDEO_A1, TARGET, BASE + 2)
+    const line = later.kind === 'message' ? JSON.stringify(messageLine(later.message)) : ''
+    appendFileSync(path, `${line}\n`.repeat(4))
+    const seen: Array<{ bytesDone: number; bytesTotal: number }> = []
+    const result = ok(
+      await scanLogFiles(
+        listing.files,
+        options({ now: () => 0, onProgress: (progress) => seen.push(progress) })
+      )
+    )
+    expect(result.rows.map((row) => row.message.id)).toEqual(['listed'])
+    expect(seen.length).toBeGreaterThan(0)
+    for (const progress of seen) {
+      expect(progress.bytesDone).toBeLessThanOrEqual(progress.bytesTotal)
+    }
+  })
 })
 
 /** Rename a stream's live file the way StreamLogger rotates one past its size limit. */
@@ -340,6 +422,59 @@ function rotate(video: string, owner: string, stamp: string): void {
 
 function clearUser(video: string, userId: string): ChatEvent {
   return { kind: 'clear', channelId: `youtube:${video}`, target: { userId } }
+}
+
+// Twitch is where a line can be logged after the removal that covers it (the recent-messages
+// backlog) and where a removal carries the platform's own time.
+const TWITCH_A = 'twitch:made_up_streamer'
+const TWITCH_B = 'twitch:other_streamer'
+const TWITCH_USER = '412345678'
+const TWITCH_OTHER = '498765432'
+
+function twitchColumn(channelId: string): ColumnState {
+  return {
+    channelId,
+    platform: 'twitch',
+    stream: { key: '2026-11-01_1800_40001234567', startedAt: BASE - 3_600_000 }
+  }
+}
+
+/** A Twitch message id: a UUID, made up from a short number. */
+function twitchId(n: number): string {
+  return `3f2a9c1e-7b4d-4e8a-9c0f-${String(n).padStart(12, '0')}`
+}
+
+function twitchChat(n: number, channelId: string, at: number, userId = TWITCH_USER): ChatEvent {
+  const login = userId === TWITCH_USER ? 'ada_l' : 'bob_b'
+  const message: ChatMessage = {
+    id: twitchId(n),
+    platform: 'twitch',
+    channelId,
+    timestamp: at,
+    author: {
+      id: userId,
+      name: login,
+      displayName: login,
+      badges: [],
+      roles: { broadcaster: false, moderator: false }
+    },
+    fragments: [{ type: 'text', text: 'hi' }]
+  }
+  return { kind: 'message', channelId, message }
+}
+
+/** The same line as the recent-messages service delivers it. */
+function backlog(event: ChatEvent): ChatEvent {
+  if (event.kind !== 'message') {
+    throw new Error('backlog needs a message event')
+  }
+  return { ...event, message: { ...event.message, backlog: true } }
+}
+
+/** Each Twitch row's id number and whether it is shown removed, oldest first. */
+async function twitchDeleted(): Promise<Array<[number, boolean]>> {
+  const result = ok(await scanUserHistory(options({ platform: 'twitch', userId: TWITCH_USER })))
+  return result.rows.map((row) => [Number(row.message.id.slice(-12)), row.message.deleted === true])
 }
 
 function held(id: string, video: string, at: number): ChatEvent {
@@ -392,25 +527,30 @@ describe('scanUserHistory across a stream’s files and removal order', () => {
   })
 
   it('deletes an older message logged after the removal that covers it', async () => {
+    // On Twitch, where it happens: the recent-messages backlog lands after the live removals.
+    // The lines a clear's time covers are backlog lines: only history can be logged after the
+    // timeout, ban or chat clear that removes it, so only history is judged by time. (This test
+    // used YouTube lines with no backlog mark; they stood for backlog, which YouTube has none of.)
+    const [LATE_BAN, LATE_DEL, AFTER, LATE_ALL] = [1, 2, 3, 4]
+    columns[TWITCH_A] = twitchColumn(TWITCH_A)
+    columns[TWITCH_B] = twitchColumn(TWITCH_B)
     clock = BASE + 20
     await writeLogs([
-      clearUser(VIDEO_A1, TARGET),
-      { kind: 'clear', channelId: `youtube:${VIDEO_A1}`, target: { messageId: 'late-del' } },
-      // Backlog arriving after the live removals, then a message sent after them.
-      chat('late-ban', VIDEO_A1, TARGET, BASE + 5),
-      chat('late-del', VIDEO_A1, TARGET, BASE + 30),
-      chat('after', VIDEO_A1, TARGET, BASE + 40)
+      { kind: 'clear', channelId: TWITCH_A, target: { userId: TWITCH_USER } },
+      { kind: 'clear', channelId: TWITCH_A, target: { messageId: twitchId(LATE_DEL) } },
+      backlog(twitchChat(LATE_BAN, TWITCH_A, BASE + 5)),
+      twitchChat(LATE_DEL, TWITCH_A, BASE + 30),
+      twitchChat(AFTER, TWITCH_A, BASE + 40)
     ])
     clock = BASE + 60
-    await writeLogs([{ kind: 'clear', channelId: `youtube:${VIDEO_B1}`, target: {} }])
+    await writeLogs([{ kind: 'clear', channelId: TWITCH_B, target: {} }])
     clock = BASE + 70
-    await writeLogs([chat('late-all', VIDEO_B1, TARGET, BASE + 50)])
-    const rows = ok(await scanUserHistory(options())).rows
-    expect(rows.map((row) => [row.message.id, row.message.deleted === true])).toEqual([
-      ['late-ban', true],
-      ['late-del', true],
-      ['after', false],
-      ['late-all', true]
+    await writeLogs([backlog(twitchChat(LATE_ALL, TWITCH_B, BASE + 50))])
+    expect(await twitchDeleted()).toEqual([
+      [LATE_BAN, true],
+      [LATE_DEL, true],
+      [AFTER, false],
+      [LATE_ALL, true]
     ])
   })
 
@@ -601,5 +741,106 @@ describe('scanUserHistory removal provenance', () => {
       expect(row?.streamId).toBe(`${CREATOR_A}/${VIDEO_A2}`)
       expect(row?.message.deleted).toBe(true)
     }
+  })
+})
+
+describe('scanUserHistory applies clears in the order they were logged', () => {
+  const clearAll = (video: string): ChatEvent => ({
+    kind: 'clear',
+    channelId: `youtube:${video}`,
+    target: {}
+  })
+  const deleted = async (): Promise<Array<[string, boolean]>> =>
+    ok(await scanUserHistory(options())).rows.map((row) => [
+      row.message.id,
+      row.message.deleted === true
+    ])
+
+  // The clear is stamped with the local clock, the lines with the platform's: neither a fast nor a
+  // slow local clock may decide which lines the clear removes.
+  it.each([
+    ['an hour fast', 3_600_000],
+    ['exact', 0],
+    ['an hour slow', -3_600_000]
+  ])('keeps a live line logged after a timeout, the local clock %s', async (_, skew) => {
+    clock = BASE + 20 + skew
+    await writeLogs([
+      chat('before', VIDEO_A1, TARGET, BASE + 10),
+      clearUser(VIDEO_A1, TARGET),
+      chat('after', VIDEO_A1, TARGET, BASE + 30)
+    ])
+    expect(await deleted()).toEqual([
+      ['before', true],
+      ['after', false]
+    ])
+  })
+
+  it.each([
+    ['an hour fast', 3_600_000],
+    ['an hour slow', -3_600_000]
+  ])('keeps a live line logged after a chat clear, the local clock %s', async (_, skew) => {
+    clock = BASE + 20 + skew
+    await writeLogs([
+      chat('before', VIDEO_A1, TARGET, BASE + 10),
+      clearAll(VIDEO_A1),
+      chat('after', VIDEO_A1, TARGET, BASE + 30)
+    ])
+    expect(await deleted()).toEqual([
+      ['before', true],
+      ['after', false]
+    ])
+  })
+
+  it('leaves another account’s timeout out of it', async () => {
+    clock = BASE + 20
+    await writeLogs([chat('mine', VIDEO_A1, TARGET, BASE + 10), clearUser(VIDEO_A1, OTHER)])
+    expect(await deleted()).toEqual([['mine', false]])
+  })
+
+  it('removes a backlog line sent before the clear and keeps one sent after it', async () => {
+    const [SENT_BEFORE, SENT_AFTER, OTHERS] = [1, 2, 3]
+    columns[TWITCH_A] = twitchColumn(TWITCH_A)
+    clock = BASE + 20
+    await writeLogs([
+      { kind: 'clear', channelId: TWITCH_A, target: { userId: TWITCH_USER } },
+      backlog(twitchChat(SENT_BEFORE, TWITCH_A, BASE + 20)),
+      backlog(twitchChat(SENT_AFTER, TWITCH_A, BASE + 21)),
+      backlog(twitchChat(OTHERS, TWITCH_A, BASE + 5, TWITCH_OTHER))
+    ])
+    expect(await twitchDeleted()).toEqual([
+      [SENT_BEFORE, true],
+      [SENT_AFTER, false]
+    ])
+  })
+
+  it('judges a backlog line by Twitch’s time for the clear when it was logged', async () => {
+    // The local clock is an hour fast; Twitch says the timeout happened at BASE + 20.
+    const [SENT_BEFORE, SENT_AFTER] = [1, 2]
+    columns[TWITCH_A] = twitchColumn(TWITCH_A)
+    clock = BASE + 3_600_000
+    const target = { userId: TWITCH_USER, sentAt: BASE + 20 }
+    await writeLogs([
+      { kind: 'clear', channelId: TWITCH_A, target },
+      backlog(twitchChat(SENT_BEFORE, TWITCH_A, BASE + 10)),
+      backlog(twitchChat(SENT_AFTER, TWITCH_A, BASE + 30))
+    ])
+    expect(await twitchDeleted()).toEqual([
+      [SENT_BEFORE, true],
+      [SENT_AFTER, false]
+    ])
+  })
+
+  it('keeps a later state of a live line logged after the clear', async () => {
+    clock = BASE + 3_600_000
+    const after = chat('after', VIDEO_A1, TARGET, BASE + 30)
+    await writeLogs([clearUser(VIDEO_A1, TARGET), after, replaceOf(after)])
+    expect(await deleted()).toEqual([['after', false]])
+  })
+
+  it('keeps a row removed by a clear through its later state', async () => {
+    clock = BASE + 20
+    const before = chat('before', VIDEO_A1, TARGET, BASE + 10)
+    await writeLogs([before, clearUser(VIDEO_A1, TARGET), replaceOf(before)])
+    expect(await deleted()).toEqual([['before', true]])
   })
 })

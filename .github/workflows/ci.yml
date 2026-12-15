@@ -25,6 +25,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm test
+      # Bundles main, preload, renderer and the worker entry (`?modulePath`), which tests don't load.
+      - run: pnpm build
 
   # Every commit identity in this public repository is published, and a squash merge copies each
   # pull request commit's author into main as a co-author. Only the identities listed in

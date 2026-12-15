@@ -7,6 +7,7 @@ import {
   useState
 } from 'react'
 import type { ChatAction, ChatMessage } from '@shared/model'
+import { canReplyToMessage } from '@shared/identity'
 import { wrapIndex } from '@renderer/listNav'
 import { clampMenuPosition } from '@renderer/overlayPosition'
 
@@ -203,9 +204,9 @@ export function MessageContextMenu({
     next?.scrollIntoView({ block: 'nearest' })
   }
 
-  // No Reply on synthetic rows: system notices and self echoes carry locally generated ids the
-  // platform never saw, so a reply targeting them is rejected.
-  const hasReply = onReply !== undefined && message.system !== true && message.self !== true
+  // No Reply on a row that can't be a reply parent: a system notice or self echo (ids the platform
+  // never saw), a removed line, a Twitch sub or gift card, a Twitch history row.
+  const hasReply = onReply !== undefined && canReplyToMessage(message)
   const hasJump = onJump !== undefined
   // "User activity" compiles this author's seen messages locally, so it's offered on any real chat
   // line regardless of login/role (not on system event lines, which have no meaningful author).

@@ -9,6 +9,7 @@ import type {
   UserModerationActivity,
   UserProfile
 } from '@shared/model'
+import type { JoinedTextResult } from '@main/accountAge/ageEvidence'
 
 export interface ChatSourceEventMap {
   message: [message: ChatMessage]
@@ -44,6 +45,17 @@ export interface ChatSourceEventMap {
  * surface lifecycle changes via {@link SourceStatus}. The Twitch source is
  * effectively always-on; the YouTube source wraps a lifecycle state machine.
  */
+/**
+ * The stream a column's moderator-panel requests are about (YouTube): taken when a request is
+ * queued, so a request asks about that stream or not at all.
+ */
+export interface StreamTarget {
+  videoId: string
+  broadcaster: string
+  /** Unique to this target across all sources: a new one is taken whenever the stream changes. */
+  revision: number
+}
+
 /** One broadcast, as identified by its platform. */
 export interface CurrentStream {
   /** Unique per broadcast within its channel: the YouTube video id, or Twitch start time + id. */
@@ -52,6 +64,14 @@ export interface CurrentStream {
   /** When the platform says it started (epoch ms). */
   startedAt?: number
 }
+
+/**
+ * How an unattended ban ended: `sent` — the ban went out and the platform confirmed it;
+ * `unconfirmed` — it went out but the platform's answer did not confirm it, so it may or may not
+ * have taken effect; `abandoned` — `proceed` answered false, nothing was sent; `refused` — no single
+ * item could be proven to be the ban, nothing was sent.
+ */
+export type UnattendedBanResult = 'sent' | 'unconfirmed' | 'abandoned' | 'refused'
 
 export interface ChatSource {
   readonly id: string
@@ -69,10 +89,20 @@ export interface ChatSource {
   sendRestriction?(): string | undefined
   /** Re-check send eligibility (e.g. after login or a channel switch changes the identity). */
   refreshSendability?(): void
-  /** Right-click actions available on a message for the signed-in account (report/block/moderation). */
-  getMessageActions?(menuToken: string): Promise<ChatAction[]>
+  /**
+   * Right-click actions available on a message for the signed-in account (report/block/moderation),
+   * or undefined when they couldn't be read (a failed or refused read), as opposed to a menu that
+   * offers none.
+   */
+  getMessageActions?(menuToken: string): Promise<ChatAction[] | undefined>
   /** Run one of {@link getMessageActions}'s actions; throws on failure. `timeoutSeconds` sets a timeout's duration. */
   runMessageAction?(menuToken: string, actionId: string, timeoutSeconds?: number): Promise<void>
+  /**
+   * Ban a message's author with nobody confirming it (pre-ban). The source re-reads what it needs,
+   * picks the one item it can prove is the ban, then calls `proceed` once, immediately before
+   * sending, and sends only if it answers true. Throws on failure.
+   */
+  runUnattendedBan?(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult>
   /** Run a held-for-review message's inline action (its opaque token); throws on failure. */
   runHeldAction?(token: string): Promise<void>
   /** A Super Chat's reply thread (the donation then its replies) for the token on a reply's context. */
@@ -83,6 +113,14 @@ export interface ChatSource {
   refreshEmotes?(): Promise<void>
   /** A moderator's channel-activity for an author — moderation counts + message history (YouTube). */
   getUserModerationHistory?(userId: string): Promise<UserModerationActivity | undefined>
+  /** The stream this column's panel requests are about right now, once resolved (YouTube). */
+  streamTarget?(): StreamTarget | undefined
+  /**
+   * When an author joined the platform, as the moderator channel-activity panel words it
+   * ("Joined 15 years ago"), asked about `target`, the {@link streamTarget} taken when the lookup
+   * was queued (YouTube).
+   */
+  channelJoinedText?(userId: string, target: StreamTarget | undefined): Promise<JoinedTextResult>
   /** Normalised username identifying the streamer across platforms, once known. */
   streamerKey?(): string
   /** The YouTube creator channel (id + name) this source's chat belongs to, once resolved. */

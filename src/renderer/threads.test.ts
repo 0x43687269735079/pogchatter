@@ -202,6 +202,18 @@ describe('threadReplyTarget', () => {
     // parent is published — so they are never chosen on the user's behalf.
     const withBacklog = [...thread, msg('h1', { threadId: 'root', author: 'Dave', backlog: true })]
     expect(threadReplyTarget(withBacklog, 'root', 'Streamer', undefined).reply.parentId).toBe('r2')
+    expect(threadReplyTarget(withBacklog, 'root', 'Streamer', 'h1').reply.parentId).toBe('r2')
+  })
+
+  it('will not answer a sub or gift card, picked or newest', () => {
+    // A card comes from a notice, not a chat message: its id is not one a reply can name.
+    const card = (id: string, kind: 'subscription' | 'membership_gift'): ChatMessage => ({
+      ...msg(id, { threadId: 'root', author: 'Erin' }),
+      highlight: { kind }
+    })
+    const withCards = [...thread, card('c1', 'subscription'), card('c2', 'membership_gift')]
+    expect(threadReplyTarget(withCards, 'root', 'Streamer', undefined).reply.parentId).toBe('r2')
+    expect(threadReplyTarget(withCards, 'root', 'Streamer', 'c1').reply.parentId).toBe('r2')
   })
 
   it('falls back to the root id when nothing repliable is buffered', () => {

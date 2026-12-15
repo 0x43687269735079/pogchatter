@@ -6,8 +6,9 @@ import type { SignalFrame } from '@main/sources/youtube/signalerProtocol'
 
 /**
  * The exact back-channel body from capture `9-signaler-response` (2026-06-01), byte-for-byte:
- * a `noop` keepalive followed by a real invalidation signal for `chat~EWrX250Zhko`. The signal's
- * first timestamp (`1780318288318227`) is the publish time the browser echoes back to
+ * a `noop` keepalive followed by a real invalidation signal for the subscribed chat topic (index
+ * `"1"`; the frame names no video or channel). The signal's first timestamp (`1780318288318227`,
+ * also the varint inside `EJOeprmK5pQD`) is the publish time the browser echoes back to
  * `get_live_chat` as `invalidationPayloadLastPublishAtUsec`.
  */
 export const signalerBackChannel9 =

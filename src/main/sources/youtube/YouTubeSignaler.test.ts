@@ -36,7 +36,7 @@ describe('YouTubeSignaler', () => {
       return Promise.resolve(new Response(chunk([[0, ['c', 'SID-1', '', 8, 14, 30000]]])))
     })
 
-    signaler = new YouTubeSignaler(fetchMock as unknown as typeof fetch, 'EWrX250Zhko', {
+    signaler = new YouTubeSignaler(fetchMock as unknown as typeof fetch, 'synthVid00A', {
       onConnect,
       onSignal: () => {
         onSignal()

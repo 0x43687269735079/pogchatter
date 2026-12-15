@@ -67,6 +67,18 @@ export function sortForOpening(streams: DiscoveredStream[]): DiscoveredStream[] 
 }
 
 /**
+ * One warning for the streams just opened whose columns couldn't be saved (`warnings`, one per
+ * stream, in opening order): the first stream's own warning, then how many more share its fate.
+ */
+export function unsavedStreamsWarning(warnings: readonly string[]): string | undefined {
+  const [first] = warnings
+  if (first === undefined || warnings.length === 1) {
+    return first
+  }
+  return `${first} ${warnings.length - 1} more of the streams just opened won't be either.`
+}
+
+/**
  * Best-effort resolution of `scheduledStart` for each `waiting` entry, mutating the entries in
  * place. Looks up at most `SCHEDULED_START_LOOKUP_CONCURRENCY` videos at once via
  * `reader.getBasicInfo`; a lookup that fails simply leaves that entry without a `scheduledStart`

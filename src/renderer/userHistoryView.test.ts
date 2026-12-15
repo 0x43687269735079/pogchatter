@@ -114,6 +114,15 @@ describe('historyStatus', () => {
     )
   })
 
+  it('says a chat has no logs yet when only that chat was searched', () => {
+    expect(historyStatus(found([], { filesScanned: 0 }), true, 'channel')).toBe(
+      'No chat logs of this chat yet'
+    )
+    expect(historyStatus(found([], { filesScanned: 0 }), false, 'channel')).toContain(
+      'Chat logging is off'
+    )
+  })
+
   it('says how many files were searched when the user never appears', () => {
     expect(historyStatus(found([], { filesScanned: 12 }), true)).toBe(
       'No logged messages in 12 log files'
@@ -145,7 +154,10 @@ describe('historyStatus', () => {
 
   it('says the logs could not be read, not that there are none, when nothing could be listed', () => {
     const status = historyStatus(
-      found([], { filesScanned: 0, failures: [{ file: 'youtube/UCx/', error: 'EACCES' }] }),
+      found([], {
+        filesScanned: 0,
+        failures: [{ file: 'youtube/UCx000000000000000000000/', error: 'EACCES' }]
+      }),
       true
     )
     expect(status).toBe('Could not read the chat logs · 1 file could not be read')

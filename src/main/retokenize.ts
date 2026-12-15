@@ -18,25 +18,21 @@ function sameFragment(a: Fragment, b: Fragment): boolean {
   return b.type === 'text' && a.text === b.text
 }
 
-function isThirdPartyEmote(fragment: Fragment): fragment is Fragment & { type: 'emote' } {
-  return (
-    fragment.type === 'emote' &&
-    (fragment.provider === '7tv' || fragment.provider === 'bttv' || fragment.provider === 'ffz')
-  )
-}
-
 /**
- * Third-party emote fragments revert to their code, each as a text fragment of its own, so that a
+ * The emotes the engine matched revert to their code, each as a text fragment of its own, so that a
  * catalogue arriving later can override an earlier match (a channel's own 7TV emote outranks a
- * global one of the same name) and an emote a provider no longer serves reverts to text. A code was
- * matched as one whitespace-delimited word, so tokenising it alone gives the same answer as
- * tokenising the sentence. Everything else — native emotes, which come from the platform's own
- * message tag; verbatim text; the existing text runs and their boundaries — is left exactly as it
- * is, so a message that needs no change compares equal afterwards and is not re-pushed.
+ * Twitch or global one of the same name) and an emote no catalogue serves any more reverts to text.
+ * A code was matched as one whitespace-delimited word, so tokenising it alone gives the same answer
+ * as tokenising the sentence. Everything else — emotes the engine did not match, which come from
+ * the platform's own message tag, a cheer or the chat log; verbatim text; the existing text runs
+ * and their boundaries — is left exactly as it is, so a message that needs no change compares
+ * equal afterwards and is not re-pushed.
  */
-function withThirdPartyEmotesAsText(fragments: readonly Fragment[]): Fragment[] {
+function withMatchedEmotesAsText(fragments: readonly Fragment[]): Fragment[] {
   return fragments.map((fragment) =>
-    isThirdPartyEmote(fragment) ? { type: 'text', text: fragment.code } : fragment
+    fragment.type === 'emote' && fragment.matched === true
+      ? { type: 'text', text: fragment.code }
+      : fragment
   )
 }
 
@@ -68,7 +64,7 @@ export function retokenizeAgainst(
 ): ChatMessage[] {
   const changed: ChatMessage[] = []
   for (const message of messages) {
-    const fragments = tokenize(withThirdPartyEmotesAsText(message.fragments))
+    const fragments = tokenize(withMatchedEmotesAsText(message.fragments))
     if (!sameFragments(message.fragments, fragments)) {
       changed.push({ ...message, fragments })
     }

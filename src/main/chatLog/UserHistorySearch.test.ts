@@ -104,6 +104,21 @@ describe('UserHistorySearch', () => {
     expect(worker.terminated).toBe(1)
   })
 
+  it("passes a chat's owner directories to the worker as a plain array", () => {
+    const { search, workers } = setup()
+    void search.search('/logs', 'twitch', '12345', 2, new Set(['somestreamer']))
+    expect(workers[0]!.sent).toEqual([
+      {
+        requestId: 2,
+        dir: '/logs',
+        platform: 'twitch',
+        userId: '12345',
+        cap: 2000,
+        owners: ['somestreamer']
+      }
+    ])
+  })
+
   it('cancels the search in flight when a new one starts', async () => {
     const { search, workers } = setup()
     const first = search.search('/logs', 'twitch', '123456789', 1)

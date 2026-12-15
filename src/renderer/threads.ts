@@ -1,4 +1,5 @@
 import type { ChatMessage, SendReply } from '@shared/model'
+import { canReplyToMessage } from '@shared/identity'
 import { plainText } from '@renderer/format'
 
 /** Reply counts per Twitch thread, keyed by the thread's root message id. */
@@ -77,21 +78,13 @@ export interface ThreadReplyTarget {
 }
 
 /**
- * Whether a thread line can serve as a reply parent. Excluded:
- * - system notices and our own local echoes — their ids were never issued by Twitch, so a reply
- *   targeting one is rejected;
- * - messages a moderator has removed — they stay buffered so they can render struck through, but
- *   replying to a message that no longer exists is not something to do on the user's behalf;
- * - rows from the third-party recent-messages service — their ids are untrusted, the same reason
- *   `parseRecentMessages` strips their moderation token, and a reply's parent is published.
+ * Whether a thread line can serve as a reply parent: the one rule every reply affordance uses
+ * (see `canReplyToMessage`). A row from the third-party recent-messages service is never a
+ * parent — its id is untrusted, the same reason `parseRecentMessages` strips its moderation token,
+ * and a reply's parent is published.
  */
 function isReplyable(message: ChatMessage): boolean {
-  return (
-    message.system !== true &&
-    message.self !== true &&
-    message.deleted !== true &&
-    message.backlog !== true
-  )
+  return canReplyToMessage(message)
 }
 
 /**

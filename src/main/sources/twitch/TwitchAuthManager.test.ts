@@ -137,6 +137,56 @@ describe('helixFetch (S2-3)', () => {
   })
 })
 
+describe('helixFetch — caller’s signal', () => {
+  it('hands the signal to the request, and sends without one when none is given', async () => {
+    const { store } = fakeStore(makeTokens())
+    const manager = new TwitchAuthManager('client-id', store, vi.fn())
+    proxiedFetch.mockResolvedValue({ status: 200, ok: true })
+    const controller = new AbortController()
+
+    await manager.helixFetch('https://api.twitch.tv/helix/users', controller.signal)
+    await manager.helixFetch('https://api.twitch.tv/helix/users')
+
+    const withSignal = proxiedFetch.mock.calls[0]?.[1] as RequestInit | undefined
+    expect(withSignal?.signal).toBe(controller.signal)
+    expect(proxiedFetch.mock.calls[1]?.[1]).not.toHaveProperty('signal')
+  })
+
+  it('sends nothing for a signal already aborted', async () => {
+    const { store } = fakeStore(makeTokens())
+    const manager = new TwitchAuthManager('client-id', store, vi.fn())
+    const controller = new AbortController()
+    controller.abort()
+
+    const response = await manager.helixFetch(
+      'https://api.twitch.tv/helix/users',
+      controller.signal
+    )
+
+    expect(response).toBeUndefined()
+    expect(proxiedFetch).not.toHaveBeenCalled()
+  })
+
+  it('neither forces a token recovery nor retries when aborted before a 401', async () => {
+    const { store } = fakeStore(makeTokens())
+    const manager = new TwitchAuthManager('client-id', store, vi.fn())
+    const controller = new AbortController()
+    proxiedFetch.mockImplementationOnce(() => {
+      controller.abort()
+      return Promise.resolve({ status: 401, ok: false })
+    })
+
+    const response = await manager.helixFetch(
+      'https://api.twitch.tv/helix/users',
+      controller.signal
+    )
+
+    expect(response).toBeUndefined()
+    expect(proxiedFetch).toHaveBeenCalledTimes(1)
+    expect(twitchAuth.refreshTokens).not.toHaveBeenCalled()
+  })
+})
+
 describe('ensureValid', () => {
   it('keeps the tokens and the store on a transient refresh failure, then retries', async () => {
     const { store, data } = fakeStore(expiredTokens())

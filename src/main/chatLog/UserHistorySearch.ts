@@ -61,12 +61,14 @@ export class UserHistorySearch {
    *   userId: The account id (Twitch user id or YouTube channel id).
    *   requestId: Chosen by the requester, which knows it before any progress can arrive; it tags
    *     this search's progress and result.
+   *   owners: The owner directories to search (one chat's streams); every owner when absent.
    */
   search(
     dir: string,
     platform: Platform,
     userId: string,
-    requestId: number
+    requestId: number,
+    owners?: ReadonlySet<string>
   ): Promise<UserHistoryResult> {
     this.cancel()
     if (this.#disposed) {
@@ -96,7 +98,14 @@ export class UserHistorySearch {
       this.#running = running
       worker.unref()
       this.#listen(worker, running)
-      worker.postMessage({ requestId, dir, platform, userId, cap: USER_HISTORY_CAP })
+      const request: UserHistoryRequest = {
+        requestId,
+        dir,
+        platform,
+        userId,
+        cap: USER_HISTORY_CAP
+      }
+      worker.postMessage(owners === undefined ? request : { ...request, owners: [...owners] })
     })
   }
 

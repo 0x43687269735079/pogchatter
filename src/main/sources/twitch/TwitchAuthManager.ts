@@ -39,8 +39,9 @@ function wait(ms: number): Promise<void> {
  * An authenticated Helix GET that recovers once from a revoked-but-unexpired token. Returns the
  * `Response` (the caller checks `.ok`), or undefined when logged out / unconfigured / the request
  * throws. Injected into the badge/emote/cheermote providers so they don't juggle tokens themselves.
+ * Aborting `signal` cancels the request.
  */
-export type HelixFetch = (url: string) => Promise<Response | undefined>
+export type HelixFetch = (url: string, signal?: AbortSignal) => Promise<Response | undefined>
 
 /**
  * Holds Twitch user credentials (device-code flow, public client) and hands out
@@ -113,8 +114,12 @@ export class TwitchAuthManager {
    * a token refresh can't fix — forcing recovery there would spend the rotation and could log the user
    * out over an optional-scope read. Such reads degrade to their fallback instead. Returns the
    * `Response` (caller checks `.ok`), or undefined when logged out / the client id is unset / it throws.
+   *
+   * Aborting `signal` cancels the Helix request and the reading of its body, and nothing further is
+   * sent for this call (it then returns undefined). A token refresh it is waiting on is shared
+   * with other callers and runs on; an aborted call never starts the forced recovery.
    */
-  async helixFetch(url: string): Promise<Response | undefined> {
+  async helixFetch(url: string, signal?: AbortSignal): Promise<Response | undefined> {
     const clientId = this.#clientId
     if (clientId === undefined) {
       return undefined
@@ -124,8 +129,11 @@ export class TwitchAuthManager {
       if (token === undefined) {
         return undefined
       }
+      // The token may have taken a refresh to get: never dispatch for a caller already gone.
+      signal?.throwIfAborted()
       return proxiedFetch(url, {
-        headers: { Authorization: `Bearer ${token}`, 'Client-Id': clientId }
+        headers: { Authorization: `Bearer ${token}`, 'Client-Id': clientId },
+        ...(signal !== undefined ? { signal } : {})
       })
     }
     try {
@@ -133,6 +141,7 @@ export class TwitchAuthManager {
       if (response === undefined || response.status !== 401) {
         return response
       }
+      signal?.throwIfAborted()
       // Revoked-but-unexpired token: force recovery and retry once with the fresh token.
       await this.handleAuthFailure()
       return await send()

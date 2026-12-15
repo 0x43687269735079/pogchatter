@@ -1,6 +1,6 @@
 import { type ReactElement, type ReactNode, useEffect, useState } from 'react'
 import type { SourceStatus } from '@shared/model'
-import { formatCountdown } from '@renderer/format'
+import { formatCountdown, formatUptime } from '@renderer/format'
 
 const LABEL: Record<SourceStatus['state'], string> = {
   offline: 'OFFLINE',
@@ -32,25 +32,60 @@ function indicator(state: SourceStatus['state']): ReactNode {
   }
 }
 
-/** Status chip covering the whole SourceStatus lifecycle, with a live waiting-room countdown. */
+/**
+ * The live chip's text (viewers, uptime) and its tooltip (every known detail, one per line).
+ * Fields the platform didn't give are left out.
+ */
+export function liveDetails(
+  status: Extract<SourceStatus, { state: 'live' }>,
+  now: number
+): { meta: string | undefined; tooltip: string | undefined } {
+  const uptime = status.startedAt === undefined ? undefined : formatUptime(now - status.startedAt)
+  const viewers = status.viewers?.toLocaleString()
+  const short = [viewers, uptime].filter((part) => part !== undefined)
+  const lines = [
+    status.title,
+    status.category,
+    viewers === undefined ? undefined : `${viewers} watching`,
+    uptime === undefined ? undefined : `live for ${uptime}`,
+    status.likes === undefined ? undefined : `${status.likes.toLocaleString()} likes`
+  ].filter((line) => line !== undefined)
+  return {
+    meta: short.length > 0 ? short.join(' · ') : undefined,
+    tooltip: lines.length > 0 ? lines.join('\n') : undefined
+  }
+}
+
+/**
+ * Status chip covering the whole SourceStatus lifecycle: a waiting-room countdown (ticking each
+ * second), and live viewers and uptime (ticking each minute) with the stream's details on hover.
+ */
 export function StatusChip({ status }: { status: SourceStatus }): ReactElement {
   const scheduledStart = status.state === 'waiting' ? status.scheduledStart : undefined
+  const startedAt = status.state === 'live' ? status.startedAt : undefined
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    if (scheduledStart === undefined) {
+    if (scheduledStart === undefined && startedAt === undefined) {
       return undefined
     }
-    const timer = setInterval(() => {
-      setNow(Date.now())
-    }, 1000)
+    setNow(Date.now())
+    const timer = setInterval(
+      () => {
+        setNow(Date.now())
+      },
+      scheduledStart !== undefined ? 1000 : 60_000
+    )
     return () => {
       clearInterval(timer)
     }
-  }, [scheduledStart])
+  }, [scheduledStart, startedAt])
 
   let meta: string | undefined
-  if (status.state === 'live' && status.viewers !== undefined) {
-    meta = status.viewers.toLocaleString()
+  let tooltip: string | undefined
+  if (status.state === 'live') {
+    const live = liveDetails(status, now)
+    meta = live.meta
+    tooltip = live.tooltip
   } else if (status.state === 'waiting' && status.scheduledStart !== undefined) {
     meta = formatCountdown(status.scheduledStart - now)
   } else if (status.state === 'error') {
@@ -60,11 +95,11 @@ export function StatusChip({ status }: { status: SourceStatus }): ReactElement {
     (status.state === 'waiting' || status.state === 'live') && status.degraded === true
 
   return (
-    <span className={`pc-stat ml s-${status.state}`}>
+    <span className={`pc-stat ml s-${status.state}`} title={tooltip}>
       {indicator(status.state)}
       {LABEL[status.state]}
       {meta !== undefined ? (
-        <span className="vw" title={meta}>
+        <span className="vw" title={tooltip ?? meta}>
           · {meta}
         </span>
       ) : null}

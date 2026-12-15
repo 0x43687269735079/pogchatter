@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@shared/model'
 import type { UserHistoryResult, UserHistoryStream } from '@shared/userHistory'
+import type { HistoryScopeKind } from '@renderer/useUserHistory'
 
 type Found = UserHistoryResult & { ok: true }
 
@@ -63,9 +64,14 @@ function compareText(a: string, b: string): number {
  * Args:
  *   result: A successful search.
  *   loggingEnabled: Whether chat logging is on now.
+ *   scope: What was searched: the card's chat, or every chat of the platform.
  */
-export function historyStatus(result: Found, loggingEnabled: boolean): string {
-  const parts = [foundText(result, loggingEnabled)]
+export function historyStatus(
+  result: Found,
+  loggingEnabled: boolean,
+  scope: HistoryScopeKind = 'all'
+): string {
+  const parts = [foundText(result, loggingEnabled, scope)]
   if (result.failures.length > 0) {
     parts.push(`${count(result.failures.length, 'file')} could not be read`)
   }
@@ -75,13 +81,16 @@ export function historyStatus(result: Found, loggingEnabled: boolean): string {
   return parts.join(' · ')
 }
 
-function foundText(result: Found, loggingEnabled: boolean): string {
+function foundText(result: Found, loggingEnabled: boolean, scope: HistoryScopeKind): string {
   // Nothing read in full and nothing found: the failures are the whole story. Rows recovered from
   // a file that failed partway still get their count below, beside the failure note.
   if (result.filesScanned === 0 && result.failures.length > 0 && result.total === 0) {
     return 'Could not read the chat logs'
   }
   if (result.filesScanned === 0 && result.failures.length === 0) {
+    if (loggingEnabled && scope === 'channel') {
+      return 'No chat logs of this chat yet'
+    }
     return loggingEnabled
       ? 'No chat logs on this platform yet'
       : 'Chat logging is off, so there are no logs to search (Settings → chat log)'

@@ -33,6 +33,7 @@ export interface LogFile {
   path: string
   /** Relative to the log directory, `/`-separated whatever the OS: `<platform>/<owner>/<name>`. */
   relative: string
+  /** The file's size when it was listed: a scan reads it no further (see `readLines`). */
   bytes: number
 }
 
@@ -57,6 +58,8 @@ export interface ScanOptions {
   userId: string
   /** Rows to return at most: the newest. */
   cap: number
+  /** Only these owner directories (one chat's streams); every owner when absent. */
+  owners?: ReadonlySet<string>
   onProgress: (progress: ScanProgress) => void
   /** Polled between chunks; true stops the scan with a `cancelled` result. */
   cancelled: () => boolean
@@ -77,16 +80,25 @@ export type ScanResult =
  * that can't be listed or measured (one rotated or deleted meanwhile) is reported in `failures`
  * and the rest still listed.
  *
+ * With `only`, owner directories are kept by exact name from that listing, so a name never becomes
+ * part of a path unless the directory exists, and one that doesn't is simply not there (no
+ * failure): a chat that has logged nothing yet has an empty history.
+ *
  * Args:
  *   dir: The chat-log directory.
  *   platform: The platform whose subtree to list.
+ *   only: The owner directory names to keep; every owner when absent.
  */
-export async function listLogFiles(dir: string, platform: Platform): Promise<LogListing> {
+export async function listLogFiles(
+  dir: string,
+  platform: Platform,
+  only?: ReadonlySet<string>
+): Promise<LogListing> {
   const root = join(dir, platform)
   let owners: string[]
   try {
     owners = (await readdir(root, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() && (only === undefined || only.has(entry.name)))
       .map((entry) => entry.name)
   } catch (error) {
     if (isCode(error, 'ENOENT')) {
@@ -129,7 +141,8 @@ async function listOwner(
 }
 
 /**
- * Find one account's messages in the logs of its platform, across every streamer and stream.
+ * Find one account's messages in the logs of its platform: across every streamer and stream, or
+ * only the owner directories in `options.owners` (one chat's streams).
  *
  * Runs off the main process (see `userHistoryWorker.ts`). Each file is read in chunks; a line is
  * parsed only when its bytes contain the account's `"uid":"<id>"` or a line kind, so the cost of
@@ -143,7 +156,7 @@ async function listOwner(
 export async function scanUserHistory(options: ScanOptions): Promise<ScanResult> {
   let listing: LogListing
   try {
-    listing = await listLogFiles(options.dir, options.platform)
+    listing = await listLogFiles(options.dir, options.platform, options.owners)
   } catch (error) {
     return { ok: false, error: `Could not list the chat logs: ${errorText(error)}` }
   }
@@ -243,46 +256,64 @@ interface LineSink {
 }
 
 /**
- * Feed every complete line of a file to the sink, reading `CHUNK_BYTES` at a time. A trailing line
- * with no newline is the live tail of a file still being written: it is left out. A line longer
- * than `MAX_LINE_BYTES` is dropped and reported once, wherever its newline falls.
+ * Feed every complete line of a file to the sink, reading `CHUNK_BYTES` at a time and no further
+ * than the size the file had when it was listed (`file.bytes`): a log still being written grows
+ * during the search, and what it gains is neither searched nor counted, so progress stays within
+ * the total measured at the start. A trailing line with no newline within that size is the live
+ * tail of a file still being written: it is left out. A line longer than `MAX_LINE_BYTES` is
+ * dropped and reported once, wherever its newline falls.
  *
  * Args:
- *   file: The file to read.
+ *   file: The file to read, up to its listed size.
  *   sink: Where lines, overlong lines and chunk sizes go.
  */
 async function readLines(file: LogFile, sink: LineSink): Promise<void> {
   const handle = await open(file.path, 'r')
   try {
     const buffer = Buffer.allocUnsafe(CHUNK_BYTES)
-    let carry: Buffer = Buffer.alloc(0)
-    let skipping = false
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, 0, CHUNK_BYTES, null)
+    const state: LineState = { carry: Buffer.alloc(0), skipping: false }
+    let position = 0
+    while (position < file.bytes) {
+      const length = Math.min(CHUNK_BYTES, file.bytes - position)
+      const { bytesRead } = await handle.read(buffer, 0, length, position)
       if (bytesRead === 0 || sink.onChunk(bytesRead)) {
         return
       }
-      const chunk = Buffer.concat([carry, buffer.subarray(0, bytesRead)])
-      let start = 0
-      for (let end = chunk.indexOf(NEWLINE); end !== -1; end = chunk.indexOf(NEWLINE, start)) {
-        if (!skipping) {
-          deliver(chunk.subarray(start, end), sink)
-        }
-        skipping = false
-        start = end + 1
-      }
-      // Copied out, so the next read can't overwrite the bytes the carry still refers to.
-      carry = Buffer.from(chunk.subarray(start))
-      if (!skipping && carry.length > MAX_LINE_BYTES) {
-        sink.onOverlong()
-        skipping = true
-      }
-      if (skipping) {
-        carry = Buffer.alloc(0)
-      }
+      position += bytesRead
+      splitLines(buffer.subarray(0, bytesRead), state, sink)
     }
   } finally {
     await handle.close()
+  }
+}
+
+/** Where a file's reading stands between chunks. */
+interface LineState {
+  /** The unfinished line the last chunk ended with. */
+  carry: Buffer
+  /** The unfinished line is too long to be a log line: its bytes are dropped up to its newline. */
+  skipping: boolean
+}
+
+/** Deliver each line `bytes` completes (after the carried one), and carry the unfinished rest. */
+function splitLines(bytes: Buffer, state: LineState, sink: LineSink): void {
+  const chunk = Buffer.concat([state.carry, bytes])
+  let start = 0
+  for (let end = chunk.indexOf(NEWLINE); end !== -1; end = chunk.indexOf(NEWLINE, start)) {
+    if (!state.skipping) {
+      deliver(chunk.subarray(start, end), sink)
+    }
+    state.skipping = false
+    start = end + 1
+  }
+  // Copied out, so the next read can't overwrite the bytes the carry still refers to.
+  state.carry = Buffer.from(chunk.subarray(start))
+  if (!state.skipping && state.carry.length > MAX_LINE_BYTES) {
+    sink.onOverlong()
+    state.skipping = true
+  }
+  if (state.skipping) {
+    state.carry = Buffer.alloc(0)
   }
 }
 
@@ -297,11 +328,14 @@ function deliver(line: Buffer, sink: LineSink): void {
 /**
  * One stream's matches, across its files, and the removals that apply to them.
  *
- * A removal can be logged before the message it removes (a chat-history backlog arriving after the
- * live removal), so removals are remembered, not only applied: a message logged later is still
- * deleted when its id was removed, or when it was sent before a timeout, ban or chat clear. Rows
- * still undeleted are kept apart, so each clear walks only those. Past twice the cap the oldest rows
- * are dropped: they can't be among the newest `cap`, and `counted` still counts them.
+ * Lines are applied in the order they were logged, which is the order they arrived. A timeout, ban
+ * or chat clear removes every row logged before it, whatever the two times say (the clear's may be
+ * the local clock's), and never a live line logged after it. Only history can be logged after the
+ * removal that covers it (a chat-history backlog arriving after the live removal), so removals are
+ * remembered, not only applied: a line logged later is still deleted when its id was removed, or
+ * when it is a backlog line sent before a timeout, ban or chat clear. Rows still undeleted are kept
+ * apart, so each clear walks only those. Past twice the cap the oldest rows are dropped: they can't
+ * be among the newest `cap`, and `counted` still counts them.
  */
 class StreamScan {
   readonly #options: ScanOptions
@@ -320,7 +354,10 @@ class StreamScan {
    * show in the same stream undoes: a later `replace` must not undo these.
    */
   readonly removedRows = new Set<string>()
-  /** The newest timeout, ban or chat clear that applies to this account. */
+  /**
+   * The time of the newest timeout, ban or chat clear that applies to this account, for the backlog
+   * lines logged after it.
+   */
   #clearedUntil = -Infinity
   stream: UserHistoryStream
   malformed = 0
@@ -396,11 +433,15 @@ class StreamScan {
     }
     const fragments = fragmentsFrom(line.m, this.#emotes, line.e, this.stream.platform)
     const message = messageFromLine(line, this.stream, fragments)
+    // Only a backlog line (history fetched after the removal happened) can be logged after the
+    // clear that covers it, so only for one does its send time decide. Every other line arrived
+    // after the clears logged before it, and none of them removes it.
+    const beforeClear = line.bl === 1 && message.timestamp <= this.#clearedUntil
     this.counted.add(line.id)
     this.rows.set(line.id, message)
     const removed = this.removedRows.has(line.id) || this.#removed.has(line.id)
-    if (removed || message.timestamp <= this.#clearedUntil) {
-      markDeleted(message)
+    if (removed || beforeClear) {
+      markDeletedInPlace(message)
       this.removedRows.add(line.id)
     }
     if (message.deleted === true) {
@@ -424,23 +465,23 @@ class StreamScan {
     }
     const row = this.rows.get(id)
     if (row !== undefined) {
-      markDeleted(row)
+      markDeletedInPlace(row)
       this.removedRows.add(id)
       this.#undeleted.delete(id)
     }
   }
 
-  /** A timeout, ban or chat clear at `at` removes what was said before it. */
+  /**
+   * A timeout, ban or chat clear removes every row logged before it: they had all arrived when it
+   * did. Its time `at` is kept only for a line logged later that was sent before it.
+   */
   #clearUntil(at: number): void {
     this.#clearedUntil = Math.max(this.#clearedUntil, at)
     for (const id of this.#undeleted) {
-      const message = this.rows.get(id)
-      if (message !== undefined && message.timestamp <= at) {
-        markDeleted(message)
-        this.removedRows.add(id)
-        this.#undeleted.delete(id)
-      }
+      markDeletedInPlace(this.rows.get(id))
+      this.removedRows.add(id)
     }
+    this.#undeleted.clear()
   }
 
   /** Keep the newest `cap` rows. */
@@ -457,8 +498,12 @@ class StreamScan {
   }
 }
 
-/** A deleted message is no longer held for review, whatever its last held state said. */
-function markDeleted(message: ChatMessage | undefined): void {
+/**
+ * Mark a scan's own row deleted, changing it in place: a deleted message is no longer held for
+ * review, whatever its last held state said. Unlike `markDeleted` in `@shared/retainedRows`, which
+ * returns a copy, this mutates the row the scan holds.
+ */
+function markDeletedInPlace(message: ChatMessage | undefined): void {
   if (message !== undefined) {
     message.deleted = true
     delete message.held
@@ -537,7 +582,7 @@ class Collected {
         ? row
         : existing
     if (this.#removed.has(row.message.id)) {
-      markDeleted(keep.message)
+      markDeletedInPlace(keep.message)
     }
     this.#rows.set(row.message.id, keep)
   }

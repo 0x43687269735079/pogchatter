@@ -4,7 +4,8 @@ import type { DiscoveredStream } from '@main/sources/youtube/discoverStreams'
 import {
   collectLiveAndUpcoming,
   discoverChannelStreams,
-  sortForOpening
+  sortForOpening,
+  unsavedStreamsWarning
 } from '@main/sources/youtube/discoverStreams'
 
 /** A streams-tab video lockup with the given thumbnail badge. */
@@ -87,7 +88,10 @@ function fakeReader(over: {
 
 describe('discoverChannelStreams', () => {
   it('resolves a handle and returns its live + upcoming streams', async () => {
-    const reader = fakeReader({ browseId: 'UC123', lockups: [live, upcoming, vod] })
+    const reader = fakeReader({
+      browseId: 'UC1230000000000000000000',
+      lockups: [live, upcoming, vod]
+    })
     const streams = await discoverChannelStreams(reader, '@pixelgardener')
     expect(streams.map((s) => s.videoId)).toEqual(['aaaaaaaaaaa', 'bbbbbbbbbbb'])
   })
@@ -98,7 +102,7 @@ describe('discoverChannelStreams', () => {
   })
 
   it('returns [] when the channel has no streams tab (a genuine zero-streams result)', async () => {
-    const reader = fakeReader({ browseId: 'UC123', hasStreams: false })
+    const reader = fakeReader({ browseId: 'UC1230000000000000000000', hasStreams: false })
     expect(await discoverChannelStreams(reader, '@pixelgardener')).toEqual([])
   })
 
@@ -118,7 +122,7 @@ describe('discoverChannelStreams', () => {
 
   it('propagates a channel or Live-tab fetch failure instead of reporting no streams', async () => {
     const reader = {
-      resolveURL: () => Promise.resolve({ payload: { browseId: 'UC123' } }),
+      resolveURL: () => Promise.resolve({ payload: { browseId: 'UC1230000000000000000000' } }),
       getChannel: () => Promise.reject(new Error('429 rate limited'))
     } as unknown as Innertube
     await expect(discoverChannelStreams(reader, '@pixelgardener')).rejects.toThrow(
@@ -129,7 +133,7 @@ describe('discoverChannelStreams', () => {
   it('resolves scheduledStart for waiting entries via getBasicInfo', async () => {
     const start = new Date('2026-09-10T18:00:00Z')
     const reader = fakeReader({
-      browseId: 'UC123',
+      browseId: 'UC1230000000000000000000',
       lockups: [live, upcoming],
       basicInfo: (videoId) =>
         videoId === 'bbbbbbbbbbb'
@@ -152,7 +156,7 @@ describe('discoverChannelStreams', () => {
     const failing = lockup('ccccccccccd', 'Waiting, unknown time', { text: 'Upcoming' })
     const start = new Date('2026-09-10T18:00:00Z')
     const reader = fakeReader({
-      browseId: 'UC123',
+      browseId: 'UC1230000000000000000000',
       lockups: [upcoming, failing],
       basicInfo: (videoId) =>
         videoId === 'bbbbbbbbbbb'
@@ -174,7 +178,7 @@ describe('discoverChannelStreams', () => {
   it('calls getBasicInfo only for waiting entries, never for live ones', async () => {
     const calls: string[] = []
     const reader = fakeReader({
-      browseId: 'UC123',
+      browseId: 'UC1230000000000000000000',
       lockups: [live, upcoming],
       getBasicInfoCalls: calls
     })
@@ -238,7 +242,7 @@ describe('discoverChannelStreams under a stalled scheduled-start lookup', () => 
       }))
       const calls: string[] = []
       const reader = fakeReader({
-        browseId: 'UC123',
+        browseId: 'UC1230000000000000000000',
         lockups: rooms,
         getBasicInfoCalls: calls,
         basicInfo: () => new Promise(() => undefined)
@@ -253,5 +257,29 @@ describe('discoverChannelStreams under a stalled scheduled-start lookup', () => 
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+// Each opened stream whose column couldn't be saved warns on its own; adding a channel's streams
+// passes on one warning that still counts them all.
+describe('unsavedStreamsWarning', () => {
+  const warning = (title: string): string =>
+    `Couldn't write the settings file (ENOSPC): ${title} won't be open after a restart.`
+
+  it('is nothing when every opened stream was saved', () => {
+    expect(unsavedStreamsWarning([])).toBeUndefined()
+  })
+
+  it('is the one warning when one stream was not saved', () => {
+    expect(unsavedStreamsWarning([warning('Morning stream')])).toBe(warning('Morning stream'))
+  })
+
+  it('counts every other stream that was not saved', () => {
+    expect(unsavedStreamsWarning([warning('Morning stream'), warning('Evening stream')])).toBe(
+      `${warning('Morning stream')} 1 more of the streams just opened won't be either.`
+    )
+    expect(
+      unsavedStreamsWarning([warning('Morning stream'), warning('Evening stream'), warning('Q&A')])
+    ).toBe(`${warning('Morning stream')} 2 more of the streams just opened won't be either.`)
   })
 })

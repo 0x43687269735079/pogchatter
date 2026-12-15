@@ -46,7 +46,8 @@ function tokenizerFor(code: string): (fragments: Fragment[]) => Fragment[] {
           type: 'emote',
           code,
           url: `https://emotes.example/${code}.webp`,
-          provider: '7tv'
+          provider: '7tv',
+          matched: true
         })
       }
       if (buffer !== '') {
@@ -63,14 +64,26 @@ describe('retokenizeAgainst', () => {
     const [changed] = retokenizeAgainst([input], tokenizerFor('catJAM'))
     expect(changed?.fragments).toEqual([
       { type: 'text', text: 'hey ' },
-      { type: 'emote', code: 'catJAM', url: 'https://emotes.example/catJAM.webp', provider: '7tv' },
+      {
+        type: 'emote',
+        code: 'catJAM',
+        url: 'https://emotes.example/catJAM.webp',
+        provider: '7tv',
+        matched: true
+      },
       { type: 'text', text: ' there' }
     ])
   })
 
   it('does not return a message whose fragments come back the same', () => {
     const unchanged = message('m1', [
-      { type: 'emote', code: 'catJAM', url: 'https://emotes.example/catJAM.webp', provider: '7tv' }
+      {
+        type: 'emote',
+        code: 'catJAM',
+        url: 'https://emotes.example/catJAM.webp',
+        provider: '7tv',
+        matched: true
+      }
     ])
     expect(retokenizeAgainst([unchanged], tokenizerFor('catJAM'))).toEqual([])
   })
@@ -109,7 +122,8 @@ describe('retokenizeAgainst and emotes already matched', () => {
     type: 'emote',
     code: 'X',
     url: 'https://emotes.example/global/X.webp',
-    provider: '7tv'
+    provider: '7tv',
+    matched: true
   }
 
   it('revises a third-party emote when a catalogue that outranks the earlier match arrives', () => {
@@ -122,7 +136,13 @@ describe('retokenizeAgainst and emotes already matched', () => {
     expect(changed.map((m) => m.fragments)).toEqual([
       [
         { type: 'text', text: 'hello ' },
-        { type: 'emote', code: 'X', url: 'https://emotes.example/X.webp', provider: '7tv' },
+        {
+          type: 'emote',
+          code: 'X',
+          url: 'https://emotes.example/X.webp',
+          provider: '7tv',
+          matched: true
+        },
         { type: 'text', text: ' world' }
       ]
     ])

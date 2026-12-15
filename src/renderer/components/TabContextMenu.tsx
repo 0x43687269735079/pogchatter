@@ -27,7 +27,8 @@ interface TabContextMenuProps {
 
 /**
  * The right-click menu for a chat tab or column header: a small fixed panel of action buttons,
- * clamped fully on screen and closed by a backdrop click, a second right-click, or Escape.
+ * clamped fully on screen (scrolling when taller than the window, with the arrow-key focus kept in
+ * view) and closed by a backdrop click, a second right-click, or Escape.
  *
  * Shares its shell with `MessageContextMenu` (backdrop, clamped positioning, focus trap, arrow-key
  * navigation) but its item list is given directly by the caller rather than fetched by the menu.
@@ -93,6 +94,7 @@ export function TabContextMenu({ anchor, items, onClose }: TabContextMenuProps):
     const fallback = delta === 1 ? 0 : buttons.length - 1
     const next = buttons[current === -1 ? fallback : wrapIndex(current, delta, buttons.length)]
     next?.focus()
+    next?.scrollIntoView({ block: 'nearest' })
   }
 
   return (

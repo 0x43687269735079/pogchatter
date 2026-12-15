@@ -1349,22 +1349,27 @@ describe('EmoteEngine column scoping', () => {
     const table = linkTable()
     table.set(TWITCH_MOSS, [YOUTUBE_MOSS_ALT, YOUTUBE_MOSS])
     const engine = engineWith(table.inputs)
+    // Each channel source, loaded or not, is hidden and shown under its own scope key.
+    const channelSources = [TWITCH_MOSS, YOUTUBE_MOSS, YOUTUBE_MOSS_ALT].map((scope, position) => ({
+      key: keyOf(scope),
+      origin: position === 0 ? 'channel' : 'linked',
+      sevenTvHidden: false,
+      hideKey: keyOf(scope)
+    }))
     expect(engine.list(TWITCH_MOSS).sources).toEqual([
-      { key: keyOf(TWITCH_MOSS), origin: 'channel', sevenTvHidden: false },
-      { key: keyOf(YOUTUBE_MOSS), origin: 'linked', sevenTvHidden: false },
-      { key: keyOf(YOUTUBE_MOSS_ALT), origin: 'linked', sevenTvHidden: false },
+      ...channelSources,
       { key: 'global', origin: 'global', sevenTvHidden: false }
     ])
 
     await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
-    expect(engine.list(TWITCH_MOSS).sources.map((source) => source.key)).toEqual([
-      keyOf(TWITCH_MOSS),
-      keyOf(YOUTUBE_MOSS),
-      keyOf(YOUTUBE_MOSS_ALT),
-      'user',
-      'global'
+    // The account's source keeps the key 'user', and is hidden and shown under the account's key.
+    expect(engine.list(TWITCH_MOSS).sources).toEqual([
+      ...channelSources,
+      { key: 'user', origin: 'user', sevenTvHidden: false, hideKey: keyOf(ACCOUNT) },
+      { key: 'global', origin: 'global', sevenTvHidden: false }
     ])
-    // A column whose scope has not resolved has only the sources every column has.
+    // A column whose scope has not resolved has only the sources every column has, and none of
+    // them can be hidden there.
     expect(engine.list().sources).toEqual([
       { key: 'user', origin: 'user', sevenTvHidden: false },
       { key: 'global', origin: 'global', sevenTvHidden: false }
@@ -1400,6 +1405,53 @@ describe('EmoteEngine column scoping', () => {
 
     function hiddenFlags(engine: EmoteEngine, column?: EmoteScope): Array<[string, boolean]> {
       return engine.list(column).sources.map((source) => [source.key, source.sevenTvHidden])
+    }
+
+    /** Serve each named scope's 7TV set under its set id; any other scope has none. */
+    function serveSevenTvSets(
+      catalogs: Array<[EmoteScope, string | undefined, ResolvedEmote[]]>
+    ): void {
+      const byKey = new Map(
+        catalogs.map(([scope, setId, emotes]) => [keyOf(scope), { setId, emotes }])
+      )
+      vi.mocked(fetchSevenTvChannel)
+        .mockReset()
+        .mockImplementation((platform, id) =>
+          Promise.resolve(byKey.get(`${platform}:${id}`) ?? { setId: undefined, emotes: [] })
+        )
+    }
+
+    /** An engine for sets served with an id: its 7TV live-update socket goes nowhere. */
+    function engineWithSets(inputs: ColumnInputs): EmoteEngine {
+      const socket: EventsSocket = { send: () => {}, close: () => {}, addEventListener: () => {} }
+      const engine = new EmoteEngine(() => socket, undefined, undefined, inputs)
+      engines.push(engine)
+      return engine
+    }
+
+    /** Each source's key, whether its 7TV set is hidden, and the account that hiding it stores. */
+    function sourceHides(
+      engine: EmoteEngine,
+      column?: EmoteScope
+    ): Array<[string, boolean, string | undefined]> {
+      return engine
+        .list(column)
+        .sources.map((source) => [source.key, source.sevenTvHidden, source.hideKey])
+    }
+
+    /** Each source's key and the stored accounts that showing its hidden 7TV set removes. */
+    function sourceShowKeys(
+      engine: EmoteEngine,
+      column?: EmoteScope
+    ): Array<[string, string[] | undefined]> {
+      return engine.list(column).sources.map((source) => [source.key, source.showKeys])
+    }
+
+    /** The codes among `codes` that render as emotes in `column`, typed together in one message. */
+    function renderedCodes(engine: EmoteEngine, codes: string[], column: EmoteScope): string[] {
+      return engine
+        .tokenize([{ type: 'text', text: codes.join(' ') }], column.platform, column.channelId)
+        .flatMap((fragment) => (fragment.type === 'emote' ? [fragment.code] : []))
     }
 
     it("leaves a hidden source's 7TV code as text and unlisted, its BTTV emote still resolving", async () => {
@@ -1502,8 +1554,9 @@ describe('EmoteEngine column scoping', () => {
       await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
       await load(engine, TWITCH_MOSS)
       const moss = keyOf(TWITCH_MOSS)
+      // The account's set is hidden under the account's scope key, not under its role.
       table.hide([
-        { channel: moss, source: 'user' },
+        { channel: moss, source: keyOf(ACCOUNT) },
         { channel: moss, source: 'global' }
       ])
 
@@ -1522,6 +1575,572 @@ describe('EmoteEngine column scoping', () => {
         ['user', false],
         ['global', false]
       ])
+
+      // An entry naming the role rather than an account hides nothing.
+      table.hide([{ channel: moss, source: 'user' }])
+      expect(rendered(engine, 'userWAVE', TWITCH_MOSS)).toBe('http://e/user/userWAVE')
+      expect(hiddenFlags(engine, TWITCH_MOSS)).toEqual([
+        [moss, false],
+        ['user', false],
+        ['global', false]
+      ])
+    })
+
+    it("hides the account's set in its own channel through one entry, both ways it arrives", async () => {
+      // On the account's own channel its set arrives as the channel's and as the account's.
+      serveSevenTvSets([[ACCOUNT, 'set-account', [sevenTvFrom('account', 'accountWAVE')]]])
+      serveBttv([[ACCOUNT, [bttvFrom('account', 'accountJAM')]]])
+      const table = linkTable()
+      const engine = engineWithSets(table.inputs)
+      await load(engine, ACCOUNT)
+      await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+      const account = keyOf(ACCOUNT)
+      expect(rendered(engine, 'accountWAVE', ACCOUNT)).toBe('http://e/account/accountWAVE')
+
+      table.hide([{ channel: account, source: account }])
+
+      expect(rendered(engine, 'accountWAVE', ACCOUNT)).toBeUndefined()
+      const tokenizer = engine.tokenizerFor(ACCOUNT.platform, ACCOUNT.channelId)
+      expect(tokenizer([{ type: 'text', text: 'accountWAVE accountJAM' }])).toEqual([
+        { type: 'text', text: 'accountWAVE ' },
+        expect.objectContaining({ type: 'emote', url: 'http://b/account/accountJAM' })
+      ])
+      expect(listed(engine, ACCOUNT)).toEqual([
+        {
+          code: 'accountJAM',
+          url: 'http://b/account/accountJAM',
+          origin: 'channel',
+          source: account
+        }
+      ])
+      expect(sourceHides(engine, ACCOUNT)).toEqual([
+        [account, true, account],
+        ['user', true, account],
+        ['global', false, undefined]
+      ])
+      // The entry is for that channel alone: the account's set still renders in another.
+      expect(rendered(engine, 'accountWAVE', TWITCH_MOSS)).toBe('http://e/account/accountWAVE')
+    })
+
+    it("hides the account's set in its own channel while the channel's own 7TV fetch has failed", async () => {
+      // The channel's load fails at 7TV, so its set id is unknown; the account's load succeeds.
+      vi.mocked(fetchSevenTvChannel)
+        .mockReset()
+        .mockResolvedValue({
+          setId: 'set-account',
+          emotes: [sevenTvFrom('account', 'accountWAVE')]
+        })
+        .mockRejectedValueOnce(new Error('offline'))
+      const table = linkTable()
+      const engine = engineWithSets(table.inputs)
+      await load(engine, ACCOUNT)
+      await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+      const account = keyOf(ACCOUNT)
+      expect(rendered(engine, 'accountWAVE', ACCOUNT)).toBe('http://e/account/accountWAVE')
+
+      table.hide([{ channel: account, source: account }])
+
+      expect(rendered(engine, 'accountWAVE', ACCOUNT)).toBeUndefined()
+      expect(listed(engine, ACCOUNT)).toEqual([])
+      expect(sourceHides(engine, ACCOUNT)).toEqual([
+        [account, true, account],
+        ['user', true, account],
+        ['global', false, undefined]
+      ])
+      // One stored entry hides both, so both name it alone as what showing them removes.
+      expect(sourceShowKeys(engine, ACCOUNT)).toEqual([
+        [account, [account]],
+        ['user', [account]],
+        ['global', undefined]
+      ])
+    })
+
+    it('hides a linked channel that has the hidden set, and not one with another set', async () => {
+      serveSevenTvSets([
+        [TWITCH_MOSS, 'set-moss', [sevenTvFrom('moss-twitch', 'twitchWAVE')]],
+        [YOUTUBE_MOSS, 'set-moss', [sevenTvFrom('moss-youtube', 'youtubeWAVE')]],
+        [YOUTUBE_MOSS_ALT, 'set-alt', [sevenTvFrom('alt', 'altWAVE')]]
+      ])
+      serveBttv([[YOUTUBE_MOSS, [bttvFrom('moss-youtube', 'youtubeJAM')]]])
+      const table = linkTable()
+      table.set(TWITCH_MOSS, [YOUTUBE_MOSS, YOUTUBE_MOSS_ALT])
+      const engine = engineWithSets(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS)
+      await load(engine, YOUTUBE_MOSS_ALT)
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      const alt = keyOf(YOUTUBE_MOSS_ALT)
+      expect(rendered(engine, 'youtubeWAVE', TWITCH_MOSS)).toBe('http://e/moss-youtube/youtubeWAVE')
+
+      table.hide([{ channel: twitch, source: twitch }])
+
+      expect(rendered(engine, 'twitchWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(rendered(engine, 'youtubeWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(rendered(engine, 'altWAVE', TWITCH_MOSS)).toBe('http://e/alt/altWAVE')
+      // The twin's other emotes are untouched.
+      expect(rendered(engine, 'youtubeJAM', TWITCH_MOSS)).toBe('http://b/moss-youtube/youtubeJAM')
+      expect(listed(engine, TWITCH_MOSS).map((emote) => emote.code)).toEqual([
+        'youtubeJAM',
+        'altWAVE'
+      ])
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual([
+        [twitch, true, twitch],
+        [youtube, true, youtube],
+        [alt, false, alt],
+        ['global', false, undefined]
+      ])
+      // The twin's own account is not stored: showing it removes the entry of the one that is.
+      expect(sourceShowKeys(engine, TWITCH_MOSS)).toEqual([
+        [twitch, [twitch]],
+        [youtube, [twitch]],
+        [alt, undefined],
+        ['global', undefined]
+      ])
+    })
+
+    it('does not take two sources with no 7TV set id for the same set', async () => {
+      serveSevenTv([
+        [TWITCH_MOSS, [sevenTvFrom('moss-twitch', 'twitchWAVE')]],
+        [YOUTUBE_MOSS, [sevenTvFrom('moss-youtube', 'youtubeWAVE')]]
+      ])
+      const table = linkTable()
+      table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+      const engine = engineWith(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS)
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+
+      table.hide([{ channel: twitch, source: twitch }])
+
+      expect(rendered(engine, 'twitchWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(rendered(engine, 'youtubeWAVE', TWITCH_MOSS)).toBe('http://e/moss-youtube/youtubeWAVE')
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual([
+        [twitch, true, twitch],
+        [youtube, false, youtube],
+        ['global', false, undefined]
+      ])
+    })
+
+    it('hides the same sources whichever account of a shared set is stored, and shows them by that one', async () => {
+      serveSevenTvSets([
+        [TWITCH_MOSS, 'set-moss', [sevenTvFrom('moss-twitch', 'twitchWAVE')]],
+        [YOUTUBE_MOSS, 'set-moss', [sevenTvFrom('moss-youtube', 'youtubeWAVE')]]
+      ])
+      const table = linkTable()
+      table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+      const engine = engineWithSets(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS)
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+
+      for (const stored of [twitch, youtube]) {
+        table.hide([{ channel: twitch, source: stored }])
+
+        expect(renderedCodes(engine, ['twitchWAVE', 'youtubeWAVE'], TWITCH_MOSS)).toEqual([])
+        expect(listed(engine, TWITCH_MOSS)).toEqual([])
+        // Hiding a source would store its own account, whichever one hides it now.
+        expect(sourceHides(engine, TWITCH_MOSS)).toEqual([
+          [twitch, true, twitch],
+          [youtube, true, youtube],
+          ['global', false, undefined]
+        ])
+        // Showing either source again means removing the one stored entry.
+        expect(sourceShowKeys(engine, TWITCH_MOSS)).toEqual([
+          [twitch, [stored]],
+          [youtube, [stored]],
+          ['global', undefined]
+        ])
+      }
+    })
+
+    it('names both stored accounts of a shared set on every source it hides, in one order', async () => {
+      // In the column's order its own channel comes first, and its key is the larger of the two.
+      serveSevenTvSets([
+        [YOUTUBE_MOSS, 'set-moss', [sevenTvFrom('moss-youtube', 'youtubeWAVE')]],
+        [TWITCH_MOSS, 'set-moss', [sevenTvFrom('moss-twitch', 'twitchWAVE')]],
+        [YOUTUBE_MOSS_ALT, 'set-moss', [sevenTvFrom('alt', 'altWAVE')]]
+      ])
+      const table = linkTable()
+      table.set(YOUTUBE_MOSS, [TWITCH_MOSS, YOUTUBE_MOSS_ALT])
+      const engine = engineWithSets(table.inputs)
+      await load(engine, YOUTUBE_MOSS)
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS_ALT)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      const twitch = keyOf(TWITCH_MOSS)
+      const alt = keyOf(YOUTUBE_MOSS_ALT)
+      const stored: HiddenSevenTvSet[] = [
+        { channel: youtube, source: youtube },
+        { channel: youtube, source: twitch }
+      ]
+
+      for (const entries of [stored, stored.toReversed()]) {
+        table.hide(entries)
+
+        expect(
+          renderedCodes(engine, ['youtubeWAVE', 'twitchWAVE', 'altWAVE'], YOUTUBE_MOSS)
+        ).toEqual([])
+        expect(sourceHides(engine, YOUTUBE_MOSS)).toEqual([
+          [youtube, true, youtube],
+          [twitch, true, twitch],
+          [alt, true, alt],
+          ['global', false, undefined]
+        ])
+        // One list for the whole set, sorted by code units: removing it shows all three.
+        expect(sourceShowKeys(engine, YOUTUBE_MOSS)).toEqual([
+          [youtube, [twitch, youtube]],
+          [twitch, [twitch, youtube]],
+          [alt, [twitch, youtube]],
+          ['global', undefined]
+        ])
+      }
+    })
+
+    it('ends with one list for a set hidden twice, once before its own channel had loaded it', async () => {
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      const twitchSet: [EmoteScope, string, ResolvedEmote[]] = [
+        TWITCH_MOSS,
+        'set-moss',
+        [sevenTvFrom('moss-twitch', 'twitchWAVE')]
+      ]
+      const twinSet: [EmoteScope, string, ResolvedEmote[]] = [
+        YOUTUBE_MOSS,
+        'set-moss',
+        [sevenTvFrom('moss-youtube', 'youtubeWAVE')]
+      ]
+      // The channel's own 7TV fetch fails, so its set id is unknown; its twin's succeeds.
+      serveSevenTvSets([twinSet])
+      vi.mocked(fetchSevenTvChannel).mockRejectedValueOnce(new Error('offline'))
+      const table = linkTable()
+      table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+      const engine = engineWithSets(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS)
+
+      // Hidden on its own account, the channel's set is not yet known to be its twin's.
+      const hideOwn: HiddenSevenTvSet = { channel: twitch, source: twitch }
+      table.hide([hideOwn])
+      expect(sourceShowKeys(engine, TWITCH_MOSS)).toEqual([
+        [twitch, [twitch]],
+        [youtube, undefined],
+        ['global', undefined]
+      ])
+      // So the twin still shows, and hiding it stores a second entry.
+      expect(rendered(engine, 'youtubeWAVE', TWITCH_MOSS)).toBe('http://e/moss-youtube/youtubeWAVE')
+      const stored: HiddenSevenTvSet[] = [hideOwn, { channel: twitch, source: youtube }]
+      table.hide(stored)
+      expect(sourceShowKeys(engine, TWITCH_MOSS)).toEqual([
+        [twitch, [twitch]],
+        [youtube, [youtube]],
+        ['global', undefined]
+      ])
+
+      // The channel's own fetch now succeeds: both entries hide the one set.
+      serveSevenTvSets([twitchSet, twinSet])
+      await engine.refreshEmotes()
+      expect(renderedCodes(engine, ['twitchWAVE', 'youtubeWAVE'], TWITCH_MOSS)).toEqual([])
+      const hidden = sourceShowKeys(engine, TWITCH_MOSS)
+      expect(hidden).toEqual([
+        [twitch, [twitch, youtube]],
+        [youtube, [twitch, youtube]],
+        ['global', undefined]
+      ])
+
+      // Removing the entries either source names shows the set again.
+      const [, named = []] = hidden[0] ?? []
+      table.hide(stored.filter((entry) => !named.includes(entry.source)))
+      expect(renderedCodes(engine, ['twitchWAVE', 'youtubeWAVE'], TWITCH_MOSS)).toEqual([
+        'twitchWAVE',
+        'youtubeWAVE'
+      ])
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual([
+        [twitch, false, twitch],
+        [youtube, false, youtube],
+        ['global', false, undefined]
+      ])
+    })
+
+    /**
+     * A column on the signed-in account's own channel, where its set arrives as the channel's and
+     * as the account's, with its YouTube twin, which has the same set, linked. One of the two
+     * fetches for the account fails, so that copy's set id is unknown.
+     */
+    async function accountSeenTwice(
+      failed: 'channel' | 'account'
+    ): Promise<{ engine: EmoteEngine; hide: (entries: HiddenSevenTvSet[]) => void }> {
+      serveSevenTvSets([
+        [ACCOUNT, 'set-account', [sevenTvFrom('account', 'accountWAVE')]],
+        [YOUTUBE_MOSS, 'set-account', [sevenTvFrom('twin', 'twinWAVE')]]
+      ])
+      const table = linkTable()
+      table.set(ACCOUNT, [YOUTUBE_MOSS])
+      const engine = engineWithSets(table.inputs)
+      await load(engine, YOUTUBE_MOSS)
+      if (failed === 'channel') {
+        vi.mocked(fetchSevenTvChannel).mockRejectedValueOnce(new Error('offline'))
+      }
+      await load(engine, ACCOUNT)
+      if (failed === 'account') {
+        vi.mocked(fetchSevenTvChannel).mockRejectedValueOnce(new Error('offline'))
+      }
+      await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+      expect(renderedCodes(engine, ['accountWAVE', 'twinWAVE'], ACCOUNT)).toEqual([
+        'accountWAVE',
+        'twinWAVE'
+      ])
+      return { engine, hide: table.hide }
+    }
+
+    const FAILED_COPIES = [
+      ["the channel's", 'channel'],
+      ["the account's", 'account']
+    ] as const
+
+    it.each(FAILED_COPIES)(
+      "hides an account both ways it arrives through its twin's entry when %s 7TV fetch has failed",
+      async (_whose, failed) => {
+        const account = keyOf(ACCOUNT)
+        const twin = keyOf(YOUTUBE_MOSS)
+        const { engine, hide } = await accountSeenTwice(failed)
+
+        hide([{ channel: account, source: twin }])
+
+        expect(renderedCodes(engine, ['accountWAVE', 'twinWAVE'], ACCOUNT)).toEqual([])
+        expect(sourceHides(engine, ACCOUNT)).toEqual([
+          [account, true, account],
+          [twin, true, twin],
+          ['user', true, account],
+          ['global', false, undefined]
+        ])
+        expect(sourceShowKeys(engine, ACCOUNT)).toEqual([
+          [account, [twin]],
+          [twin, [twin]],
+          ['user', [twin]],
+          ['global', undefined]
+        ])
+      }
+    )
+
+    it.each(FAILED_COPIES)(
+      "gives an account's set one list both ways it arrives when %s 7TV fetch has failed",
+      async (_whose, failed) => {
+        const account = keyOf(ACCOUNT)
+        const twin = keyOf(YOUTUBE_MOSS)
+        const codes = ['accountWAVE', 'twinWAVE']
+        const { engine, hide } = await accountSeenTwice(failed)
+        const stored: HiddenSevenTvSet[] = [
+          { channel: account, source: account },
+          { channel: account, source: twin }
+        ]
+
+        for (const entries of [stored, stored.toReversed()]) {
+          hide(entries)
+          expect(renderedCodes(engine, codes, ACCOUNT)).toEqual([])
+          expect(sourceShowKeys(engine, ACCOUNT)).toEqual([
+            [account, [account, twin]],
+            [twin, [account, twin]],
+            ['user', [account, twin]],
+            ['global', undefined]
+          ])
+        }
+
+        // Removing the entries any one of the three names shows the set again.
+        const hidden = sourceShowKeys(engine, ACCOUNT).slice(0, 3)
+        for (const [, named = []] of hidden) {
+          hide(stored)
+          expect(renderedCodes(engine, codes, ACCOUNT)).toEqual([])
+          hide(stored.filter((entry) => !named.includes(entry.source)))
+          expect(renderedCodes(engine, codes, ACCOUNT)).toEqual(codes)
+          expect(sourceHides(engine, ACCOUNT)).toEqual([
+            [account, false, account],
+            [twin, false, twin],
+            ['user', false, account],
+            ['global', false, undefined]
+          ])
+        }
+      }
+    )
+
+    it('gives the same output whatever order the scopes load, link and are stored in', async () => {
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      const alt = keyOf(YOUTUBE_MOSS_ALT)
+      serveSevenTvSets([
+        [TWITCH_MOSS, 'set-moss', [sevenTvFrom('moss-twitch', 'twitchWAVE')]],
+        [YOUTUBE_MOSS, 'set-moss', [sevenTvFrom('moss-youtube', 'youtubeWAVE')]],
+        [YOUTUBE_MOSS_ALT, 'set-moss', [sevenTvFrom('alt', 'altWAVE')]]
+      ])
+      serveBttv([
+        [TWITCH_MOSS, [bttvFrom('moss-twitch', 'twitchJAM')]],
+        [YOUTUBE_MOSS, [bttvFrom('moss-youtube', 'youtubeJAM')]],
+        [YOUTUBE_MOSS_ALT, [bttvFrom('alt', 'altJAM')]]
+      ])
+      const stored: HiddenSevenTvSet[] = [
+        { channel: twitch, source: alt },
+        { channel: twitch, source: youtube }
+      ]
+      const loadOrders = [
+        [TWITCH_MOSS, YOUTUBE_MOSS, YOUTUBE_MOSS_ALT],
+        [YOUTUBE_MOSS_ALT, YOUTUBE_MOSS, TWITCH_MOSS],
+        [YOUTUBE_MOSS, YOUTUBE_MOSS_ALT, TWITCH_MOSS]
+      ]
+      const linkOrders = [
+        [YOUTUBE_MOSS, YOUTUBE_MOSS_ALT],
+        [YOUTUBE_MOSS_ALT, YOUTUBE_MOSS]
+      ]
+      const codes = ['twitchWAVE', 'youtubeWAVE', 'altWAVE', 'twitchJAM', 'youtubeJAM', 'altJAM']
+      const outputs: Array<{ tokens: Fragment[]; list: ReturnType<EmoteEngine['list']> }> = []
+      for (const loadOrder of loadOrders) {
+        for (const linkOrder of linkOrders) {
+          for (const entries of [stored, stored.toReversed()]) {
+            const table = linkTable()
+            table.set(TWITCH_MOSS, linkOrder)
+            table.hide(entries)
+            const engine = engineWithSets(table.inputs)
+            for (const scope of loadOrder) {
+              await load(engine, scope)
+            }
+            outputs.push({
+              tokens: engine.tokenize(
+                [{ type: 'text', text: codes.join(' ') }],
+                TWITCH_MOSS.platform,
+                TWITCH_MOSS.channelId
+              ),
+              list: engine.list(TWITCH_MOSS)
+            })
+          }
+        }
+      }
+
+      const [first] = outputs
+      expect(first?.tokens).toEqual([
+        { type: 'text', text: 'twitchWAVE youtubeWAVE altWAVE ' },
+        expect.objectContaining({ type: 'emote', url: 'http://b/moss-twitch/twitchJAM' }),
+        { type: 'text', text: ' ' },
+        expect.objectContaining({ type: 'emote', url: 'http://b/moss-youtube/youtubeJAM' }),
+        { type: 'text', text: ' ' },
+        expect.objectContaining({ type: 'emote', url: 'http://b/alt/altJAM' })
+      ])
+      expect(first?.list.emotes.map((emote) => emote.code)).toEqual([
+        'twitchJAM',
+        'youtubeJAM',
+        'altJAM'
+      ])
+      // The column's own source is hidden only through the set. All three name both stored
+      // accounts, smaller first.
+      const showKeys = [youtube, alt]
+      expect(first?.list.sources).toEqual([
+        { key: twitch, origin: 'channel', sevenTvHidden: true, hideKey: twitch, showKeys },
+        { key: youtube, origin: 'linked', sevenTvHidden: true, hideKey: youtube, showKeys },
+        { key: alt, origin: 'linked', sevenTvHidden: true, hideKey: alt, showKeys },
+        { key: 'global', origin: 'global', sevenTvHidden: false }
+      ])
+      expect(outputs).toHaveLength(12)
+      for (const output of outputs) {
+        expect(output).toEqual(first)
+      }
+    })
+
+    it('keeps a twin hidden through a reload whose 7TV fetch fails, until its set changes', async () => {
+      const twitchSet: [EmoteScope, string, ResolvedEmote[]] = [
+        TWITCH_MOSS,
+        'set-moss',
+        [sevenTvFrom('moss-twitch', 'twitchWAVE')]
+      ]
+      const twinEmotes = [sevenTvFrom('moss-youtube', 'youtubeWAVE')]
+      serveSevenTvSets([twitchSet, [YOUTUBE_MOSS, 'set-moss', twinEmotes]])
+      const table = linkTable()
+      table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+      const engine = engineWithSets(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      await load(engine, YOUTUBE_MOSS)
+      const twitch = keyOf(TWITCH_MOSS)
+      const youtube = keyOf(YOUTUBE_MOSS)
+      table.hide([{ channel: twitch, source: twitch }])
+      const bothHidden = [
+        [twitch, [twitch]],
+        [youtube, [twitch]],
+        ['global', undefined]
+      ]
+      const expectBothHidden = (): void => {
+        expect(renderedCodes(engine, ['twitchWAVE', 'youtubeWAVE'], TWITCH_MOSS)).toEqual([])
+        expect(listed(engine, TWITCH_MOSS)).toEqual([])
+        expect(sourceShowKeys(engine, TWITCH_MOSS)).toEqual(bothHidden)
+      }
+      expectBothHidden()
+
+      const failFetch: Array<(reason: Error) => void> = []
+      vi.mocked(fetchSevenTvChannel)
+        .mockReset()
+        .mockImplementation(
+          () =>
+            new Promise((_resolve, reject) => {
+              failFetch.push(reject)
+            })
+        )
+      const reload = engine.refreshEmotes()
+      expect(failFetch).toHaveLength(2)
+      // While the reload is in flight.
+      expectBothHidden()
+      for (const fail of failFetch) {
+        fail(new Error('offline'))
+      }
+      await reload
+      // And once it has failed: both scopes keep the set id they last fetched.
+      expectBothHidden()
+
+      // The twin's account now has another set.
+      serveSevenTvSets([twitchSet, [YOUTUBE_MOSS, 'set-other', twinEmotes]])
+      await engine.refreshEmotes()
+      expect(renderedCodes(engine, ['twitchWAVE', 'youtubeWAVE'], TWITCH_MOSS)).toEqual([
+        'youtubeWAVE'
+      ])
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual([
+        [twitch, true, twitch],
+        [youtube, false, youtube],
+        ['global', false, undefined]
+      ])
+    })
+
+    it('keeps a hide of one account for that account when another signs in', async () => {
+      const OTHER_ACCOUNT: EmoteScope = { platform: 'twitch', channelId: '41000010' }
+      serveSevenTv([
+        [ACCOUNT, [sevenTvFrom('account', 'accountWAVE')]],
+        [OTHER_ACCOUNT, [sevenTvFrom('other', 'otherWAVE')]]
+      ])
+      const table = linkTable()
+      const engine = engineWith(table.inputs)
+      await load(engine, TWITCH_MOSS)
+      await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+      const moss = keyOf(TWITCH_MOSS)
+      table.hide([{ channel: moss, source: keyOf(ACCOUNT) }])
+      const accountHidden = [
+        [moss, false, moss],
+        ['user', true, keyOf(ACCOUNT)],
+        ['global', false, undefined]
+      ]
+      expect(rendered(engine, 'accountWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual(accountHidden)
+
+      await engine.loadUserEmotes(OTHER_ACCOUNT.platform, OTHER_ACCOUNT.channelId)
+      expect(rendered(engine, 'otherWAVE', TWITCH_MOSS)).toBe('http://e/other/otherWAVE')
+      expect(listed(engine, TWITCH_MOSS)).toEqual([
+        { code: 'otherWAVE', url: 'http://e/other/otherWAVE', origin: 'user', source: 'user' }
+      ])
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual([
+        [moss, false, moss],
+        ['user', false, keyOf(OTHER_ACCOUNT)],
+        ['global', false, undefined]
+      ])
+
+      await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+      expect(rendered(engine, 'accountWAVE', TWITCH_MOSS)).toBeUndefined()
+      expect(listed(engine, TWITCH_MOSS)).toEqual([])
+      expect(sourceHides(engine, TWITCH_MOSS)).toEqual(accountHidden)
     })
 
     it('leaves an entry unused once its column is on another channel', async () => {
@@ -1562,5 +2181,104 @@ describe('EmoteEngine column scoping', () => {
         ['global', false]
       ])
     })
+  })
+})
+
+describe('EmoteEngine account change', () => {
+  const FIRST: EmoteScope = { platform: 'twitch', channelId: '41000009' }
+  const SECOND: EmoteScope = { platform: 'twitch', channelId: '41000010' }
+  const COLUMN: EmoteScope = { platform: 'twitch', channelId: '41000001' }
+
+  let engine: EmoteEngine
+
+  /** Whether `code` renders as an emote when typed alone in the column. */
+  function renders(code: string): boolean {
+    const [fragment] = engine.tokenize(
+      [{ type: 'text', text: code }],
+      COLUMN.platform,
+      COLUMN.channelId
+    )
+    return fragment?.type === 'emote'
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.mocked(fetchFfzChannel).mockReset().mockResolvedValue([])
+    vi.mocked(fetchBttvChannel).mockReset().mockResolvedValue([])
+    vi.mocked(fetchSevenTvChannel).mockReset().mockResolvedValue({ setId: undefined, emotes: [] })
+    engine = new EmoteEngine()
+  })
+
+  afterEach(() => {
+    engine.dispose()
+    vi.useRealTimers()
+  })
+
+  it("drops the previous account's emotes while the next account loads, and when that fails", async () => {
+    const failSecond: Array<(reason: Error) => void> = []
+    const pendingForSecond = <T>(id: string, first: T): Promise<T> =>
+      id === FIRST.channelId
+        ? Promise.resolve(first)
+        : new Promise<T>((_resolve, reject) => {
+            failSecond.push(reject)
+          })
+    vi.mocked(fetchBttvChannel).mockImplementation((_platform, id) =>
+      pendingForSecond(id, [bttvEmote('firstJAM')])
+    )
+    vi.mocked(fetchSevenTvChannel).mockImplementation((_platform, id) =>
+      pendingForSecond(id, { setId: undefined, emotes: [sevenTvEmote('firstWAVE')] })
+    )
+    await engine.loadUserEmotes(FIRST.platform, FIRST.channelId)
+    expect([renders('firstJAM'), renders('firstWAVE')]).toEqual([true, true])
+    await vi.advanceTimersByTimeAsync(250)
+    const changes: IndexChange[] = []
+    engine.onIndexChanged((changed) => changes.push(changed))
+
+    // Signed in as another account with no logout in between.
+    const loading = engine.loadUserEmotes(SECOND.platform, SECOND.channelId)
+
+    expect([renders('firstJAM'), renders('firstWAVE')]).toEqual([false, false])
+    expect(engine.list(COLUMN).emotes).toEqual([])
+    // Every column is told to resolve its rows again, before the new account's load settles.
+    await vi.advanceTimersByTimeAsync(250)
+    expect(changes).toEqual(['all'])
+
+    expect(failSecond).toHaveLength(2)
+    for (const fail of failSecond) {
+      fail(new Error('offline'))
+    }
+    await loading
+    // A provider that fails for the new account does not fall back to the previous account's list.
+    expect([renders('firstJAM'), renders('firstWAVE')]).toEqual([false, false])
+    expect(engine.list(COLUMN).emotes).toEqual([])
+  })
+
+  it("retries the new account's failed provider when the previous account had a retry pending", async () => {
+    vi.mocked(fetchBttvChannel).mockImplementation((_platform, id) =>
+      id === FIRST.channelId
+        ? Promise.reject(new Error('offline'))
+        : Promise.resolve([bttvEmote('secondJAM')])
+    )
+    let secondSevenTvFetches = 0
+    vi.mocked(fetchSevenTvChannel).mockImplementation((_platform, id) => {
+      if (id === FIRST.channelId) {
+        return Promise.resolve({ setId: undefined, emotes: [] })
+      }
+      secondSevenTvFetches += 1
+      return secondSevenTvFetches === 1
+        ? Promise.reject(new Error('offline'))
+        : Promise.resolve({ setId: undefined, emotes: [sevenTvEmote('secondWAVE')] })
+    })
+    // The first account's load is incomplete, so its retry is due in thirty seconds.
+    await engine.loadUserEmotes(FIRST.platform, FIRST.channelId)
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    await engine.loadUserEmotes(SECOND.platform, SECOND.channelId)
+    expect([renders('secondJAM'), renders('secondWAVE')]).toEqual([true, false])
+
+    // Thirty seconds after its own failed load, the second account's 7TV set is fetched again.
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(secondSevenTvFetches).toBe(2)
+    expect([renders('secondJAM'), renders('secondWAVE')]).toEqual([true, true])
   })
 })

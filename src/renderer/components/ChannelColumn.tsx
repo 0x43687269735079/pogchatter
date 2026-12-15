@@ -83,7 +83,7 @@ interface ChannelColumnProps {
   /** The settings' hidden 7TV sets, for every channel; its identity changes only when they do. */
   hiddenSevenTvSets: readonly HiddenSevenTvSet[]
   /** Hide a source's 7TV set in a channel, or show it again, through the settings. */
-  onToggleHiddenSevenTvSet: (entry: HiddenSevenTvSet) => void
+  onToggleHiddenSevenTvSet: (entries: readonly HiddenSevenTvSet[]) => void
   /** The settings' favourites, shared by every column's picker. */
   favourites: readonly Favourite[]
   /** Star an emote or emoji, or unstar it, through the settings. */

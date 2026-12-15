@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import {
+  type ChannelEmote,
   type ColumnEmotes,
   type Favourite,
   MAX_FAVOURITES,
@@ -20,7 +21,7 @@ const MOSS = 'twitch:41000001'
 const COLUMN_EMOTES: ColumnEmotes = {
   channel: MOSS,
   sources: [
-    { key: MOSS, origin: 'channel', label: 'This channel', sevenTvHidden: false, hideable: true }
+    { key: MOSS, origin: 'channel', label: 'This channel', sevenTvHidden: false, hideKey: MOSS }
   ],
   emotes: [
     {
@@ -42,11 +43,15 @@ const STARRED: Favourite = {
 }
 
 /** The picker's markup, opened on the Favourites tab when `favourites` holds any. */
-function markup(onPick: ((insert: string) => void) | undefined, favourites: Favourite[]): string {
+function markup(
+  onPick: ((insert: string) => void) | undefined,
+  favourites: Favourite[],
+  columnEmotes: ColumnEmotes = COLUMN_EMOTES
+): string {
   return renderToStaticMarkup(
     createElement(EmojiPicker, {
       catalog: undefined,
-      columnEmotes: COLUMN_EMOTES,
+      columnEmotes,
       favourites,
       emoteProviders: { sevenTv: true, bttv: true, ffz: true },
       onToggleFavourite: () => {},
@@ -90,6 +95,76 @@ describe('EmojiPicker without a place to insert', () => {
         expect(cell).toContain('title="mossWAVE"')
       }
     }
+  })
+})
+
+describe('EmojiPicker 7TV set headers', () => {
+  const ACCOUNT_EMOTE: ChannelEmote = {
+    code: 'accWAVE',
+    url: 'https://cdn.7tv.app/emote/01HACCWAVE0000000000000000/1x.webp',
+    provider: '7tv',
+    animated: false,
+    origin: 'user',
+    source: 'user'
+  }
+
+  /** Each 7TV set header's label, count and button, in order. */
+  function sevenTvHeads(columnEmotes: ColumnEmotes): string[] {
+    const html = markup(undefined, [], columnEmotes)
+    return (html.match(/<div class="pc-picker-sethead">7TV[^]*?<\/div>/g) ?? []).map((head) =>
+      head
+        .replaceAll(/<[^>]*>/g, ' ')
+        .replaceAll(/\s+/g, ' ')
+        .trim()
+    )
+  }
+
+  it('shows one Show on your own channel, where your emotes are the channel set', () => {
+    const hidden = { sevenTvHidden: true, hideKey: MOSS, showKeys: [MOSS] }
+    const own: ColumnEmotes = {
+      channel: MOSS,
+      sources: [
+        { key: MOSS, origin: 'channel', label: 'This channel', ...hidden },
+        { key: 'user', origin: 'user', label: 'Your emotes', ...hidden }
+      ],
+      emotes: []
+    }
+    expect(sevenTvHeads(own)).toEqual(['7TV · This channel hidden Show'])
+  })
+
+  it('shows one Show for a set hidden by two stored accounts that share it', () => {
+    const MOSS_YOUTUBE = 'youtube:UCmossflowerAAAAAAAAAAAA'
+    const hidden = { sevenTvHidden: true, showKeys: [MOSS, MOSS_YOUTUBE] }
+    const twins: ColumnEmotes = {
+      channel: MOSS,
+      sources: [
+        { key: MOSS, origin: 'channel', label: 'This channel', hideKey: MOSS, ...hidden },
+        {
+          key: MOSS_YOUTUBE,
+          origin: 'linked',
+          label: 'Moss Flower (YouTube)',
+          hideKey: MOSS_YOUTUBE,
+          ...hidden
+        }
+      ],
+      emotes: []
+    }
+    expect(sevenTvHeads(twins)).toEqual(['7TV · This channel hidden Show'])
+  })
+
+  it('offers no button for a set without a hide key, even in a column with a channel', () => {
+    const withGlobal: ColumnEmotes = {
+      channel: MOSS,
+      sources: [
+        { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false },
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false }
+      ],
+      emotes: [
+        ACCOUNT_EMOTE,
+        { ...ACCOUNT_EMOTE, code: 'globWAVE', origin: 'global', source: 'global' }
+      ]
+    }
+    expect(sevenTvHeads(withGlobal)).toEqual(['7TV · Your emotes 1', '7TV · Global 1'])
   })
 })
 

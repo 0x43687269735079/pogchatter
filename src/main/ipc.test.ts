@@ -8,7 +8,10 @@ import type {
   HiddenSevenTvSet,
   SettingsSaveResult
 } from '@shared/model'
+import type { EventsSocket } from '@main/emotes/SevenTvEvents'
 import type { ChannelService } from '@main/ipc'
+import { groupEmoteSets } from '@renderer/emoji'
+import { toggleHiddenSet } from '@renderer/favourites'
 
 // The settings handler runs against a real ConfigStore in a temp folder; only Electron is mocked
 // (its `ipcMain` records the handlers so a test can invoke them as the renderer would).
@@ -118,14 +121,34 @@ const HOOKED: Partial<AppSettings> = {
   keepAwake: false
 }
 
+/** The urls every WebSocket a test constructed was opened to; none may reach the network. */
+const openedSockets: string[] = []
+
+/** A WebSocket that records where it was opened and goes nowhere. */
+class RecordingWebSocket {
+  constructor(url: string) {
+    openedSockets.push(url)
+  }
+
+  send(): void {}
+
+  close(): void {}
+
+  addEventListener(): void {}
+}
+
 beforeEach(() => {
   handlers.clear()
   rmSync(userData, { recursive: true, force: true })
   mkdirSync(userData, { recursive: true })
+  vi.stubGlobal('WebSocket', RecordingWebSocket)
 })
 afterEach(() => {
   rmSync(userData, { recursive: true, force: true })
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  // An engine built without a socket factory opens a real 7TV live-update socket.
+  expect(openedSockets.splice(0)).toEqual([])
 })
 
 describe('chat:setSettings', () => {
@@ -219,7 +242,9 @@ describe('chat:getEmotes', () => {
       [keyOf(TWITCH_MOSS), [YOUTUBE_MOSS]],
       [keyOf(YOUTUBE_MOSS), [TWITCH_MOSS]]
     ])
-    const engine = new EmoteEngine(undefined, undefined, undefined, {
+    // A test that serves a set with an id gets a 7TV live-update socket that goes nowhere.
+    const socket: EventsSocket = { send: () => {}, close: () => {}, addEventListener: () => {} }
+    const engine = new EmoteEngine(() => socket, undefined, undefined, {
       linkedScopes: (scope) => links.get(keyOf(scope)) ?? [],
       hiddenSevenTvSets: () => store?.settings().hiddenSevenTvSets ?? []
     })
@@ -280,16 +305,16 @@ describe('chat:getEmotes', () => {
           origin: 'channel',
           label: 'This channel',
           sevenTvHidden: false,
-          hideable: true
+          hideKey: keyOf(TWITCH_MOSS)
         },
         {
           key: keyOf(YOUTUBE_MOSS),
           origin: 'linked',
           label: 'Moss Flower (YouTube)',
           sevenTvHidden: false,
-          hideable: true
+          hideKey: keyOf(YOUTUBE_MOSS)
         },
-        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false }
       ],
       emotes: [
         jam(TWITCH_MOSS, 'channel', keyOf(TWITCH_MOSS)),
@@ -323,7 +348,7 @@ describe('chat:getEmotes', () => {
       origin: 'linked',
       label: 'YouTube',
       sevenTvHidden: false,
-      hideable: true
+      hideKey: keyOf(YOUTUBE_MOSS)
     })
   })
 
@@ -345,43 +370,45 @@ describe('chat:getEmotes', () => {
           origin: 'channel',
           label: 'This channel',
           sevenTvHidden: false,
-          hideable: true
+          hideKey: keyOf(TWITCH_MOSS)
         },
         {
           key: 'kick:41000003',
           origin: 'linked',
           label: 'Linked channel',
           sevenTvHidden: false,
-          hideable: true
+          hideKey: 'kick:41000003'
         },
-        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false }
       ],
       emotes: [jam(TWITCH_MOSS, 'channel', keyOf(TWITCH_MOSS))]
     })
   })
 
-  it('lists user and global sources, none hideable, for a column with no scope yet', async () => {
+  it('lists user and global sources, none with a hide key, for a column with no scope yet', async () => {
     const engine = await loadedEngine()
     await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
 
-    const answer = getEmotes(engine, new Map(), 'youtube:vid00000001')
+    const answer = getEmotes(engine, new Map(), 'youtube:vid00000001') as ColumnEmotes
     expect(answer).toEqual({
       sources: [
-        {
-          key: 'user',
-          origin: 'user',
-          label: 'Your emotes',
-          sevenTvHidden: false,
-          hideable: false
-        },
-        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+        { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false },
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false }
       ],
       emotes: [jam(ACCOUNT, 'user', 'user')]
     })
     expect(answer).not.toHaveProperty('channel')
-    // The account's source is hideable once the column has a channel.
+    for (const source of answer.sources) {
+      expect(source).not.toHaveProperty('hideKey')
+    }
+    // Once the column has a channel, the account's source hides by the account's own key.
     expect(getEmotes(engine, new Map(), 'twitch:mossflower')).toMatchObject({
-      sources: [{}, {}, { key: 'user', label: 'Your emotes', hideable: true }, { key: 'global' }]
+      sources: [
+        {},
+        {},
+        { key: 'user', label: 'Your emotes', hideKey: keyOf(ACCOUNT) },
+        { key: 'global' }
+      ]
     })
   })
 
@@ -403,6 +430,8 @@ describe('chat:getEmotes', () => {
       [MOSS, 'mossWAVE'],
       [keyOf(TWITCH_FERN), 'fernWAVE']
     ])
+    /** Per test: the 7TV set a scope is served, by id and its one code; none have an id unless set. */
+    const servedSets = new Map<string, { setId: string; code: string }>()
 
     async function wire(store: InstanceType<typeof ConfigStore>) {
       const engine = await loadedEngine(store)
@@ -494,10 +523,12 @@ describe('chat:getEmotes', () => {
 
     beforeEach(() => {
       vi.useFakeTimers()
+      servedSets.clear()
       vi.mocked(fetchSevenTvChannel).mockImplementation((platform, channelId) => {
-        const code = SEVEN_TV.get(`${platform}:${channelId}`)
+        const served = servedSets.get(`${platform}:${channelId}`)
+        const code = served?.code ?? SEVEN_TV.get(`${platform}:${channelId}`)
         return Promise.resolve({
-          setId: undefined,
+          setId: served?.setId,
           emotes:
             code === undefined
               ? []
@@ -541,7 +572,8 @@ describe('chat:getEmotes', () => {
         origin: 'channel',
         label: 'This channel',
         sevenTvHidden: true,
-        hideable: true
+        hideKey: MOSS,
+        showKeys: [MOSS]
       })
       expect(hiddenFlags(answer)).toEqual([
         [MOSS, true],
@@ -630,6 +662,119 @@ describe('chat:getEmotes', () => {
       const answer = emotesOf(MOSS_COLUMN)
       expect(codes(answer)).toContain('mossWAVE')
       expect(answer.sources[0]).toMatchObject({ key: MOSS, sevenTvHidden: false })
+    })
+
+    /** Each source's key, whether its 7TV set is hidden, and the hide key that shows it again. */
+    function hideState(answer: ColumnEmotes): Array<[string, boolean, string | undefined]> {
+      return answer.sources.map((source) => [source.key, source.sevenTvHidden, source.hideKey])
+    }
+
+    it('hides your emotes with your own channel set by one entry, under one header', async () => {
+      const store = new ConfigStore()
+      const wired = await wire(store)
+      // Signed in as Moss: your emotes are the Moss account's set, which is this channel's set.
+      await wired.engine.loadUserEmotes(TWITCH_MOSS.platform, TWITCH_MOSS.channelId)
+      expect(hideState(emotesOf(MOSS_COLUMN))).toEqual([
+        [MOSS, false, MOSS],
+        [keyOf(YOUTUBE_MOSS), false, keyOf(YOUTUBE_MOSS)],
+        ['user', false, MOSS],
+        ['global', false, undefined]
+      ])
+
+      expect(invoke('chat:setSettings', { hiddenSevenTvSets: [HIDE_MOSS] })).toMatchObject({
+        ok: true
+      })
+
+      const answer = emotesOf(MOSS_COLUMN)
+      expect(hideState(answer)).toEqual([
+        [MOSS, true, MOSS],
+        [keyOf(YOUTUBE_MOSS), false, keyOf(YOUTUBE_MOSS)],
+        ['user', true, MOSS],
+        ['global', false, undefined]
+      ])
+      expect(codes(answer)).not.toContain('mossWAVE')
+      const headers = groupEmoteSets(answer.emotes, answer.sources)
+        .filter((set) => set.hidden)
+        .map((set) => [set.label, set.hideKey])
+      expect(headers).toEqual([['7TV · This channel', MOSS]])
+    })
+
+    it('shows a twin hidden through its shared set again by removing the entry it names', async () => {
+      // Both Moss connections are served the one 7TV set of the Moss 7TV user.
+      const MOSS_SET = '01HMOSSSET0000000000000000'
+      servedSets.set(MOSS, { setId: MOSS_SET, code: 'mossWAVE' })
+      servedSets.set(keyOf(YOUTUBE_MOSS), { setId: MOSS_SET, code: 'mossWAVE' })
+      const store = new ConfigStore()
+      const wired = await wire(store)
+      wired.say(MOSS_COLUMN, 'moss-1', 'hi mossWAVE')
+      invoke('chat:setSettings', { hiddenSevenTvSets: [HIDE_MOSS] })
+      vi.advanceTimersByTime(WINDOW_MS)
+
+      const hidden = emotesOf(MOSS_COLUMN)
+      expect(codes(hidden)).not.toContain('mossWAVE')
+      expect(wired.rows(MOSS_COLUMN)).toEqual(['hi mossWAVE'])
+      const twin = hidden.sources.find((source) => source.key === keyOf(YOUTUBE_MOSS))
+      // The twin's own account is not stored: showing it removes the entry of the account that is.
+      expect(twin).toMatchObject({ sevenTvHidden: true, showKeys: [MOSS] })
+
+      const entries = (twin?.showKeys ?? []).map((source) => ({ channel: MOSS, source }))
+      const shown = toggleHiddenSet(store.settings().hiddenSevenTvSets, entries)
+      expect(invoke('chat:setSettings', { hiddenSevenTvSets: shown })).toMatchObject({
+        ok: true,
+        settings: { hiddenSevenTvSets: [] }
+      })
+      vi.advanceTimersByTime(WINDOW_MS)
+
+      const answer = emotesOf(MOSS_COLUMN)
+      expect(hideState(answer)).toEqual([
+        [MOSS, false, MOSS],
+        [keyOf(YOUTUBE_MOSS), false, keyOf(YOUTUBE_MOSS)],
+        ['global', false, undefined]
+      ])
+      expect(codes(answer)).toContain('mossWAVE')
+      expect(wired.rows(MOSS_COLUMN)).toEqual(['hi <mossWAVE>'])
+    })
+
+    it('shows a set that two stored entries hide by one header, whose keys remove both', async () => {
+      // Both Moss connections are served the one 7TV set, and each account is stored as hidden.
+      const MOSS_SET = '01HMOSSSET0000000000000000'
+      const MOSS_YOUTUBE = keyOf(YOUTUBE_MOSS)
+      servedSets.set(MOSS, { setId: MOSS_SET, code: 'mossWAVE' })
+      servedSets.set(MOSS_YOUTUBE, { setId: MOSS_SET, code: 'mossWAVE' })
+      const store = new ConfigStore()
+      const wired = await wire(store)
+      wired.say(MOSS_COLUMN, 'moss-1', 'hi mossWAVE')
+      // A third entry, for another channel, is not this column's to remove.
+      const elsewhere: HiddenSevenTvSet = { channel: keyOf(TWITCH_FERN), source: MOSS }
+      invoke('chat:setSettings', {
+        hiddenSevenTvSets: [{ channel: MOSS, source: MOSS_YOUTUBE }, elsewhere, HIDE_MOSS]
+      })
+      vi.advanceTimersByTime(WINDOW_MS)
+
+      const hidden = emotesOf(MOSS_COLUMN)
+      expect(codes(hidden)).not.toContain('mossWAVE')
+      expect(wired.rows(MOSS_COLUMN)).toEqual(['hi mossWAVE'])
+      const headers = groupEmoteSets(hidden.emotes, hidden.sources).filter((set) => set.hidden)
+      expect(headers.map((set) => [set.label, set.showKeys])).toEqual([
+        ['7TV · This channel', [MOSS, MOSS_YOUTUBE]]
+      ])
+
+      const entries = (headers[0]?.showKeys ?? []).map((source) => ({ channel: MOSS, source }))
+      const shown = toggleHiddenSet(store.settings().hiddenSevenTvSets, entries)
+      expect(invoke('chat:setSettings', { hiddenSevenTvSets: shown })).toMatchObject({
+        ok: true,
+        settings: { hiddenSevenTvSets: [elsewhere] }
+      })
+      vi.advanceTimersByTime(WINDOW_MS)
+
+      const answer = emotesOf(MOSS_COLUMN)
+      expect(hideState(answer)).toEqual([
+        [MOSS, false, MOSS],
+        [MOSS_YOUTUBE, false, MOSS_YOUTUBE],
+        ['global', false, undefined]
+      ])
+      expect(codes(answer)).toContain('mossWAVE')
+      expect(wired.rows(MOSS_COLUMN)).toEqual(['hi <mossWAVE>'])
     })
   })
 })

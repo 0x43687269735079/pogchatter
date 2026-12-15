@@ -372,8 +372,18 @@ export interface EmoteSourceInfo {
   label: string
   /** Whether this source's 7TV set is hidden in the column's channel. */
   sevenTvHidden: boolean
-  /** Whether this source's 7TV set can be hidden in the column's channel. */
-  hideable: boolean
+  /**
+   * The account scope key a {@link HiddenSevenTvSet} entry names to hide this source's 7TV set in
+   * the column's channel: the source's own account. Absent when the set can't be hidden: for
+   * `global`, and for every source of a column with no channel.
+   */
+  hideKey?: string
+  /**
+   * Present while the set is hidden: the account scope keys of every {@link HiddenSevenTvSet}
+   * entry that hides it in the column's channel, all of which showing it again removes. Sorted by
+   * code units, and the same list on every source of one hidden set.
+   */
+  showKeys?: string[]
 }
 
 /** A column's emotes and the sources they come from. */
@@ -788,8 +798,9 @@ export interface AppSettings {
 
 /**
  * A 7TV emote set hidden in one channel. `channel` is the scope key of the channel whose columns
- * hide it (`twitch:<user id>` or `youtube:<channel id>`); `source` is `'user'` (the signed-in
- * user's own set) or the scope key the set belongs to, which may be `channel` itself.
+ * hide it (`twitch:<user id>` or `youtube:<channel id>`); `source` is the scope key of the account
+ * whose 7TV set is hidden, which may be `channel` itself or the signed-in account, and is never
+ * `'user'`. The entry hides that account's set wherever it reaches the channel's columns.
  */
 export interface HiddenSevenTvSet {
   channel: string

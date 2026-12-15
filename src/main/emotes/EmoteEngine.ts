@@ -38,18 +38,32 @@ export type EmoteSourceKey = string
 export interface ColumnInputs {
   /** The scopes of the same streamer's other open columns; never `scope` itself. */
   linkedScopes: (scope: EmoteScope) => readonly EmoteScope[]
-  /** The 7TV sets hidden per channel, as the settings hold them now; omitted, nothing is hidden. */
+  /**
+   * The 7TV sets hidden per channel, as the settings hold them now; omitted, nothing is hidden.
+   * Each entry names the account whose set is hidden, by scope key.
+   */
   hiddenSevenTvSets?: () => readonly HiddenSevenTvSet[]
 }
 
 /**
  * What {@link EmoteEngine.list} returns for a column: its emotes, each code once and tagged with
  * where it comes from, in the order chat resolves a word, and every source in the column's
- * context, emotes or not: own, linked, account, global.
+ * context, emotes or not: own, linked, account, global. A source's `hideKey` is the account scope
+ * key a hidden-set entry names to hide its 7TV set in this column: its own account. `global`, and
+ * every source of a column with no scope, has none. While its set is hidden, `showKeys` are the
+ * accounts whose entries hide it in this column, all of which showing it again removes: its own
+ * when stored, and every stored account among the column's sources that shares its set. They are
+ * sorted by code units, so every source of one hidden set carries the same list.
  */
 export interface ColumnEmoteList {
   emotes: Array<ResolvedEmote & { origin: EmoteOrigin; source: EmoteSourceKey }>
-  sources: Array<{ key: EmoteSourceKey; origin: EmoteOrigin; sevenTvHidden: boolean }>
+  sources: Array<{
+    key: EmoteSourceKey
+    origin: EmoteOrigin
+    sevenTvHidden: boolean
+    hideKey?: string
+    showKeys?: string[]
+  }>
 }
 
 /**
@@ -82,8 +96,24 @@ interface ColumnView {
   lookupLayers: ColumnLayer[]
   /** Every linked scope's key, loaded or not, ordered by scope key. */
   linkedKeys: string[]
-  /** The sources whose 7TV set is hidden in this column's channel. */
+  /** The sources whose 7TV set is left out of this column. */
   hiddenSources: ReadonlySet<EmoteSourceKey>
+  /** The account a hidden-set entry names for each source that can be hidden in this column. */
+  hideKeys: ReadonlyMap<EmoteSourceKey, string>
+  /** For each hidden source, the stored accounts that hide it, sorted by code units. */
+  showKeys: ReadonlyMap<EmoteSourceKey, string[]>
+}
+
+/** A source of a column whose 7TV set can be hidden there. */
+interface HideableSource {
+  source: EmoteSourceKey
+  /** The scope key of the account the set belongs to, which is what a hidden-set entry names. */
+  account: string
+  /**
+   * The 7TV set last fetched for the account, through this source or else through another of the
+   * column's sources for the same account; undefined before a load, or when it has none.
+   */
+  setId: string | undefined
 }
 
 function scopeKey(scope: EmoteScope): string {
@@ -100,6 +130,75 @@ function compareCodeUnits(a: string, b: string): number {
 
 function emptyScopeIndex(): ScopeIndex {
   return { sevenTv: new Map(), others: new Map() }
+}
+
+/**
+ * The sources, each one whose own set id is unknown taking the set id known for its account
+ * through another source here. An account has one 7TV set, and the signed-in account reaches a
+ * column on its own or a linked channel twice, fetched apart: once as that channel and once as
+ * `'user'`. When one of the two fetches failed, both still resolve as the one set. An account has
+ * no third fetch, so a source with no set id of its own has at most one to take, whatever order
+ * the sources come in.
+ */
+function withAccountSetIds(sources: readonly HideableSource[]): HideableSource[] {
+  const known = new Map<string, string>()
+  for (const { account, setId } of sources) {
+    if (setId !== undefined) {
+      known.set(account, setId)
+    }
+  }
+  return sources.map((source) =>
+    source.setId === undefined ? { ...source, setId: known.get(source.account) } : source
+  )
+}
+
+/** The 7TV sets of the sources whose account is stored as hidden, each with every such account. */
+function storedAccountsBySet(
+  sources: readonly HideableSource[],
+  stored: ReadonlySet<string>
+): Map<string, Set<string>> {
+  const bySet = new Map<string, Set<string>>()
+  for (const { account, setId } of sources) {
+    if (setId === undefined || !stored.has(account)) {
+      continue
+    }
+    const accounts = bySet.get(setId) ?? new Set<string>()
+    accounts.add(account)
+    bySet.set(setId, accounts)
+  }
+  return bySet
+}
+
+/**
+ * Which of a column's sources have their 7TV set hidden, given the accounts stored as hidden for
+ * the column's channel. A source is hidden when its account is stored, or when its set is also the
+ * set of a source here whose account is stored: one 7TV user's set is served to each of that
+ * user's connections, so it reaches a column through several sources. Hiding a source stores its
+ * own account. Showing a hidden one removes every stored account that hides it: its own, and each
+ * that shares its set. That list is sorted by code units, so it is the same for every source of
+ * the set and whatever order the sources come in; a source with no known set has its own account
+ * alone.
+ */
+function resolveHides(
+  sources: readonly HideableSource[],
+  stored: ReadonlySet<string>
+): Pick<ColumnView, 'hiddenSources' | 'hideKeys' | 'showKeys'> {
+  const storedBySet = storedAccountsBySet(sources, stored)
+  const hiddenSources = new Set<EmoteSourceKey>()
+  const hideKeys = new Map<EmoteSourceKey, string>()
+  const showKeys = new Map<EmoteSourceKey, string[]>()
+  for (const { source, account, setId } of sources) {
+    hideKeys.set(source, account)
+    const hiding = new Set(setId === undefined ? undefined : storedBySet.get(setId))
+    if (stored.has(account)) {
+      hiding.add(account)
+    }
+    if (hiding.size > 0) {
+      hiddenSources.add(source)
+      showKeys.set(source, [...hiding].sort(compareCodeUnits))
+    }
+  }
+  return { hiddenSources, hideKeys, showKeys }
 }
 
 /**
@@ -135,6 +234,11 @@ interface ThirdPartyLists {
   ffz: ResolvedEmote[]
   bttv: ResolvedEmote[]
   sevenTv: ResolvedEmote[]
+  /**
+   * The id of the 7TV set `sevenTv` was last fetched from, kept and dropped with that list, so a
+   * failed reload keeps both. Compared for equality only, to tell that two scopes have one set.
+   */
+  sevenTvSetId: string | undefined
 }
 
 /** Lists are passed in increasing precedence; later entries override earlier ones. */
@@ -205,7 +309,8 @@ async function settleProviders(
     lists: {
       ffz: ffz.status === 'fulfilled' ? ffz.value : (previous?.ffz ?? []),
       bttv: bttv.status === 'fulfilled' ? bttv.value : (previous?.bttv ?? []),
-      sevenTv: sevenTvSet?.emotes ?? previous?.sevenTv ?? []
+      sevenTv: sevenTvSet?.emotes ?? previous?.sevenTv ?? [],
+      sevenTvSetId: sevenTv.status === 'fulfilled' ? sevenTv.value.setId : previous?.sevenTvSetId
     },
     sevenTvSetId: sevenTvSet?.setId,
     complete:
@@ -268,8 +373,9 @@ function mutateSevenTv(lists: ThirdPartyLists, change: SevenTvSetChange): void {
  * (own column only); Twitch global. Within one third-party source it's FFZ < BTTV < 7TV. The
  * account's own emotes and both global layers render in every column, so a 7TV/Twitch emote typed
  * in a YouTube chat still shows; another streamer's emotes render only in that streamer's columns.
- * A channel, linked or account source whose 7TV set is hidden in a column's channel resolves there
- * without that set.
+ * A hidden 7TV set is hidden per column channel and names an account: every channel, linked or
+ * account source there that belongs to the account, or has the same 7TV set as one that does,
+ * resolves without that set.
  */
 export class EmoteEngine {
   #global: ScopeIndex = emptyScopeIndex()
@@ -552,9 +658,16 @@ export class EmoteEngine {
     this.#settleRetry(key, load.complete, () => this.#loadChannel(key, scope))
   }
 
-  /** Load this account's own 7TV/BTTV/FFZ emotes (from its Twitch id), for every column. */
+  /**
+   * Load this account's own 7TV/BTTV/FFZ emotes (from its Twitch id), for every column. A different
+   * account from the one loaded before first drops that one's emotes, so they neither render while
+   * this load is in flight nor stand in for a provider that fails in it.
+   */
   async loadUserEmotes(platform: Platform, channelId: string): Promise<void> {
     const scope = { platform, channelId }
+    if (this.#userScope !== undefined && scopeKey(this.#userScope) !== scopeKey(scope)) {
+      this.clearUserEmotes()
+    }
     this.#userScope = scope
     await this.#loadUser(scope)
   }
@@ -808,8 +921,11 @@ export class EmoteEngine {
    * The indexes a column resolves against right now. `tokenize`, `tokenizerFor` and `list` all read
    * a column through this, and the links are read on every call, so none of them can hold a link
    * that has since moved. A column with no scope yet has no own, linked or native channel layer.
-   * The hidden 7TV sets are read on every call too, and a hidden set's index is left out of its
-   * source's layers here, so all three drop it together. The global 7TV set cannot be hidden.
+   * The hidden 7TV sets are read on every call too. Which sources they hide, the hide key of each
+   * source and the show keys of each hidden one are worked out here once (see
+   * {@link resolveHides}), and a hidden source's 7TV index is left out of its layers, so all three
+   * drop it together. The global 7TV set cannot be hidden, and a column with no scope hides
+   * nothing.
    *
    * The layers, highest precedence first: the column's own third-party emotes (origin `channel`,
    * source its scope key), then its YouTube member emoji (the same, list-only); each linked
@@ -818,8 +934,13 @@ export class EmoteEngine {
    * key); Twitch global with the account's usable Twitch emotes (`global`, `'global'`).
    */
   #viewFor(scope: EmoteScope | undefined): ColumnView {
-    const hiddenSources = this.#hiddenSourcesIn(scope === undefined ? undefined : scopeKey(scope))
+    const ownKey = scope === undefined ? undefined : scopeKey(scope)
     const linkedKeys = scope === undefined ? [] : this.#linkedKeys(scope)
+    const hides =
+      ownKey === undefined
+        ? resolveHides([], new Set())
+        : resolveHides(this.#hideableSources(ownKey, linkedKeys), this.#hiddenAccountsIn(ownKey))
+    const { hiddenSources } = hides
     const layers: ColumnLayer[] = [
       ...(scope === undefined ? [] : this.#ownLayers(scope, hiddenSources)),
       ...this.#loadedLayers(linkedKeys, 'linked', hiddenSources),
@@ -832,8 +953,31 @@ export class EmoteEngine {
       layers,
       lookupLayers: layers.filter((layer) => layer.listOnly !== true),
       linkedKeys,
-      hiddenSources
+      ...hides
     }
+  }
+
+  /**
+   * The sources of the column on `ownKey` whose 7TV set can be hidden there, loaded or not, each
+   * with the account it belongs to and the set last fetched for it: the column's own channel and
+   * each linked one, which are their own accounts, and `'user'` while an account identity is set,
+   * whose account is that identity's scope key. That account is fetched a second time, as a
+   * channel, when its channel is the column's own or linked: see {@link withAccountSetIds}.
+   */
+  #hideableSources(ownKey: string, linkedKeys: readonly string[]): HideableSource[] {
+    const sources: HideableSource[] = [ownKey, ...linkedKeys].map((key) => ({
+      source: key,
+      account: key,
+      setId: this.#channelLists.get(key)?.sevenTvSetId
+    }))
+    if (this.#userScope !== undefined) {
+      sources.push({
+        source: 'user',
+        account: scopeKey(this.#userScope),
+        setId: this.#userLists?.sevenTvSetId
+      })
+    }
+    return withAccountSetIds(sources)
   }
 
   /** A column's own third-party layers, once loaded, then its YouTube member emoji, list-only. */
@@ -856,15 +1000,12 @@ export class EmoteEngine {
   }
 
   /**
-   * The sources whose 7TV set is hidden in the column on `channel`. A column with no scope yet
-   * hides nothing, and an entry made for another channel is not this column's: one left behind by
-   * a column that has since moved to another channel stays unused.
+   * The accounts, by scope key, stored as hidden for the column on `channel`. An entry made for
+   * another channel is not this column's: one left behind by a column that has since moved to
+   * another channel stays unused.
    */
-  #hiddenSourcesIn(channel: string | undefined): Set<EmoteSourceKey> {
-    const hidden = new Set<EmoteSourceKey>()
-    if (channel === undefined) {
-      return hidden
-    }
+  #hiddenAccountsIn(channel: string): Set<string> {
+    const hidden = new Set<string>()
     for (const entry of this.#column.hiddenSevenTvSets?.() ?? []) {
       if (entry.channel === channel) {
         hidden.add(entry.source)
@@ -908,7 +1049,9 @@ export class EmoteEngine {
    * own third-party emotes. With no scope, only the layers every column has. `sources` names
    * every source in the column's context whether or not it has emotes: its own scope, each linked
    * scope, `'user'` while an account identity is set, and `'global'`. A source whose 7TV set is
-   * hidden in the column's channel says so there, and that set's emotes are not listed.
+   * hidden in the column's channel says so there, and that set's emotes are not listed. Each
+   * source that can be hidden carries its `hideKey`, and each hidden one its `showKeys` (see
+   * {@link ColumnEmoteList}).
    */
   list(scope?: EmoteScope): ColumnEmoteList {
     const view = this.#viewFor(scope)
@@ -929,17 +1072,27 @@ export class EmoteEngine {
   /** The sources {@link list} reports for a column: own, linked by scope key, account, global. */
   #sourcesOf(ownKey: string | undefined, view: ColumnView): ColumnEmoteList['sources'] {
     const sources: ColumnEmoteList['sources'] = []
-    const hidden = (key: EmoteSourceKey): boolean => view.hiddenSources.has(key)
+    const add = (key: EmoteSourceKey, origin: EmoteOrigin): void => {
+      const hideKey = view.hideKeys.get(key)
+      const showKeys = view.showKeys.get(key)
+      sources.push({
+        key,
+        origin,
+        sevenTvHidden: view.hiddenSources.has(key),
+        ...(hideKey === undefined ? {} : { hideKey }),
+        ...(showKeys === undefined ? {} : { showKeys })
+      })
+    }
     if (ownKey !== undefined) {
-      sources.push({ key: ownKey, origin: 'channel', sevenTvHidden: hidden(ownKey) })
+      add(ownKey, 'channel')
     }
     for (const key of view.linkedKeys) {
-      sources.push({ key, origin: 'linked', sevenTvHidden: hidden(key) })
+      add(key, 'linked')
     }
     if (this.#userScope !== undefined) {
-      sources.push({ key: 'user', origin: 'user', sevenTvHidden: hidden('user') })
+      add('user', 'user')
     }
-    sources.push({ key: 'global', origin: 'global', sevenTvHidden: false })
+    add('global', 'global')
     return sources
   }
 

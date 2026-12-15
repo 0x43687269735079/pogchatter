@@ -41,7 +41,14 @@ describe('useEmojiInput emote fetch', () => {
     return {
       channel: MOSS,
       sources: [
-        { key: MOSS, origin: 'channel', label: 'This channel', sevenTvHidden, hideable: true }
+        {
+          key: MOSS,
+          origin: 'channel',
+          label: 'This channel',
+          sevenTvHidden,
+          hideKey: MOSS,
+          ...(sevenTvHidden ? { showKeys: [MOSS] } : {})
+        }
       ],
       emotes: sevenTvHidden
         ? []

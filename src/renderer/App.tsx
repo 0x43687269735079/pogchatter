@@ -961,10 +961,11 @@ export function App(): ReactElement {
   }
 
   // Hide a source's 7TV set in a channel, or show it again, against the latest list (same
-  // anti-clobber pattern). The column's emote list follows through its own re-fetch.
-  function toggleHiddenSevenTvSet(entry: HiddenSevenTvSet): void {
+  // anti-clobber pattern): one settings update, however many entries a show removes. The column's
+  // emote list follows through its own re-fetch.
+  function toggleHiddenSevenTvSet(entries: readonly HiddenSevenTvSet[]): void {
     updateSettings({
-      hiddenSevenTvSets: toggleHiddenSet(settingsRef.current.hiddenSevenTvSets, entry)
+      hiddenSevenTvSets: toggleHiddenSet(settingsRef.current.hiddenSevenTvSets, entries)
     })
   }
 

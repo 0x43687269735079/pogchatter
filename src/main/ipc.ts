@@ -173,7 +173,7 @@ function sourceLabel(
   }
 }
 
-/** What `chat:getEmotes` answers: the engine's list, labelled, with each source's hideability. */
+/** What `chat:getEmotes` answers: the engine's list, labelled, with its hide and show keys. */
 function columnEmotes(
   list: ColumnEmoteList,
   scope: EmoteScope | undefined,
@@ -185,7 +185,8 @@ function columnEmotes(
     origin: source.origin,
     label: sourceLabel(source, manager),
     sevenTvHidden: source.sevenTvHidden,
-    hideable: channel !== undefined && source.origin !== 'global'
+    ...(source.hideKey === undefined ? {} : { hideKey: source.hideKey }),
+    ...(source.showKeys === undefined ? {} : { showKeys: source.showKeys })
   }))
   const emotes: ChannelEmote[] = list.emotes.map((emote) => ({
     code: emote.code,

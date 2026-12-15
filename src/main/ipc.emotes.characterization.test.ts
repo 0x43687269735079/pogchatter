@@ -42,6 +42,8 @@ const SCOPE = { platform: 'twitch' as const, channelId: '123456789' }
 // `library` tag is gone: its emote below is now a linked channel's. Labels come from the manager's
 // `emoteSourceName`, which the fake manager now answers like SourceManager does.
 const LINKED_KEY = 'youtube:UCmossflowerAAAAAAAAAAAA'
+/** The signed-in account, whose scope key the account's source hides by. */
+const ACCOUNT_KEY = 'twitch:987654321'
 const GLOBAL_EMOTE = {
   code: 'GlobalEmote',
   provider: 'twitch',
@@ -76,9 +78,14 @@ const LISTED: ColumnEmoteList = {
     GLOBAL_EMOTE
   ],
   sources: [
-    { key: 'twitch:123456789', origin: 'channel', sevenTvHidden: false },
-    { key: LINKED_KEY, origin: 'linked', sevenTvHidden: false },
-    { key: 'user', origin: 'user', sevenTvHidden: false },
+    {
+      key: 'twitch:123456789',
+      origin: 'channel',
+      sevenTvHidden: false,
+      hideKey: 'twitch:123456789'
+    },
+    { key: LINKED_KEY, origin: 'linked', sevenTvHidden: false, hideKey: LINKED_KEY },
+    { key: 'user', origin: 'user', sevenTvHidden: false, hideKey: ACCOUNT_KEY },
     { key: 'global', origin: 'global', sevenTvHidden: false }
   ]
 }
@@ -92,6 +99,8 @@ const LISTED_UNSCOPED: ColumnEmoteList = {
   ]
 }
 
+// Changed: each source's `hideable` flag became the engine's `hideKey`, passed through as listed,
+// and absent where the engine lists none.
 const ANSWERED: ColumnEmotes = {
   channel: 'twitch:123456789',
   sources: [
@@ -100,17 +109,23 @@ const ANSWERED: ColumnEmotes = {
       origin: 'channel',
       label: 'This channel',
       sevenTvHidden: false,
-      hideable: true
+      hideKey: 'twitch:123456789'
     },
     {
       key: LINKED_KEY,
       origin: 'linked',
       label: 'Moss Flower (YouTube)',
       sevenTvHidden: false,
-      hideable: true
+      hideKey: LINKED_KEY
     },
-    { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false, hideable: true },
-    { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+    {
+      key: 'user',
+      origin: 'user',
+      label: 'Your emotes',
+      sevenTvHidden: false,
+      hideKey: ACCOUNT_KEY
+    },
+    { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false }
   ],
   emotes: [
     {
@@ -140,11 +155,14 @@ const ANSWERED: ColumnEmotes = {
   ]
 }
 
-/** With no scope there is no channel, so nothing is hideable. */
+/**
+ * With no scope there is no channel, so nothing is hideable. Changed: `hideable: false` became an
+ * absent `hideKey`.
+ */
 const ANSWERED_UNSCOPED: ColumnEmotes = {
   sources: [
-    { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false, hideable: false },
-    { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+    { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false },
+    { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false }
   ],
   emotes: [
     {

@@ -191,21 +191,28 @@ const PROVIDER_ORDER: EmoteProvider[] = ['youtube', 'twitch', '7tv', 'bttv', 'ff
 export interface EmoteSet {
   id: string
   label: string
-  /** The {@link EmoteSourceInfo.key} of the source the set comes from. */
-  source: string
   provider: EmoteProvider
   /** A 7TV set hidden in the column's channel: a header only, with no emotes. */
   hidden: boolean
-  /** Whether the set can be hidden or shown: the 7TV set of a hideable source. */
-  canHide: boolean
+  /**
+   * The {@link EmoteSourceInfo.hideKey} that hiding this set stores; only a 7TV set whose source
+   * can be hidden has one.
+   */
+  hideKey?: string
+  /**
+   * The {@link EmoteSourceInfo.showKeys} that showing this set removes; only a hidden set has
+   * them.
+   */
+  showKeys?: string[]
   emotes: ChannelEmote[]
 }
 
 /**
  * Group a column's emotes into one set per source × provider, labelled "<provider> · <source>",
  * in the order of `sources` and then {@link PROVIDER_ORDER}. Sets with no emotes are left out,
- * except the 7TV set of a source that has it hidden, which stays as a set with no emotes so it can
- * be shown again.
+ * except a hidden 7TV set, which stays as a set with no emotes so it can be shown again: one per
+ * distinct `showKeys` list among the hidden sources, on the first of them, since removing those
+ * entries shows them all.
  */
 export function groupEmoteSets(emotes: ChannelEmote[], sources: EmoteSourceInfo[]): EmoteSet[] {
   const byKey = new Map<string, ChannelEmote[]>()
@@ -215,26 +222,41 @@ export function groupEmoteSets(emotes: ChannelEmote[], sources: EmoteSourceInfo[
     list.push(emote)
     byKey.set(key, list)
   }
+  const hiddenHeaders = new Set<string>()
   const sets: EmoteSet[] = []
   for (const source of sources) {
+    const showKeysId = JSON.stringify(source.showKeys ?? [])
     for (const provider of PROVIDER_ORDER) {
       const id = `${source.key}|${provider}`
       const hidden = provider === '7tv' && source.sevenTvHidden
+      if (hidden && hiddenHeaders.has(showKeysId)) {
+        continue
+      }
+      if (hidden) {
+        hiddenHeaders.add(showKeysId)
+      }
       const list = hidden ? [] : (byKey.get(id) ?? [])
       if (hidden || list.length > 0) {
         sets.push({
           id,
           label: `${PROVIDER_LABEL[provider] ?? provider} · ${source.label}`,
-          source: source.key,
           provider,
           hidden,
-          canHide: provider === '7tv' && source.hideable,
+          ...(provider === '7tv' ? setHideKeys(source) : {}),
           emotes: list
         })
       }
     }
   }
   return sets
+}
+
+/** The keys a source's 7TV set header carries: its hide key and, while hidden, its show keys. */
+function setHideKeys(source: EmoteSourceInfo): Pick<EmoteSet, 'hideKey' | 'showKeys'> {
+  return {
+    ...(source.hideKey === undefined ? {} : { hideKey: source.hideKey }),
+    ...(source.showKeys === undefined ? {} : { showKeys: source.showKeys })
+  }
 }
 
 export interface ActiveToken {

@@ -477,6 +477,8 @@ describe('ConfigStore favourites', () => {
 
 const TWITCH_A = 'twitch:123456789'
 const TWITCH_B = 'twitch:98765'
+// A signed-in account; sorts between TWITCH_A and TWITCH_B by code unit.
+const ACCOUNT = 'twitch:24680'
 const YOUTUBE_A = 'youtube:UCaBcDeFgHiJkLmNoPqRsTuV'
 // Sorts before YOUTUBE_A by code unit ('Z' < 'a'), after it by localeCompare.
 const YOUTUBE_Z = 'youtube:UCZyXwVuTsRqPoNmLkJiHgFe'
@@ -486,11 +488,11 @@ describe('ConfigStore hidden 7TV sets', () => {
     ['null', null],
     ['a number', 7],
     ['a string', TWITCH_A],
-    ['an object', { channel: TWITCH_A, source: 'user' }]
+    ['an object', { channel: TWITCH_A, source: ACCOUNT }]
   ])('ignores a hiddenSevenTvSets value that is %s', (_label, value) => {
     expect(loadedFrom({ hiddenSevenTvSets: value }).hiddenSevenTvSets).toEqual([])
     const store = new ConfigStore()
-    const saved = [{ channel: TWITCH_A, source: 'user' }]
+    const saved = [{ channel: TWITCH_A, source: ACCOUNT }]
     store.setSettings({ hiddenSevenTvSets: saved })
     const result = store.setSettings({ hiddenSevenTvSets: value } as never)
     expect(result.settings.hiddenSevenTvSets).toEqual(saved)
@@ -500,32 +502,34 @@ describe('ConfigStore hidden 7TV sets', () => {
     ['null', null],
     ['a number', 7],
     ['a string', `${TWITCH_A}|user`],
-    ['a nested array', [{ channel: TWITCH_A, source: 'user' }]],
-    ['a login-shaped channel', { channel: 'twitch:somestreamer', source: 'user' }],
-    ['a handle-shaped channel', { channel: 'youtube:@somestreamer', source: 'user' }],
+    ['a nested array', [{ channel: TWITCH_A, source: ACCOUNT }]],
+    ['a login-shaped channel', { channel: 'twitch:somestreamer', source: ACCOUNT }],
+    ['a handle-shaped channel', { channel: 'youtube:@somestreamer', source: ACCOUNT }],
     [
       'a channel with a YouTube id on Twitch',
-      { channel: 'twitch:UCaBcDeFgHiJkLmNoPqRsTuV', source: 'user' }
+      { channel: 'twitch:UCaBcDeFgHiJkLmNoPqRsTuV', source: ACCOUNT }
     ],
-    ['a capitalised platform', { channel: 'Twitch:123456789', source: 'user' }],
-    ['an unknown platform', { channel: 'kick:123456789', source: 'user' }],
-    ['a channel with no platform', { channel: ':123456789', source: 'user' }],
-    ['a channel with no colon', { channel: 'twitch123456789', source: 'user' }],
-    ['a channel with no id', { channel: 'twitch:', source: 'user' }],
-    ['a channel split on its second colon', { channel: 'twitch:123:456', source: 'user' }],
-    ['a non-string channel', { channel: 123_456_789, source: 'user' }],
+    ['a capitalised platform', { channel: 'Twitch:123456789', source: ACCOUNT }],
+    ['an unknown platform', { channel: 'kick:123456789', source: ACCOUNT }],
+    ['a channel with no platform', { channel: ':123456789', source: ACCOUNT }],
+    ['a channel with no colon', { channel: 'twitch123456789', source: ACCOUNT }],
+    ['a channel with no id', { channel: 'twitch:', source: ACCOUNT }],
+    ['a channel split on its second colon', { channel: 'twitch:123:456', source: ACCOUNT }],
+    ['a non-string channel', { channel: 123_456_789, source: ACCOUNT }],
     ['a missing source', { channel: TWITCH_A }],
+    // A role, not an account: it would hide the set of whichever account signs in next.
+    ['a user source', { channel: TWITCH_A, source: 'user' }],
     ['a capitalised user source', { channel: TWITCH_A, source: 'User' }],
     ['a login-shaped source', { channel: TWITCH_A, source: 'twitch:somestreamer' }],
     ['an empty source', { channel: TWITCH_A, source: '' }]
   ])('drops an entry that is %s and keeps the valid ones', (_label, bad) => {
     const list = [
-      { channel: TWITCH_A, source: 'user' },
+      { channel: TWITCH_A, source: ACCOUNT },
       bad,
       { channel: YOUTUBE_A, source: TWITCH_A }
     ]
     const expected = [
-      { channel: TWITCH_A, source: 'user' },
+      { channel: TWITCH_A, source: ACCOUNT },
       { channel: YOUTUBE_A, source: TWITCH_A }
     ]
     expect(loadedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
@@ -534,14 +538,14 @@ describe('ConfigStore hidden 7TV sets', () => {
 
   it('rebuilds an entry with __proto__ keys from its known fields only', () => {
     const list = JSON.parse(
-      `[{"__proto__": {"channel": "${TWITCH_A}", "source": "user"}},` +
-        ` {"channel": "${TWITCH_A}", "source": "user", "__proto__": {"x": 1}, "extra": 1}]`
+      `[{"__proto__": {"channel": "${TWITCH_A}", "source": "${ACCOUNT}"}},` +
+        ` {"channel": "${TWITCH_A}", "source": "${ACCOUNT}", "__proto__": {"x": 1}, "extra": 1}]`
     ) as unknown[]
     for (const sets of [
       loadedFrom({ hiddenSevenTvSets: list }),
       savedFrom({ hiddenSevenTvSets: list })
     ].map((settings) => settings.hiddenSevenTvSets)) {
-      expect(sets).toEqual([{ channel: TWITCH_A, source: 'user' }])
+      expect(sets).toEqual([{ channel: TWITCH_A, source: ACCOUNT }])
       expect(Object.getPrototypeOf(sets[0])).toBe(Object.prototype)
       expect(Object.keys(sets[0] ?? {})).toEqual(['channel', 'source'])
     }
@@ -549,23 +553,23 @@ describe('ConfigStore hidden 7TV sets', () => {
 
   it('sorts by channel then source in code-unit order, one per pair', () => {
     const list = [
-      { channel: YOUTUBE_A, source: 'user' },
+      { channel: YOUTUBE_A, source: ACCOUNT },
       { channel: TWITCH_B, source: YOUTUBE_A },
       { channel: YOUTUBE_Z, source: YOUTUBE_Z },
       { channel: TWITCH_A, source: YOUTUBE_A },
       { channel: TWITCH_B, source: TWITCH_B },
-      { channel: TWITCH_A, source: 'user' },
-      { channel: YOUTUBE_A, source: 'user' },
-      { channel: TWITCH_B, source: 'user' }
+      { channel: TWITCH_A, source: ACCOUNT },
+      { channel: YOUTUBE_A, source: ACCOUNT },
+      { channel: TWITCH_B, source: ACCOUNT }
     ]
     const expected = [
-      { channel: TWITCH_A, source: 'user' },
+      { channel: TWITCH_A, source: ACCOUNT },
       { channel: TWITCH_A, source: YOUTUBE_A },
+      { channel: TWITCH_B, source: ACCOUNT },
       { channel: TWITCH_B, source: TWITCH_B },
-      { channel: TWITCH_B, source: 'user' },
       { channel: TWITCH_B, source: YOUTUBE_A },
       { channel: YOUTUBE_Z, source: YOUTUBE_Z },
-      { channel: YOUTUBE_A, source: 'user' }
+      { channel: YOUTUBE_A, source: ACCOUNT }
     ]
     expect(loadedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
     expect(savedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
@@ -577,7 +581,7 @@ describe('ConfigStore hidden 7TV sets', () => {
     // Ids of one length, so code-unit order is numeric order.
     const distinct = Array.from({ length: MAX_HIDDEN_SEVENTV_SETS + 100 }, (_, index) => ({
       channel: `twitch:${10_000 + index}`,
-      source: 'user'
+      source: ACCOUNT
     }))
     const list = distinct.toReversed().flatMap((entry) => [entry, { ...entry }])
     const expected = distinct.slice(0, MAX_HIDDEN_SEVENTV_SETS)
@@ -590,7 +594,7 @@ describe('ConfigStore favourites and hidden sets round trip', () => {
   it('saves valid entries and reads them back unchanged, from memory and from the file', () => {
     const favourites = [EMOTE, EMOJI, TWITCH_EMOTE]
     const hiddenSevenTvSets = [
-      { channel: TWITCH_A, source: 'user' },
+      { channel: TWITCH_A, source: ACCOUNT },
       { channel: TWITCH_A, source: YOUTUBE_A },
       { channel: YOUTUBE_A, source: YOUTUBE_A }
     ]

@@ -97,16 +97,19 @@ export function resolveFavourites(
 }
 
 /**
- * Hide a source's 7TV set in a channel, or show it again: the list without `entry` when it holds
- * it, otherwise with `entry` appended. The input list is left as it was, and so is the order of
- * the other entries (the settings store sorts what it saves).
+ * Hide a source's 7TV set in a channel, or show it again. `entries` are the ones its header names:
+ * the one that hiding it stores, or every one that hides it now. The list without any of them when
+ * it holds at least one, so one call shows a set that several entries hide; otherwise with them
+ * appended. The input lists are left as they were, and so is the order of the other entries (the
+ * settings store sorts what it saves).
  */
 export function toggleHiddenSet(
   list: readonly HiddenSevenTvSet[],
-  entry: HiddenSevenTvSet
+  entries: readonly HiddenSevenTvSet[]
 ): HiddenSevenTvSet[] {
   const others = list.filter(
-    (item) => item.channel !== entry.channel || item.source !== entry.source
+    (item) =>
+      !entries.some((entry) => item.channel === entry.channel && item.source === entry.source)
   )
-  return others.length === list.length ? [...list, entry] : others
+  return others.length === list.length ? [...list, ...entries] : others
 }

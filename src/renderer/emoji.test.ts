@@ -42,6 +42,8 @@ const catalog: EmojiCatalog = {
 const OWN = 'twitch:41000001'
 const LINKED = 'youtube:UCmossflowerAAAAAAAAAAAA'
 const LINKED_ALT = 'youtube:UCmossflowerBBBBBBBBBBBB'
+/** The signed-in account, here a different one from the column's channel. */
+const ACCOUNT = 'twitch:41000077'
 
 /** An emote from `source`, whose origin follows from the source key. */
 function emote(code: string, provider: EmoteProvider, source: string): ChannelEmote {
@@ -50,8 +52,10 @@ function emote(code: string, provider: EmoteProvider, source: string): ChannelEm
   return { code, url: `http://e/${code}`, provider, animated: false, origin, source }
 }
 
+/** A visible source; its hide key is its own account, the signed-in one for 'user', none for global. */
 function source(key: string, origin: EmoteOrigin, label: string): EmoteSourceInfo {
-  return { key, origin, label, sevenTvHidden: false, hideable: origin !== 'global' }
+  const hideKey = origin === 'global' ? undefined : origin === 'user' ? ACCOUNT : key
+  return { key, origin, label, sevenTvHidden: false, ...(hideKey === undefined ? {} : { hideKey }) }
 }
 
 const SOURCES: EmoteSourceInfo[] = [
@@ -160,9 +164,14 @@ describe('groupEmoteSets', () => {
     expect(groupEmoteSets([], SOURCES)).toEqual([])
   })
 
-  /** SOURCES with the 7TV set of the source `key` hidden. */
-  function withHidden(key: string): EmoteSourceInfo[] {
-    return SOURCES.map((entry) => (entry.key === key ? { ...entry, sevenTvHidden: true } : entry))
+  /** `entry` with its 7TV set hidden by the stored accounts `showKeys`. */
+  function hidden(entry: EmoteSourceInfo, showKeys: string[]): EmoteSourceInfo {
+    return { ...entry, sevenTvHidden: true, showKeys }
+  }
+
+  /** SOURCES with the 7TV set of the source `key` hidden by its own stored `account`. */
+  function withHidden(key: string, account: string): EmoteSourceInfo[] {
+    return SOURCES.map((entry) => (entry.key === key ? hidden(entry, [account]) : entry))
   }
 
   it("keeps a hidden source's 7TV set in its place as a set with no emotes", () => {
@@ -173,7 +182,7 @@ describe('groupEmoteSets', () => {
         emote('l7', '7tv', LINKED),
         emote('g7', '7tv', 'global')
       ],
-      withHidden(LINKED)
+      withHidden(LINKED, LINKED)
     )
     expect(sets.map((set) => [set.label, set.hidden, set.emotes.map((e) => e.code)])).toEqual([
       ['BetterTTV · This channel', false, ['cB']],
@@ -184,20 +193,81 @@ describe('groupEmoteSets', () => {
   })
 
   it('keeps the hidden set of a source with no other emotes, and no other empty set', () => {
-    expect(groupEmoteSets([], withHidden('user'))).toEqual([
+    expect(groupEmoteSets([], withHidden('user', ACCOUNT))).toEqual([
       {
         id: 'user|7tv',
         label: '7TV · Your emotes',
-        source: 'user',
         provider: '7tv',
         hidden: true,
-        canHide: true,
+        hideKey: ACCOUNT,
+        showKeys: [ACCOUNT],
         emotes: []
       }
     ])
   })
 
-  it('lets only the 7TV set of a hideable source be hidden', () => {
+  it('shows one hidden header on your own channel, where your emotes are its set', () => {
+    // On your own channel the account and the channel are one: one stored entry hides both sources.
+    const sources = [
+      hidden(source(OWN, 'channel', 'This channel'), [OWN]),
+      hidden({ ...source('user', 'user', 'Your emotes'), hideKey: OWN }, [OWN])
+    ]
+    const sets = groupEmoteSets(
+      [emote('cB', 'bttv', OWN), emote('uB', 'bttv', 'user'), emote('uF', 'ffz', 'user')],
+      sources
+    )
+    expect(sets.map((set) => [set.label, set.hidden, set.showKeys])).toEqual([
+      ['7TV · This channel', true, [OWN]],
+      ['BetterTTV · This channel', false, undefined],
+      ['BetterTTV · Your emotes', false, undefined],
+      ['FrankerFaceZ · Your emotes', false, undefined]
+    ])
+  })
+
+  it('puts the header of a set hidden through another account on the first source', () => {
+    // The linked channel is the stored account; this channel shares its set, so is hidden by it.
+    const sources = [
+      hidden(source(OWN, 'channel', 'This channel'), [LINKED]),
+      hidden(source(LINKED, 'linked', 'Moss Flower (YouTube)'), [LINKED]),
+      source(LINKED_ALT, 'linked', 'YouTube')
+    ]
+    const sets = groupEmoteSets([emote('a7', '7tv', LINKED_ALT)], sources)
+    expect(sets.map((set) => [set.label, set.hidden, set.hideKey, set.showKeys])).toEqual([
+      ['7TV · This channel', true, OWN, [LINKED]],
+      ['7TV · YouTube', false, LINKED_ALT, undefined]
+    ])
+  })
+
+  it('shows one hidden header per distinct list of stored accounts', () => {
+    const sources = [
+      hidden(source(OWN, 'channel', 'This channel'), [OWN]),
+      hidden(source(LINKED, 'linked', 'Moss Flower (YouTube)'), [LINKED]),
+      hidden(source(LINKED_ALT, 'linked', 'YouTube'), [OWN]),
+      hidden(source('user', 'user', 'Your emotes'), [ACCOUNT])
+    ]
+    expect(groupEmoteSets([], sources).map((set) => [set.label, set.showKeys])).toEqual([
+      ['7TV · This channel', [OWN]],
+      ['7TV · Moss Flower (YouTube)', [LINKED]],
+      ['7TV · Your emotes', [ACCOUNT]]
+    ])
+  })
+
+  it('shows one hidden header for a set that two stored accounts hide', () => {
+    // Three sources serve one set, and two of their accounts are stored: each names both. Your
+    // emotes are another set, hidden by your own account alone.
+    const sources = [
+      hidden(source(OWN, 'channel', 'This channel'), [OWN, LINKED]),
+      hidden(source(LINKED, 'linked', 'Moss Flower (YouTube)'), [OWN, LINKED]),
+      hidden(source(LINKED_ALT, 'linked', 'YouTube'), [OWN, LINKED]),
+      hidden(source('user', 'user', 'Your emotes'), [ACCOUNT])
+    ]
+    expect(groupEmoteSets([], sources).map((set) => [set.label, set.showKeys])).toEqual([
+      ['7TV · This channel', [OWN, LINKED]],
+      ['7TV · Your emotes', [ACCOUNT]]
+    ])
+  })
+
+  it('lets only the 7TV set of a source with a hide key be hidden', () => {
     const sets = groupEmoteSets(
       [
         emote('c7', '7tv', OWN),
@@ -208,17 +278,20 @@ describe('groupEmoteSets', () => {
       ],
       SOURCES
     )
-    expect(sets.map((set) => [set.source, set.provider, set.canHide])).toEqual([
-      [OWN, 'twitch', false],
-      [OWN, '7tv', true],
-      [OWN, 'bttv', false],
-      ['user', '7tv', true],
-      ['global', '7tv', false]
+    expect(sets.map((set) => [set.id, set.hideKey])).toEqual([
+      [`${OWN}|twitch`, undefined],
+      [`${OWN}|7tv`, OWN],
+      [`${OWN}|bttv`, undefined],
+      ['user|7tv', ACCOUNT],
+      ['global|7tv', undefined]
     ])
     // A column with no channel yet: the account's source is there, but nothing can be hidden.
-    const unresolved = [{ ...source('user', 'user', 'Your emotes'), hideable: false }]
-    expect(groupEmoteSets([emote('u7', '7tv', 'user')], unresolved)).toEqual([
-      expect.objectContaining({ id: 'user|7tv', hidden: false, canHide: false })
-    ])
+    const unresolved: EmoteSourceInfo[] = [
+      { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false }
+    ]
+    const [only, ...rest] = groupEmoteSets([emote('u7', '7tv', 'user')], unresolved)
+    expect(rest).toEqual([])
+    expect(only).toMatchObject({ id: 'user|7tv', hidden: false })
+    expect(only).not.toHaveProperty('hideKey')
   })
 })

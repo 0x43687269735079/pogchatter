@@ -417,7 +417,7 @@ function sanitizeHiddenSevenTvSet(value: unknown): HiddenSevenTvSet | undefined 
     return undefined
   }
   const { channel, source } = value as Record<string, unknown>
-  if (!isScopeKey(channel) || (source !== 'user' && !isScopeKey(source))) {
+  if (!isScopeKey(channel) || !isScopeKey(source)) {
     return undefined
   }
   return { channel, source }

@@ -347,8 +347,11 @@ interface EmojiPickerProps {
   onToggleFavourite: (favourite: Favourite) => void
   /** How many 7TV sets the settings hide, across every channel; a hide at the cap is refused. */
   hiddenSetCount: number
-  /** Hide a source's 7TV set in this column's channel, or show it again. */
-  onToggleHiddenSet: (entry: HiddenSevenTvSet) => void
+  /**
+   * Hide a source's 7TV set in this column's channel, or show it again, by the entries its header
+   * names: the one that hiding it stores, or every one that hides it now.
+   */
+  onToggleHiddenSet: (entries: readonly HiddenSevenTvSet[]) => void
   /**
    * Insert a cell's text into the composer. Absent for a read-only column: a click then inserts
    * nothing, while starring and hiding sets still work.
@@ -406,11 +409,11 @@ export function EmojiPicker({
 
   // Showing a set always goes through; hiding one more at the cap is refused here and sends nothing.
   // A show or hide that goes through clears the line, so it never names an older toggle.
-  function toggleHiddenSet(entry: HiddenSevenTvSet, hidden: boolean): void {
+  function toggleHiddenSet(entries: readonly HiddenSevenTvSet[], hidden: boolean): void {
     const next = hiddenSetOutcome(hidden, hiddenSetCount)
     setOutcome(next)
     if (next === undefined) {
-      onToggleHiddenSet(entry)
+      onToggleHiddenSet(entries)
     }
   }
 
@@ -533,17 +536,21 @@ export function EmojiPicker({
                 onToggleFavourite={toggleFavourite}
               />
             ) : tab === EMOTES_TAB ? (
-              emoteSets.map((set) => (
+              emoteSets.map(({ hideKey, showKeys, ...set }) => (
                 <Fragment key={set.id}>
                   <div className="pc-picker-sethead">
                     {set.label}
                     <span className="ct">{set.hidden ? 'hidden' : set.emotes.length}</span>
-                    {set.canHide && channel !== undefined ? (
+                    {hideKey !== undefined && channel !== undefined ? (
                       <button
                         type="button"
                         className="pc-x"
                         onClick={() => {
-                          toggleHiddenSet({ channel, source: set.source }, set.hidden)
+                          const sources = showKeys ?? [hideKey]
+                          toggleHiddenSet(
+                            sources.map((source) => ({ channel, source })),
+                            set.hidden
+                          )
                         }}
                       >
                         {set.hidden ? 'Show' : 'Hide'}

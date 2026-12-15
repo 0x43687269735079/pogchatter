@@ -6,7 +6,9 @@ import {
   keysToRollBack,
   nextSaveError,
   rollBackSettings,
-  SettingsModal
+  saveErrorAfter,
+  SettingsModal,
+  UNCONFIRMED_SAVE
 } from '@renderer/components/SettingsModal'
 
 describe('keysToRollBack', () => {
@@ -78,6 +80,39 @@ describe('nextSaveError', () => {
     expect(nextSaveError(undefined, failed)).toBe(failed)
     expect(nextSaveError('An older error.', failed)).toBe(failed)
     expect(nextSaveError(undefined, withNote)).toBe(withNote)
+  })
+})
+
+describe('saveErrorAfter', () => {
+  const failed = "Couldn't write the settings file (ENOSPC); the last saved settings are back."
+  const withNote = `${failed} ${PREBAN_RESTART_NOTE}`
+
+  it('clears what is shown once a save succeeds, a restart warning included', () => {
+    expect(saveErrorAfter(failed, { ok: true })).toBeUndefined()
+    expect(saveErrorAfter(withNote, { ok: true })).toBeUndefined()
+    expect(saveErrorAfter(undefined, { ok: true })).toBeUndefined()
+  })
+
+  it('shows one error for a run of failed saves: the latest reason', () => {
+    const run = [failed, 'Unconfirmed.', failed].reduce<string | undefined>(
+      (shown, error) => saveErrorAfter(shown, { ok: false, error }),
+      undefined
+    )
+    expect(run).toBe(failed)
+  })
+
+  // Main adds the restart warning to every failed save while the file still has live pre-ban, so
+  // a confirmed failure without it means the file no longer does.
+  it('shows a confirmed failure as main words it, dropping a restart warning main left out', () => {
+    expect(saveErrorAfter(withNote, { ok: false, error: failed })).toBe(failed)
+    expect(saveErrorAfter(withNote, { ok: false, error: withNote })).toBe(withNote)
+    expect(saveErrorAfter(failed, { ok: false, error: withNote })).toBe(withNote)
+  })
+
+  it('keeps an undismissed restart warning when the save went unanswered', () => {
+    expect(saveErrorAfter(withNote, undefined)).toBe(`${UNCONFIRMED_SAVE} ${PREBAN_RESTART_NOTE}`)
+    expect(saveErrorAfter(failed, undefined)).toBe(UNCONFIRMED_SAVE)
+    expect(saveErrorAfter(undefined, undefined)).toBe(UNCONFIRMED_SAVE)
   })
 })
 

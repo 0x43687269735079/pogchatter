@@ -2663,6 +2663,11 @@ body,
   margin-top: 8px;
   background: var(--overlay);
 }
+/* A failed save outside the settings dialog: a strip above the chats, never an overlay. */
+.pc-savebanner {
+  flex: 0 0 auto;
+  padding: 0 var(--pad) 8px;
+}
 .pc-tipbox {
   font-size: var(--fs-small);
   color: var(--accent);

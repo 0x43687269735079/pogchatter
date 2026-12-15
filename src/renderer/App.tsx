@@ -49,9 +49,10 @@ import { MonitorComposer } from '@renderer/components/MonitorComposer'
 import { UserActivityModal } from '@renderer/components/UserActivityModal'
 import {
   keysToRollBack,
-  nextSaveError,
   rollBackSettings,
-  SettingsModal
+  saveErrorAfter,
+  SettingsModal,
+  SettingsSaveError
 } from '@renderer/components/SettingsModal'
 import { StatusBar } from '@renderer/components/StatusBar'
 import { Titlebar } from '@renderer/components/Titlebar'
@@ -82,9 +83,6 @@ import { TabBar } from '@renderer/components/TabBar'
 import { THEME_PALETTES } from '@renderer/theme'
 
 const DEFAULT_COL_WIDTH = 340
-// A save main didn't answer (rejected, or refused unanswered): whether the file changed is
-// unknown, so nothing is rolled back.
-const UNCONFIRMED_SAVE = "Couldn't confirm that settings were saved; they may not last."
 const INITIAL_AUTH: AuthState = {
   twitch: { configured: false, loggedIn: false },
   youtube: { loggedIn: false, channels: [] },
@@ -152,7 +150,7 @@ export function App(): ReactElement {
   // it: a failed save rolls a key back only while no later edit has touched it.
   const settingsSaveSeqRef = useRef(0)
   const settingsEditSeqRef = useRef(new Map<keyof AppSettings, number>())
-  // Why the last failed settings save failed; shown until the user dismisses it.
+  // Why the last failed settings save failed; shown until dismissed or a later save succeeds.
   const [settingsSaveError, setSettingsSaveError] = useState<string | undefined>(undefined)
   // Per-channel timestamp of the last highlight, so a column can flash when one of its users pings.
   const [pingedAt, setPingedAt] = useState<Record<string, number>>({})
@@ -713,9 +711,6 @@ export function App(): ReactElement {
   const modalOpen =
     prompt !== undefined ||
     authError !== undefined ||
-    // The save error shows as its own overlay only while the settings dialog is closed, and
-    // `settingsOpen` below covers it otherwise.
-    settingsSaveError !== undefined ||
     youtubeModalOpen ||
     // Mirrors the render condition below: the picker only exists while logged in, and a gate
     // term with no visible overlay would silently disable every global shortcut.
@@ -865,22 +860,21 @@ export function App(): ReactElement {
     window.chat.setSettings(patch).then(
       // Main answers nothing at all to a sender it doesn't trust.
       (result: SettingsSaveResult | undefined) => {
-        if (result === undefined) {
-          showSettingsSaveError(UNCONFIRMED_SAVE)
-        } else if (!result.ok) {
+        if (result !== undefined && !result.ok) {
           rollBackFailedSave(keys, saveSeq, result.settings)
-          showSettingsSaveError(result.error)
         }
+        showSaveOutcome(result)
       },
       () => {
-        showSettingsSaveError(UNCONFIRMED_SAVE)
+        showSaveOutcome(undefined)
       }
     )
   }
 
-  // A restart warning still on screen stays until dismissed, whatever fails after it.
-  function showSettingsSaveError(error: string): void {
-    setSettingsSaveError((shown) => nextSaveError(shown, error))
+  // One error per run of failed saves, cleared by the next save that succeeds. A failure shows
+  // main's answer as it stands; an unanswered save keeps a restart warning still on screen.
+  function showSaveOutcome(outcome: SendResult | undefined): void {
+    setSettingsSaveError((shown) => saveErrorAfter(shown, outcome))
   }
 
   // Put the keys of a failed save that nothing has edited since back to what main holds.
@@ -1244,6 +1238,19 @@ export function App(): ReactElement {
             setChannelModalOpen(true)
           }}
         />
+        {settingsSaveError !== undefined && !settingsOpen ? (
+          // Saves also come from outside the settings dialog (a tab switch, a column move), so a
+          // failure shows here without blocking the chats or the shortcuts; the dialog shows it
+          // inline instead.
+          <div className="pc-savebanner">
+            <SettingsSaveError
+              error={settingsSaveError}
+              onDismiss={() => {
+                setSettingsSaveError(undefined)
+              }}
+            />
+          </div>
+        ) : null}
         <div className="pc-screen">
           {settings.layout === 'tabs' ? (
             <>
@@ -1478,32 +1485,6 @@ export function App(): ReactElement {
               setSettingsOpen(false)
             }}
           />
-        ) : settingsSaveError !== undefined ? (
-          // Saves also come from outside the settings dialog (column order, the active tab).
-          <ModalShell
-            onClose={() => {
-              setSettingsSaveError(undefined)
-            }}
-          >
-            <div className="mh">
-              <span className="tag acc">CFG</span>
-              settings not saved
-            </div>
-            <div className="mb">
-              <div className="pc-modal-err">{settingsSaveError}</div>
-            </div>
-            <div className="mf">
-              <button
-                type="button"
-                className="pc-mbtn"
-                onClick={() => {
-                  setSettingsSaveError(undefined)
-                }}
-              >
-                close
-              </button>
-            </div>
-          </ModalShell>
         ) : null}
         {youtubeModalOpen ? (
           <YouTubeLoginModal

@@ -15,7 +15,8 @@ import {
   type LinuxKeyringBackend,
   type ModerationRule,
   PREBAN_RESTART_NOTE,
-  type RawLogStatus
+  type RawLogStatus,
+  type SendResult
 } from '@shared/model'
 
 const BUFFER_NOTE: Record<number, string> = {
@@ -125,7 +126,7 @@ interface SettingsModalProps {
   onPrebanChange: (apply: (rules: BanRule[]) => BanRule[]) => void
   onPrebanToggle: (patch: { enabled?: boolean; dryRun?: boolean }) => void
   onAccountAgeChange: (patch: Partial<AccountAgeConfig>) => void
-  /** Why the last failed settings save failed, until the user dismisses it. */
+  /** Why the last failed settings save failed, until dismissed or a later save succeeds. */
   saveError: string | undefined
   onDismissSaveError: () => void
   onClose: () => void
@@ -170,8 +171,28 @@ export function nextSaveError(shown: string | undefined, incoming: string): stri
   return keepNote ? `${incoming} ${PREBAN_RESTART_NOTE}` : incoming
 }
 
-/** A failed save's reason, shown until dismissed. */
-function SettingsSaveError({
+// A save main didn't answer (rejected, or refused unanswered): whether the file changed is
+// unknown, so nothing is rolled back.
+export const UNCONFIRMED_SAVE = "Couldn't confirm that settings were saved; they may not last."
+
+/**
+ * The save error to show once a save answers (`undefined`: no answer came). After a success,
+ * nothing (the file then holds what the app shows); after a failure, main's reason as it stands,
+ * since main adds the restart warning whenever it still applies. Only an unanswered save keeps a
+ * restart warning already on screen, as `nextSaveError` combines it.
+ */
+export function saveErrorAfter(
+  shown: string | undefined,
+  outcome: SendResult | undefined
+): string | undefined {
+  if (outcome === undefined) {
+    return nextSaveError(shown, UNCONFIRMED_SAVE)
+  }
+  return outcome.ok ? undefined : outcome.error
+}
+
+/** A failed save's reason, shown until dismissed or until a later save succeeds. */
+export function SettingsSaveError({
   error,
   onDismiss
 }: {

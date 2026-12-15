@@ -13,6 +13,8 @@ import {
   type ChatLogSettings,
   type ColumnEmotes,
   DEFAULT_SETTINGS,
+  type EmoteLinkMenu,
+  type EmoteLinkTarget,
   type EmoteSourceInfo,
   MAX_USER_NOTE_LENGTH,
   type ModerationExport,
@@ -143,18 +145,48 @@ export interface IpcDeps {
 const PLATFORM_NAME: Record<Platform, string> = { twitch: 'Twitch', youtube: 'YouTube' }
 
 /**
- * The name of the streamer a linked scope key belongs to, with its platform. Never the raw id, and
- * never a throw: a key with no platform prefix gets a generic label.
+ * The name of the streamer a linked scope key belongs to, with its platform, and with `detail`
+ * beside the platform when given. Never a throw: a key with no platform prefix gets a generic label.
  */
-function linkedSourceLabel(key: string, manager: Pick<SourceManager, 'emoteSourceName'>): string {
+function linkedSourceLabel(
+  key: string,
+  manager: Pick<SourceManager, 'emoteSourceName'>,
+  detail?: string
+): string {
   const separator = key.indexOf(':')
   const platform = key.slice(0, separator)
   if (!isPlatform(platform)) {
     return 'Linked channel'
   }
-  const platformName = PLATFORM_NAME[platform]
+  const platformName =
+    detail === undefined ? PLATFORM_NAME[platform] : `${PLATFORM_NAME[platform]}, ${detail}`
   const name = manager.emoteSourceName({ platform, channelId: key.slice(separator + 1) })
   return name === undefined || name === '' ? platformName : `${name} (${platformName})`
+}
+
+/**
+ * The link menu's targets, labelled. Targets whose labels would be the same also show the login or
+ * handle their column was opened by, else their channel id; the other labels are unchanged.
+ */
+function labelledLinkTargets(
+  targets: ReadonlyArray<{ scope: EmoteScope; link: EmoteLinkTarget['link'] }>,
+  manager: Pick<SourceManager, 'emoteSourceName' | 'emoteSourceHandle'>
+): EmoteLinkTarget[] {
+  const labelled = targets.map(({ scope, link }) => {
+    const key = `${scope.platform}:${scope.channelId}`
+    return { scope, key, label: linkedSourceLabel(key, manager), link }
+  })
+  const counts = new Map<string, number>()
+  for (const { label } of labelled) {
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  return labelled.map(({ scope, key, label, link }) => {
+    if (counts.get(label) === 1) {
+      return { scope: key, label, link }
+    }
+    const detail = manager.emoteSourceHandle(scope) ?? scope.channelId
+    return { scope: key, label: linkedSourceLabel(key, manager, detail), link }
+  })
 }
 
 function sourceLabel(
@@ -450,6 +482,22 @@ export function registerIpc(deps: IpcDeps): void {
     const scope = activeManager.emoteScope(channelId)
     return columnEmotes(emoteEngine.list(scope), scope, activeManager)
   })
+  handle('chat:getEmoteLinkMenu', (_event, columnId): EmoteLinkMenu => {
+    if (typeof columnId !== 'string') {
+      return { targets: [], waiting: 0 }
+    }
+    const links = deps.getConfigStore()?.settings().emoteLinks ?? []
+    const answer = activeManager.emoteLinkTargets(columnId, links)
+    if (answer === undefined) {
+      return { targets: [], waiting: 0 }
+    }
+    if (answer.scope === undefined) {
+      return { targets: [], waiting: answer.waiting }
+    }
+    const targets = labelledLinkTargets(answer.targets, activeManager)
+    const scope = `${answer.scope.platform}:${answer.scope.channelId}`
+    return { scope, targets, waiting: answer.waiting }
+  })
   handle('chat:refreshEmotes', async () => {
     try {
       await deps.refreshEmotes()
@@ -692,9 +740,9 @@ function applyFeatureSettings(deps: IpcDeps, patch: object): void {
     // Drop/re-fetch third-party emotes and stop/restart the 7TV socket to match the toggles.
     void deps.getEmoteEngine()?.applyProviderSettings()
   }
-  if ('hiddenSevenTvSets' in patch) {
-    // The engine reads the hidden sets each time it resolves a column; this makes the rows already
-    // rendered follow the saved list.
+  if ('hiddenSevenTvSets' in patch || 'emoteLinks' in patch) {
+    // The engine reads the hidden sets and the emote links each time it resolves a column; this
+    // makes the rows already rendered follow the saved lists.
     deps.getEmoteEngine()?.resolutionInputsChanged()
   }
   if ('baseCurrency' in patch) {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EmoteScope, SourceManager } from '@main/SourceManager'
 import { BaseChatSource, type UnattendedBanResult } from '@main/sources/ChatSource'
+import { emoteLinkOf } from '@shared/emoteLinks'
 import type { ChatEvent, ChatMessage, Platform, SourceStatus } from '@shared/model'
 import { streamerKeyOf } from '@shared/streamerKey'
 
@@ -1278,6 +1279,234 @@ describe('SourceManager.linkedEmoteScopes', () => {
       new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' })
     )
     expect(manager.linkedEmoteScopes(YOUTUBE_MOSS)).toEqual([TWITCH_MOSS])
+  })
+})
+
+function keyOf(scope: EmoteScope): string {
+  return `${scope.platform}:${scope.channelId}`
+}
+
+describe('SourceManager.linkedEmoteScopes with stored links', () => {
+  const MOSS_FERN = emoteLinkOf(keyOf(TWITCH_MOSS), keyOf(YOUTUBE_FERN))
+
+  async function managing(...sources: LinkSource[]): Promise<SourceManager> {
+    const manager = new SourceManager(() => {})
+    for (const source of sources) {
+      await manager.add(source, source.id)
+    }
+    return manager
+  }
+
+  it('links two channels of different streamers both ways while a link holds them', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' })
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [MOSS_FERN])).toEqual([YOUTUBE_FERN])
+    expect(manager.linkedEmoteScopes(YOUTUBE_FERN, [MOSS_FERN])).toEqual([TWITCH_MOSS])
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [])).toEqual([])
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([])
+  })
+
+  it('links nothing while the other side is closed, and again when it reopens as another column', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' })
+    )
+    await manager.remove('youtube:@tidalfern')
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [MOSS_FERN])).toEqual([])
+
+    // The same channel back under a stream's column id, its streamer key not yet the handle's.
+    await manager.add(
+      new LinkSource('youtube:vid00000001', 'youtube', { scope: YOUTUBE_FERN, key: 'fernstream' }),
+      'Fern live'
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [MOSS_FERN])).toEqual([YOUTUBE_FERN])
+    expect(manager.linkedEmoteScopes(YOUTUBE_FERN, [MOSS_FERN])).toEqual([TWITCH_MOSS])
+  })
+
+  it('links nothing to a column whose scope is unresolved', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { key: 'tidalfern' })
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [MOSS_FERN])).toEqual([])
+  })
+
+  it('keeps the automatic peers and adds the stored ones once, sorted by key', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' }),
+      new LinkSource('youtube:@mossflower', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' })
+    )
+    const manual = [MOSS_FERN, emoteLinkOf(keyOf(TWITCH_MOSS), keyOf(YOUTUBE_MOSS))]
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, manual)).toEqual([YOUTUBE_MOSS, YOUTUBE_FERN])
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [MOSS_FERN])).toEqual([
+      YOUTUBE_MOSS,
+      YOUTUBE_FERN
+    ])
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS, [MOSS_FERN])).toEqual([TWITCH_MOSS])
+  })
+
+  it('never follows a link onward, stored or automatic', async () => {
+    // Moss Twitch–Fern YouTube stored, Fern YouTube–Fern Twitch automatic, Fern Twitch–Moss
+    // YouTube (second channel) stored, Fern YouTube–Moss YouTube stored nowhere.
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' }),
+      new LinkSource('twitch:tidalfern', 'twitch', { scope: TWITCH_FERN, key: 'tidalfern' }),
+      new LinkSource('youtube:@mossflower2', 'youtube', {
+        scope: YOUTUBE_MOSS_ALT,
+        key: 'mossflowertoo'
+      })
+    )
+    const manual = [MOSS_FERN, emoteLinkOf(keyOf(TWITCH_FERN), keyOf(YOUTUBE_MOSS_ALT))]
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, manual)).toEqual([YOUTUBE_FERN])
+    expect(manager.linkedEmoteScopes(YOUTUBE_FERN, manual)).toEqual([TWITCH_MOSS, TWITCH_FERN])
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS_ALT, manual)).toEqual([TWITCH_FERN])
+  })
+
+  it('links A to B and B to C, never A to C', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' }),
+      new LinkSource('twitch:otherfern', 'twitch', { scope: TWITCH_FERN, key: 'otherfern' })
+    )
+    const manual = [MOSS_FERN, emoteLinkOf(keyOf(YOUTUBE_FERN), keyOf(TWITCH_FERN))]
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, manual)).toEqual([YOUTUBE_FERN])
+    expect(manager.linkedEmoteScopes(TWITCH_FERN, manual)).toEqual([YOUTUBE_FERN])
+  })
+
+  it("leaves each linked column's streamer key as it was", async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' })
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS, [MOSS_FERN])).toEqual([YOUTUBE_FERN])
+    expect(manager.streamerKeyOf('twitch:mossflower')).toBe('mossflower')
+    expect(manager.streamerKeyOf('youtube:@tidalfern')).toBe('tidalfern')
+    expect(manager.list().map((channel) => channel.streamerKey)).toEqual([
+      'mossflower',
+      'tidalfern'
+    ])
+  })
+})
+
+describe('SourceManager.emoteLinkTargets', () => {
+  const sources = (): LinkSource[] => [
+    new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+    new LinkSource('youtube:@mossflower', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' }),
+    new LinkSource('youtube:@tidalfern', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' }),
+    // A second column on the Fern YouTube channel: one target.
+    new LinkSource('youtube:vid00000001', 'youtube', { scope: YOUTUBE_FERN, key: 'tidalfern' }),
+    new LinkSource('youtube:@mossflower2', 'youtube', {
+      scope: YOUTUBE_MOSS_ALT,
+      key: 'mossflowertoo'
+    }),
+    new LinkSource('twitch:tidalfern', 'twitch', { scope: TWITCH_FERN, key: 'tidalfern' }),
+    new LinkSource('youtube:@unresolved', 'youtube', { key: 'unresolved' })
+  ]
+  // Stored: Fern YouTube, the automatic peer too, and a channel with no open column.
+  const manual = [
+    emoteLinkOf(keyOf(TWITCH_MOSS), keyOf(YOUTUBE_FERN)),
+    emoteLinkOf(keyOf(TWITCH_MOSS), keyOf(YOUTUBE_MOSS)),
+    emoteLinkOf(keyOf(TWITCH_MOSS), 'youtube:UCclosedAAAAAAAAAAAAAAAA')
+  ]
+
+  it('offers each open channel on the other platform once, sorted, marked by how it links', async () => {
+    for (const order of permutations([0, 1, 2, 3, 4, 5, 6])) {
+      const fresh = sources()
+      const manager = new SourceManager(() => {})
+      for (const index of order) {
+        const source = fresh[index] as LinkSource
+        await manager.add(source, source.id)
+      }
+      expect(manager.emoteLinkTargets('twitch:mossflower', manual)).toEqual({
+        scope: TWITCH_MOSS,
+        targets: [
+          // Same streamer and also stored: the stored link can still be removed.
+          { scope: YOUTUBE_MOSS, link: 'both' },
+          { scope: YOUTUBE_MOSS_ALT, link: 'none' },
+          { scope: YOUTUBE_FERN, link: 'manual' }
+        ],
+        // The YouTube column whose channel is not found yet.
+        waiting: 1
+      })
+    }
+  })
+
+  it('marks the stored side from either end, and offers nothing with no other platform open', async () => {
+    const manager = new SourceManager(() => {})
+    for (const source of sources()) {
+      await manager.add(source, source.id)
+    }
+    expect(manager.emoteLinkTargets('youtube:vid00000001', manual)).toEqual({
+      scope: YOUTUBE_FERN,
+      targets: [
+        { scope: TWITCH_MOSS, link: 'manual' },
+        { scope: TWITCH_FERN, link: 'automatic' }
+      ],
+      // The unresolved YouTube column is on this column's own platform: nothing waits.
+      waiting: 0
+    })
+    // The stored pair that also matches by streamer, from its YouTube end; automatic-only stays so.
+    expect(manager.emoteLinkTargets('youtube:@mossflower', manual)?.targets).toEqual([
+      { scope: TWITCH_MOSS, link: 'both' },
+      { scope: TWITCH_FERN, link: 'none' }
+    ])
+    expect(manager.emoteLinkTargets('youtube:@mossflower', [])?.targets).toEqual([
+      { scope: TWITCH_MOSS, link: 'automatic' },
+      { scope: TWITCH_FERN, link: 'none' }
+    ])
+    const alone = new SourceManager(() => {})
+    await alone.add(sources()[0] as LinkSource, 'twitch:mossflower')
+    expect(alone.emoteLinkTargets('twitch:mossflower', manual)).toEqual({
+      scope: TWITCH_MOSS,
+      targets: [],
+      waiting: 0
+    })
+  })
+
+  it('answers undefined for an unknown column', async () => {
+    const manager = new SourceManager(() => {})
+    for (const source of sources()) {
+      await manager.add(source, source.id)
+    }
+    expect(manager.emoteLinkTargets('twitch:nobody', manual)).toBeUndefined()
+  })
+
+  it('answers no scope for an unresolved column, with every other-platform column waiting', async () => {
+    const manager = new SourceManager(() => {})
+    for (const source of sources()) {
+      await manager.add(source, source.id)
+    }
+    // Two Twitch columns are open; the four resolved YouTube columns are not counted.
+    expect(manager.emoteLinkTargets('youtube:@unresolved', manual)).toEqual({
+      targets: [],
+      waiting: 2
+    })
+    const alone = new SourceManager(() => {})
+    await alone.add(new LinkSource('youtube:@unresolved', 'youtube', { key: 'unresolved' }), 'x')
+    await alone.add(new LinkSource('youtube:@tidalfern', 'youtube', { key: 'tidalfern' }), 'y')
+    expect(alone.emoteLinkTargets('youtube:@unresolved', manual)).toEqual({
+      targets: [],
+      waiting: 0
+    })
+  })
+
+  it('counts each unresolved column on the other platform, however many share nothing yet', async () => {
+    const manager = new SourceManager(() => {})
+    await manager.add(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      'Moss'
+    )
+    await manager.add(new LinkSource('youtube:@unresolved', 'youtube', { key: 'unresolved' }), 'a')
+    await manager.add(new LinkSource('youtube:vid00000002', 'youtube', { key: 'other' }), 'b')
+    expect(manager.emoteLinkTargets('twitch:mossflower', [])).toEqual({
+      scope: TWITCH_MOSS,
+      targets: [],
+      waiting: 2
+    })
   })
 })
 

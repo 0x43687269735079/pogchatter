@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type RefObject, useCallback, useEffect, useRef, useState } from 'react'
-import type { ChannelEmote, ColumnEmotes, HiddenSevenTvSet } from '@shared/model'
+import type { ChannelEmote, ColumnEmotes, EmoteLink, HiddenSevenTvSet } from '@shared/model'
+import { linkedKeys } from '@shared/emoteLinks'
 import {
   type EmojiCatalog,
   type Suggestion,
@@ -22,8 +23,13 @@ const MIN_MENTION_QUERY = 1
 const MAX_SUGGESTIONS = 10
 /** Stable default, so a caller without chatters doesn't re-create `refresh` every render. */
 const NO_CHATTERS: readonly Chatter[] = []
-/** Stable default, so a caller that passes no hidden sets doesn't re-fetch on every render. */
-const NO_HIDDEN_SETS: readonly HiddenSevenTvSet[] = []
+/** The settings that change which emotes main lists for a column. */
+interface ResolutionInputs {
+  hiddenSevenTvSets: readonly HiddenSevenTvSet[]
+  emoteLinks: readonly EmoteLink[]
+}
+/** Stable default, so a caller that passes no inputs doesn't re-fetch on every render. */
+const NO_RESOLUTION_INPUTS: ResolutionInputs = { hiddenSevenTvSets: [], emoteLinks: [] }
 /** What a column has until its first `getEmotes` answer arrives. */
 const NO_COLUMN_EMOTES: ColumnEmotes = { sources: [], emotes: [] }
 
@@ -74,15 +80,18 @@ export function autocompleteAction(
 }
 
 /**
- * The sources hidden in `channel`, in one string that is the same for the same entries in any
- * order. A column whose channel is not known yet hides nothing.
+ * The sources hidden in `channel` and the channels manually linked with it, in one string that is
+ * the same for the same entries in any order. A column whose channel is not known yet has neither.
  */
-function hiddenSourcesKey(list: readonly HiddenSevenTvSet[], channel: string | undefined): string {
+function resolutionKey(inputs: ResolutionInputs, channel: string | undefined): string {
   if (channel === undefined) {
     return ''
   }
-  const sources = list.filter((entry) => entry.channel === channel).map((entry) => entry.source)
-  return JSON.stringify(sources.toSorted())
+  const sources = inputs.hiddenSevenTvSets
+    .filter((entry) => entry.channel === channel)
+    .map((entry) => entry.source)
+  const linked = linkedKeys(inputs.emoteLinks, channel)
+  return JSON.stringify([sources.toSorted(), linked.toSorted()])
 }
 
 /** What the composer can complete from. */
@@ -124,17 +133,18 @@ function suggestionsAt(
  *   inputRef: The composer element.
  *   setDraft: Writes the controlled draft.
  *   chatters: Recent chatters offered after `@` (see `recentChatters`); empty disables mentions.
- *   hiddenSevenTvSets: The settings' hidden 7TV sets; the column's emotes are fetched again when
- *     the entries for the column's own channel change, since main leaves those sets out of its
- *     answer.
+ *   resolutionInputs: The settings' hidden 7TV sets and manual emote links; the column's emotes
+ *     are fetched again when the hidden entries for the column's own channel, or the links
+ *     holding it, change, since main's answer follows those.
  */
 export function useEmojiInput(
   channelId: string,
   inputRef: RefObject<HTMLInputElement | HTMLTextAreaElement | null>,
   setDraft: (value: string) => void,
   chatters: readonly Chatter[] = NO_CHATTERS,
-  hiddenSevenTvSets: readonly HiddenSevenTvSet[] = NO_HIDDEN_SETS
+  resolutionInputs: ResolutionInputs = NO_RESOLUTION_INPUTS
 ): EmojiInput {
+  const { hiddenSevenTvSets, emoteLinks } = resolutionInputs
   const [catalog, setCatalog] = useState<EmojiCatalog | undefined>(undefined)
   const [columnEmotes, setColumnEmotes] = useState<ColumnEmotes>(NO_COLUMN_EMOTES)
   const [open, setOpen] = useState(false)
@@ -161,7 +171,7 @@ export function useEmojiInput(
 
   // Custom emotes (esp. Twitch native channel emotes) finish loading on the main side a few
   // seconds after a column connects, so re-pull them on demand (mount, picker open, focus, a 7TV
-  // set hidden or shown) rather than only once at mount.
+  // set hidden or shown, a link made or removed) rather than only once at mount.
   const refreshEmotes = useCallback(() => {
     void window.chat
       .getEmotes(channelId)
@@ -180,18 +190,19 @@ export function useEmojiInput(
     refreshEmotes()
   }, [refreshEmotes])
 
-  // Main leaves out only the sets hidden in the column's own channel, so only a change to those
-  // entries changes its answer. A settings patch is sent before this effect runs, so the fetch
-  // reads the saved list.
+  // Main leaves out only the sets hidden in the column's own channel, and adds only the channels
+  // linked with it, so only a change to those entries changes its answer. A settings patch is
+  // sent before this effect runs, so the fetch reads the saved lists.
   const channel = columnEmotes.channel
-  const lastHiddenRef = useRef(hiddenSevenTvSets)
+  const lastInputsRef = useRef<ResolutionInputs>({ hiddenSevenTvSets, emoteLinks })
   useEffect(() => {
-    const previous = hiddenSourcesKey(lastHiddenRef.current, channel)
-    lastHiddenRef.current = hiddenSevenTvSets
-    if (hiddenSourcesKey(hiddenSevenTvSets, channel) !== previous) {
+    const previous = resolutionKey(lastInputsRef.current, channel)
+    const current: ResolutionInputs = { hiddenSevenTvSets, emoteLinks }
+    lastInputsRef.current = current
+    if (resolutionKey(current, channel) !== previous) {
       refreshEmotes()
     }
-  }, [refreshEmotes, hiddenSevenTvSets, channel])
+  }, [refreshEmotes, hiddenSevenTvSets, emoteLinks, channel])
 
   // Restore focus + caret after a programmatic value change (selection/insertion).
   useEffect(() => {

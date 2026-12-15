@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   type AppSettings,
+  MAX_EMOTE_LINKS,
   MAX_FAVOURITES,
   MAX_HIDDEN_SEVENTV_SETS,
   PREBAN_RESTART_NOTE
@@ -71,7 +72,8 @@ const DEFAULTS = {
   chatterStats: true,
   alwaysShowModerationPanel: false,
   favourites: [],
-  hiddenSevenTvSets: []
+  hiddenSevenTvSets: [],
+  emoteLinks: []
 }
 
 // setSettings now answers with a save result (written, or why not) around the settings it holds;
@@ -604,6 +606,117 @@ describe('ConfigStore favourites and hidden sets round trip', () => {
     expect(file.settings.favourites).toEqual(favourites)
     expect(file.settings.hiddenSevenTvSets).toEqual(hiddenSevenTvSets)
     expect(new ConfigStore().settings()).toEqual({ ...DEFAULTS, favourites, hiddenSevenTvSets })
+  })
+})
+
+/** Every ordering of `items`. */
+function permutations<T>(items: T[]): T[][] {
+  if (items.length <= 1) {
+    return [items]
+  }
+  return items.flatMap((item, index) =>
+    permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [
+      item,
+      ...rest
+    ])
+  )
+}
+
+describe('ConfigStore emote links', () => {
+  const MOSS = { a: TWITCH_A, b: YOUTUBE_A }
+  const FERN = { a: TWITCH_B, b: YOUTUBE_Z }
+
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a number', 7],
+    ['a string', `${TWITCH_A}|${YOUTUBE_A}`],
+    ['an object', MOSS]
+  ])('ignores an emoteLinks value that is %s', (_label, value) => {
+    expect(loadedFrom({ emoteLinks: value }).emoteLinks).toEqual([])
+    const store = new ConfigStore()
+    store.setSettings({ emoteLinks: [MOSS] })
+    expect(store.setSettings({ emoteLinks: value } as never).settings.emoteLinks).toEqual([MOSS])
+  })
+
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a number', 7],
+    ['a string', `${TWITCH_A}|${YOUTUBE_A}`],
+    ['a nested array', [MOSS]],
+    ['a login-shaped key', { a: 'twitch:somestreamer', b: YOUTUBE_A }],
+    ['a handle-shaped key', { a: TWITCH_A, b: 'youtube:@somestreamer' }],
+    ['a YouTube id on Twitch', { a: 'twitch:UCaBcDeFgHiJkLmNoPqRsTuV', b: YOUTUBE_A }],
+    ['an unknown platform', { a: 'kick:123456789', b: YOUTUBE_A }],
+    ['a key with no colon', { a: 'twitch123456789', b: YOUTUBE_A }],
+    ['one key twice', { a: TWITCH_A, b: TWITCH_A }],
+    ['two Twitch channels', { a: TWITCH_A, b: TWITCH_B }],
+    ['two YouTube channels', { a: YOUTUBE_Z, b: YOUTUBE_A }],
+    ['a missing side', { a: TWITCH_A }],
+    ['a non-string side', { a: TWITCH_A, b: 123_456_789 }]
+  ])('drops a link that is %s and keeps the valid ones', (_label, bad) => {
+    const list = [MOSS, bad, FERN]
+    expect(loadedFrom({ emoteLinks: list }).emoteLinks).toEqual([MOSS, FERN])
+    expect(savedFrom({ emoteLinks: list }).emoteLinks).toEqual([MOSS, FERN])
+  })
+
+  it('stores a reversed pair in key order, once beside its duplicate', () => {
+    const list = [{ a: YOUTUBE_A, b: TWITCH_A }, MOSS, { b: TWITCH_A, a: YOUTUBE_A }]
+    for (const links of [loadedFrom({ emoteLinks: list }), savedFrom({ emoteLinks: list })].map(
+      (settings) => settings.emoteLinks
+    )) {
+      expect(links).toEqual([MOSS])
+      expect(Object.keys(links[0] ?? {})).toEqual(['a', 'b'])
+    }
+  })
+
+  it('rebuilds a link with __proto__ keys from its known fields only', () => {
+    const list = JSON.parse(
+      `[{"__proto__": {"a": "${TWITCH_A}", "b": "${YOUTUBE_A}"}},` +
+        ` {"a": "${TWITCH_A}", "b": "${YOUTUBE_A}", "__proto__": {"x": 1}, "extra": 1}]`
+    ) as unknown[]
+    for (const links of [loadedFrom({ emoteLinks: list }), savedFrom({ emoteLinks: list })].map(
+      (settings) => settings.emoteLinks
+    )) {
+      expect(links).toEqual([MOSS])
+      expect(Object.getPrototypeOf(links[0])).toBe(Object.prototype)
+      expect(Object.keys(links[0] ?? {})).toEqual(['a', 'b'])
+    }
+  })
+
+  it('stores the same list, sorted by a then b in code-unit order, whatever the input order', () => {
+    const list = [
+      { a: YOUTUBE_A, b: TWITCH_B },
+      MOSS,
+      { a: TWITCH_A, b: YOUTUBE_Z },
+      { a: YOUTUBE_A, b: TWITCH_A },
+      FERN
+    ]
+    const expected = [{ a: TWITCH_A, b: YOUTUBE_Z }, MOSS, FERN, { a: TWITCH_B, b: YOUTUBE_A }]
+    for (const order of permutations(list)) {
+      expect(savedFrom({ emoteLinks: order }).emoteLinks).toEqual(expected)
+    }
+    expect(loadedFrom({ emoteLinks: list }).emoteLinks).toEqual(expected)
+  })
+
+  it(`keeps the first ${MAX_EMOTE_LINKS} of the sorted order, after dropping repeats`, () => {
+    // Ids of one length, so code-unit order is numeric order.
+    const distinct = Array.from({ length: MAX_EMOTE_LINKS + 20 }, (_, index) => ({
+      a: `twitch:${10_000 + index}`,
+      b: YOUTUBE_A
+    }))
+    const list = distinct.toReversed().flatMap((link) => [link, { a: link.b, b: link.a }])
+    const expected = distinct.slice(0, MAX_EMOTE_LINKS)
+    expect(loadedFrom({ emoteLinks: list }).emoteLinks).toEqual(expected)
+    expect(savedFrom({ emoteLinks: list }).emoteLinks).toEqual(expected)
+  })
+
+  it('saves valid links and reads them back unchanged, from memory and from the file', () => {
+    const emoteLinks = [{ a: TWITCH_A, b: YOUTUBE_Z }, MOSS, FERN]
+    const result = new ConfigStore().setSettings({ emoteLinks })
+    expect(result).toEqual({ ok: true, settings: { ...DEFAULTS, emoteLinks } })
+    const file = JSON.parse(readFileSync(CONFIG, 'utf8')) as { settings: AppSettings }
+    expect(file.settings.emoteLinks).toEqual(emoteLinks)
+    expect(new ConfigStore().settings()).toEqual({ ...DEFAULTS, emoteLinks })
   })
 })
 

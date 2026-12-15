@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ColumnEmotes, HiddenSevenTvSet } from '@shared/model'
+import type { ColumnEmotes, EmoteLink, HiddenSevenTvSet } from '@shared/model'
 
 import { hookRuntime as runtime } from '@renderer/__fixtures__/hookRuntime'
 
@@ -67,12 +67,23 @@ describe('useEmojiInput emote fetch', () => {
 
   const getEmotes = vi.fn<(channelId: string) => Promise<ColumnEmotes>>()
 
-  /** Render the hook as a column does, or as a caller that knows no hidden sets (the thread). */
-  function render(hidden?: readonly HiddenSevenTvSet[]): ReturnType<typeof useEmojiInput> {
+  const NO_LINKS: EmoteLink[] = []
+
+  /**
+   * Render the hook as a column does, handing over a new inputs object each time as a column's
+   * render does, or as a caller that knows no hidden sets or links (the thread).
+   */
+  function render(
+    hidden?: readonly HiddenSevenTvSet[],
+    links: readonly EmoteLink[] = NO_LINKS
+  ): ReturnType<typeof useEmojiInput> {
     return runtime.render(() =>
       hidden === undefined
         ? useEmojiInput(COLUMN, inputRef, setDraft)
-        : useEmojiInput(COLUMN, inputRef, setDraft, undefined, hidden)
+        : useEmojiInput(COLUMN, inputRef, setDraft, undefined, {
+            hiddenSevenTvSets: hidden,
+            emoteLinks: links
+          })
     )
   }
 
@@ -149,6 +160,48 @@ describe('useEmojiInput emote fetch', () => {
     // The same entries in another order are still no change.
     render([HIDE_OWN, ...elsewhere])
     expect(getEmotes).toHaveBeenCalledTimes(2)
+  })
+
+  it('fetches again when a link holding its own channel is made or removed', async () => {
+    const VODS = 'youtube:UCmossflowerVods00000000'
+    const none: HiddenSevenTvSet[] = []
+    render(none, [])
+    await settle()
+    expect(getEmotes).toHaveBeenCalledTimes(1)
+
+    const linked: EmoteLink[] = [{ a: MOSS, b: VODS }]
+    render(none, linked)
+    expect(getEmotes).toHaveBeenCalledTimes(2)
+    await settle()
+    // A new list holding the same link is no change.
+    render(none, [...linked])
+    expect(getEmotes).toHaveBeenCalledTimes(2)
+
+    // Linked with another channel instead: as many links, but a different one.
+    const CLIPS = 'youtube:UCmossflowerClips0000000'
+    render(none, [{ a: MOSS, b: CLIPS }])
+    expect(getEmotes).toHaveBeenCalledTimes(3)
+
+    render(none, [])
+    expect(getEmotes).toHaveBeenCalledTimes(4)
+  })
+
+  it('does not fetch again for a link or a hide that leaves its own channel out', async () => {
+    const FERN = 'twitch:41000002'
+    const FERN_YT = 'youtube:UCfernglenArchive0000000'
+    const VODS = 'youtube:UCmossflowerVods00000000'
+    const own: EmoteLink = { a: MOSS, b: VODS }
+    render([], [own])
+    await settle()
+    expect(getEmotes).toHaveBeenCalledTimes(1)
+
+    // Another channel's link, made and removed, and another channel's hide.
+    const elsewhere: EmoteLink = { a: FERN, b: FERN_YT }
+    render([], [own, elsewhere])
+    render([], [elsewhere, own])
+    render([{ channel: FERN, source: FERN }], [own])
+    render([], [own])
+    expect(getEmotes).toHaveBeenCalledTimes(1)
   })
 
   it('fetches once for a caller that passes no hidden sets, however often it renders', async () => {

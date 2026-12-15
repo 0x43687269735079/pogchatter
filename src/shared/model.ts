@@ -794,6 +794,53 @@ export interface AppSettings {
    * one per pair, at most {@link MAX_HIDDEN_SEVENTV_SETS}.
    */
   hiddenSevenTvSets: HiddenSevenTvSet[]
+  /**
+   * Channels the user has linked so each shares the other's emotes, beside the automatic links.
+   * Sorted by `a` then `b`; one per pair, at most {@link MAX_EMOTE_LINKS}. Never groups donations.
+   */
+  emoteLinks: EmoteLink[]
+}
+
+/**
+ * Two channels whose columns share each other's emotes, linked by the user: the scope keys
+ * (`twitch:<user id>`, `youtube:<channel id>`) of one Twitch and one YouTube account, with `a < b`
+ * in code-unit order. Not transitive: A–B and B–C link A to B and B to C, never A to C.
+ */
+export interface EmoteLink {
+  a: string
+  b: string
+}
+
+/** A channel a column's emotes can be linked with, as the column's tab menu offers it. */
+export interface EmoteLinkTarget {
+  /** The channel's scope key. */
+  scope: string
+  /**
+   * Who the channel belongs to, with its platform, e.g. "<name> (YouTube)". When another target in
+   * the same answer would have the same label, also the login or handle its column was opened by,
+   * else its channel id: "<name> (YouTube, @handle)".
+   */
+  label: string
+  /**
+   * How it is linked to the column's channel: by a stored link (`manual`), by streamer name
+   * (`automatic`), by both (`both`, whose stored link can be removed while the name match stays),
+   * or not at all.
+   */
+  link: 'none' | 'manual' | 'automatic' | 'both'
+}
+
+/** What a column can link its emotes with. */
+export interface EmoteLinkMenu {
+  /** The column's scope key; absent while the column's scope is unresolved. */
+  scope?: string
+  /** One per open channel on the other platform, sorted by scope key; empty without `scope`. */
+  targets: EmoteLinkTarget[]
+  /**
+   * How many open columns on the other platform `targets` cannot offer yet: those whose own scope
+   * is unresolved, or every one of them while this column's scope is. Zero when the other platform
+   * has no open column.
+   */
+  waiting: number
 }
 
 /**
@@ -827,6 +874,8 @@ export const DEFAULT_BUFFER_SIZE = 500
 /** Ceilings on {@link AppSettings.favourites} and {@link AppSettings.hiddenSevenTvSets}. */
 export const MAX_FAVOURITES = 200
 export const MAX_HIDDEN_SEVENTV_SETS = 500
+/** Ceiling on {@link AppSettings.emoteLinks}. */
+export const MAX_EMOTE_LINKS = 100
 /**
  * The capacity of main's replay ring ({@link ../main/EventBacklog | EventBacklog}) until the
  * settings have loaded; twice this is the floor of the renderer's seen-id dedup window (see
@@ -881,7 +930,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   chatterStats: true,
   alwaysShowModerationPanel: false,
   favourites: [],
-  hiddenSevenTvSets: []
+  hiddenSevenTvSets: [],
+  emoteLinks: []
 }
 
 /**
@@ -1081,6 +1131,8 @@ export interface ChatApi {
   runHeldAction(channelId: string, token: string): Promise<SendResult>
   /** A column's emotes, tagged with their sources, for input autocomplete and the picker. */
   getEmotes(channelId: string): Promise<ColumnEmotes>
+  /** The channels a column's emotes can be linked with, read when its tab menu opens. */
+  getEmoteLinkMenu(columnId: string): Promise<EmoteLinkMenu>
   /** Reload emotes from every source (7TV/BTTV/FFZ, Twitch, YouTube) — the manual "refresh emotes". */
   refreshEmotes(): Promise<void>
   /** A Super Chat's reply thread (the donation first, then its replies) for the reply-thread view. */

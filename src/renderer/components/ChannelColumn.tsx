@@ -10,6 +10,7 @@ import {
 import type {
   ChannelInfo,
   ChatMessage,
+  EmoteLink,
   EmoteProviderSettings,
   Favourite,
   HeldActionHandler,
@@ -82,6 +83,8 @@ interface ChannelColumnProps {
   onJumpHandled: (seq: number) => void
   /** The settings' hidden 7TV sets, for every channel; its identity changes only when they do. */
   hiddenSevenTvSets: readonly HiddenSevenTvSet[]
+  /** The settings' manual emote links, for every channel; its identity changes only when they do. */
+  emoteLinks: readonly EmoteLink[]
   /** Hide a source's 7TV set in a channel, or show it again, through the settings. */
   onToggleHiddenSevenTvSet: (entries: readonly HiddenSevenTvSet[]) => void
   /** The settings' favourites, shared by every column's picker. */
@@ -126,6 +129,7 @@ export function ChannelColumn({
   jumpTo,
   onJumpHandled,
   hiddenSevenTvSets,
+  emoteLinks,
   onToggleHiddenSevenTvSet,
   favourites,
   onToggleFavourite,
@@ -148,7 +152,10 @@ export function ChannelColumn({
   const [flashing, setFlashing] = useState(false)
   // Who can be @-mentioned: everyone seen chatting in this column's buffer, newest first.
   const chatters = useMemo(() => recentChatters(messages), [messages])
-  const emoji = useEmojiInput(channel.id, inputRef, setDraft, chatters, hiddenSevenTvSets)
+  const emoji = useEmojiInput(channel.id, inputRef, setDraft, chatters, {
+    hiddenSevenTvSets,
+    emoteLinks
+  })
 
   // On a YouTube channel/handle column (not a single video), offer one-click "add all of this
   // creator's live + waiting-room streams". The target is the id's suffix (@handle, UC… channel

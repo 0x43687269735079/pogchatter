@@ -10,6 +10,8 @@ import { wrapIndex } from '@renderer/listNav'
 import { clampMenuPosition } from '@renderer/overlayPosition'
 
 export interface TabContextMenuItem {
+  /** Tells apart items that share a label; the label stands in when absent. */
+  id?: string | undefined
   label: string
   disabled?: boolean | undefined
   /** Shown as the item's title (tooltip) — e.g. why it's disabled. */
@@ -28,8 +30,7 @@ interface TabContextMenuProps {
  * clamped fully on screen and closed by a backdrop click, a second right-click, or Escape.
  *
  * Shares its shell with `MessageContextMenu` (backdrop, clamped positioning, focus trap, arrow-key
- * navigation) but its item list is given directly rather than fetched, since there's only ever one
- * item today.
+ * navigation) but its item list is given directly by the caller rather than fetched by the menu.
  */
 export function TabContextMenu({ anchor, items, onClose }: TabContextMenuProps): ReactElement {
   const menuRef = useRef<HTMLDivElement>(null)
@@ -114,7 +115,7 @@ export function TabContextMenu({ anchor, items, onClose }: TabContextMenuProps):
       >
         {items.map((item) => (
           <button
-            key={item.label}
+            key={item.id ?? item.label}
             type="button"
             disabled={item.disabled}
             title={item.hint}

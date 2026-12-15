@@ -1080,7 +1080,7 @@ void app
     rateTimer.unref()
 
     const emotes = new EmoteEngine(undefined, () => config.settings().emoteProviders, undefined, {
-      linkedScopes: (scope) => sourceManager.linkedEmoteScopes(scope),
+      linkedScopes: (scope) => sourceManager.linkedEmoteScopes(scope, config.settings().emoteLinks),
       hiddenSevenTvSets: () => config.settings().hiddenSevenTvSets
     })
     emoteEngine = emotes

@@ -4,6 +4,8 @@ import type {
   ChatEvent,
   ChatMessage,
   ClearTarget,
+  EmoteLink,
+  EmoteLinkTarget,
   Platform,
   SendReply,
   SourceStatus,
@@ -11,6 +13,7 @@ import type {
   UserProfile
 } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
+import { linkedKeys } from '@shared/emoteLinks'
 import { legacyStreamerKey } from '@shared/streamerKey'
 import type {
   ChatSource,
@@ -38,6 +41,14 @@ function compareCodeUnits(a: string, b: string): number {
     return 0
   }
   return a < b ? -1 : 1
+}
+
+/** How a channel is linked to another: by streamer name, by a stored link, both, or neither. */
+function linkKind(automatic: boolean, stored: boolean): EmoteLinkTarget['link'] {
+  if (automatic) {
+    return stored ? 'both' : 'automatic'
+  }
+  return stored ? 'manual' : 'none'
 }
 
 /**
@@ -337,19 +348,88 @@ export class SourceManager {
   }
 
   /**
-   * The emote scopes of the other open columns of the streamer(s) on `scope`.
+   * The emote scopes of the other open columns of the streamer(s) on `scope`, and of the open
+   * channels the user has linked with it.
    *
    * Args:
    *   scope: The scope whose links to find.
+   *   manual: The links the user has stored, read from the settings for each call.
    *
    * Returns:
    *   The scopes of every registered source on another platform whose streamer key equals the key
-   *   of a source on `scope`, without duplicates, sorted by `platform:channelId` in code-unit
-   *   order. Within one platform the scope already names the account, and the lossy name key
-   *   cannot tell two accounts apart, so same-platform scopes never link. An empty key links
-   *   nothing; a source with no scope yet is skipped.
+   *   of a source on `scope`, plus the other side of each link in `manual` that holds `scope`
+   *   while a registered source is on that side; without duplicates, sorted by
+   *   `platform:channelId` in code-unit order. Within one platform the scope already names the
+   *   account, and the lossy name key cannot tell two accounts apart, so same-platform scopes
+   *   never link. An empty key links nothing; a source with no scope yet is skipped. Links are not
+   *   transitive: a scope linked to `scope` brings none of its own links.
    */
-  linkedEmoteScopes(scope: EmoteScope): EmoteScope[] {
+  linkedEmoteScopes(scope: EmoteScope, manual: readonly EmoteLink[] = []): EmoteScope[] {
+    const linked = this.#automaticPeers(scope)
+    const registered = this.#otherPlatformScopes(scope.platform)
+    for (const key of linkedKeys(manual, scopeKey(scope))) {
+      const other = registered.get(key)
+      if (other !== undefined) {
+        linked.set(key, other)
+      }
+    }
+    return [...linked.entries()]
+      .sort(([a], [b]) => compareCodeUnits(a, b))
+      .map(([, linkedScope]) => linkedScope)
+  }
+
+  /**
+   * What a column's emotes can be linked with, for its tab menu.
+   *
+   * Args:
+   *   sourceId: The column.
+   *   manual: The links the user has stored.
+   *
+   * Returns:
+   *   The column's scope and one target per scope on the other platform with a registered source,
+   *   sorted by `platform:channelId` in code-unit order: `automatic` when
+   *   {@link linkedEmoteScopes} links it without `manual`, `manual` when a stored link pairs it
+   *   with the column's scope, `both` when both hold, else `none`. `waiting` counts the registered
+   *   sources on the other platform with no scope yet. A column with no scope yet gets no scope,
+   *   no targets, and every registered source on the other platform in `waiting`. Undefined for an
+   *   unknown source.
+   */
+  emoteLinkTargets(
+    sourceId: string,
+    manual: readonly EmoteLink[]
+  ):
+    | {
+        scope?: EmoteScope
+        targets: Array<{ scope: EmoteScope; link: EmoteLinkTarget['link'] }>
+        waiting: number
+      }
+    | undefined {
+    const source = this.#sources.get(sourceId)
+    if (source === undefined) {
+      return undefined
+    }
+    const others = [...this.#sources.values()].filter((other) => other.platform !== source.platform)
+    const scope = source.emoteScope?.()
+    if (scope === undefined) {
+      return { targets: [], waiting: others.length }
+    }
+    const waiting = others.filter((other) => other.emoteScope?.() === undefined).length
+    const automatic = this.#automaticPeers(scope)
+    const stored = new Set(linkedKeys(manual, scopeKey(scope)))
+    const targets = [...this.#otherPlatformScopes(scope.platform).entries()]
+      .sort(([a], [b]) => compareCodeUnits(a, b))
+      .map(([key, target]) => ({
+        scope: target,
+        link: linkKind(automatic.has(key), stored.has(key))
+      }))
+    return { scope: { ...scope }, targets, waiting }
+  }
+
+  /**
+   * The scopes on another platform than `scope`'s whose registered sources share a non-empty
+   * streamer key with a source on `scope`, by `platform:channelId`.
+   */
+  #automaticPeers(scope: EmoteScope): Map<string, EmoteScope> {
     const ownKey = scopeKey(scope)
     const keys = new Set<string>()
     for (const source of this.#sources.values()) {
@@ -371,9 +451,19 @@ export class SourceManager {
         linked.set(scopeKey(sourceScope), { ...sourceScope })
       }
     }
-    return [...linked.entries()]
-      .sort(([a], [b]) => compareCodeUnits(a, b))
-      .map(([, linkedScope]) => linkedScope)
+    return linked
+  }
+
+  /** The scopes of the registered sources on another platform than `platform`, by key. */
+  #otherPlatformScopes(platform: Platform): Map<string, EmoteScope> {
+    const scopes = new Map<string, EmoteScope>()
+    for (const source of this.#sources.values()) {
+      const sourceScope = source.emoteScope?.()
+      if (sourceScope !== undefined && sourceScope.platform !== platform) {
+        scopes.set(scopeKey(sourceScope), { ...sourceScope })
+      }
+    }
+    return scopes
   }
 
   /**
@@ -387,13 +477,7 @@ export class SourceManager {
    *   creator name, else the first one's label; undefined when no source is on `scope`.
    */
   emoteSourceName(scope: EmoteScope): string | undefined {
-    const key = scopeKey(scope)
-    const onScope = [...this.#sources.values()]
-      .filter((source) => {
-        const sourceScope = source.emoteScope?.()
-        return sourceScope !== undefined && scopeKey(sourceScope) === key
-      })
-      .sort((a, b) => compareCodeUnits(a.id, b.id))
+    const onScope = this.#sourcesOn(scope)
     const first = onScope[0]
     if (first === undefined) {
       return undefined
@@ -405,6 +489,41 @@ export class SourceManager {
       }
     }
     return this.#labels.get(first.id)
+  }
+
+  /**
+   * The account name a user typed to open `scope`, to tell apart channels that share a name.
+   *
+   * Args:
+   *   scope: The scope to find a handle for.
+   *
+   * Returns:
+   *   Among the sources on `scope`, ordered by source id in code-unit order, the first Twitch
+   *   login (`twitch:<login>`) or YouTube handle (`youtube:@<handle>`, kept with its `@`) in a
+   *   source id; undefined when no source on `scope` was opened by one (a YouTube stream or
+   *   channel id).
+   */
+  emoteSourceHandle(scope: EmoteScope): string | undefined {
+    for (const source of this.#sourcesOn(scope)) {
+      if (source.id.startsWith('twitch:')) {
+        return source.id.slice('twitch:'.length)
+      }
+      if (source.id.startsWith('youtube:@')) {
+        return source.id.slice('youtube:'.length)
+      }
+    }
+    return undefined
+  }
+
+  /** The registered sources on `scope`, ordered by source id in code-unit order. */
+  #sourcesOn(scope: EmoteScope): ChatSource[] {
+    const key = scopeKey(scope)
+    return [...this.#sources.values()]
+      .filter((source) => {
+        const sourceScope = source.emoteScope?.()
+        return sourceScope !== undefined && scopeKey(sourceScope) === key
+      })
+      .sort((a, b) => compareCodeUnits(a.id, b.id))
   }
 
   /** A registered source's cross-platform streamer key, or undefined if it isn't registered. */

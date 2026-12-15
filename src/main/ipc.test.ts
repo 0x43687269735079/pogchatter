@@ -5,11 +5,15 @@ import type {
   AppSettings,
   ChatEvent,
   ColumnEmotes,
+  EmoteLinkMenu,
   HiddenSevenTvSet,
+  Platform,
   SettingsSaveResult
 } from '@shared/model'
 import type { EventsSocket } from '@main/emotes/SevenTvEvents'
 import type { ChannelService } from '@main/ipc'
+import { SourceManager } from '@main/SourceManager'
+import { BaseChatSource } from '@main/sources/ChatSource'
 import { groupEmoteSets } from '@renderer/emoji'
 import { toggleHiddenSet } from '@renderer/favourites'
 
@@ -776,6 +780,304 @@ describe('chat:getEmotes', () => {
       expect(codes(answer)).toContain('mossWAVE')
       expect(wired.rows(MOSS_COLUMN)).toEqual(['hi <mossWAVE>'])
     })
+  })
+})
+
+/** A column whose emote scope, streamer key and creator name a test sets directly. */
+class ScopedSource extends BaseChatSource {
+  constructor(
+    readonly id: string,
+    readonly platform: Platform,
+    readonly options: { scope?: EmoteScope; key: string; creatorName?: string }
+  ) {
+    super()
+  }
+
+  emoteScope(): EmoteScope | undefined {
+    return this.options.scope
+  }
+
+  streamerKey(): string {
+    return this.options.key
+  }
+
+  creator(): { channelId: string; name: string } | undefined {
+    const { scope, creatorName } = this.options
+    return scope === undefined || creatorName === undefined
+      ? undefined
+      : { channelId: scope.channelId, name: creatorName }
+  }
+
+  async connect(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+  async send(): Promise<void> {}
+}
+
+// The settings handler, the link menu, `chat:getEmotes` and the buffered re-tokenize on one real
+// store, one real SourceManager and one real engine, wired as the app wires them. Moss and Fern are
+// different streamers, so nothing links them until the user does.
+describe('emote links', () => {
+  const WINDOW_MS = 250
+  const MOSS_COLUMN = 'twitch:mossflower'
+  const FERN_COLUMN = 'youtube:@tidalfern'
+  const UNRESOLVED_COLUMN = 'youtube:vid00000001'
+  const TWITCH_MOSS: EmoteScope = { platform: 'twitch', channelId: '41000001' }
+  const YOUTUBE_FERN: EmoteScope = { platform: 'youtube', channelId: 'UCtidalfernAAAAAAAAAAAAA' }
+  const MOSS = `twitch:${TWITCH_MOSS.channelId}`
+  const FERN = `youtube:${YOUTUBE_FERN.channelId}`
+  const LINK = { a: MOSS, b: FERN }
+  const FERN_JAM = `jam_${YOUTUBE_FERN.channelId}`
+  const engines: Array<InstanceType<typeof EmoteEngine>> = []
+
+  /** Wires the Moss, Fern and unresolved columns, plus `extra` columns a test opens beside them. */
+  async function wire(store: InstanceType<typeof ConfigStore>, extra: ScopedSource[] = []) {
+    const manager = new SourceManager(() => {})
+    const sources = [
+      new ScopedSource(MOSS_COLUMN, 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new ScopedSource(FERN_COLUMN, 'youtube', {
+        scope: YOUTUBE_FERN,
+        key: 'tidalfern',
+        creatorName: 'Tidal Fern'
+      }),
+      new ScopedSource(UNRESOLVED_COLUMN, 'youtube', { key: 'mossflower' }),
+      ...extra
+    ]
+    for (const source of sources) {
+      await manager.add(source, source.id)
+    }
+    const engine = new EmoteEngine(undefined, undefined, undefined, {
+      linkedScopes: (scope) => manager.linkedEmoteScopes(scope, store.settings().emoteLinks),
+      hiddenSevenTvSets: () => store.settings().hiddenSevenTvSets
+    })
+    engines.push(engine)
+    for (const scope of [TWITCH_MOSS, YOUTUBE_FERN]) {
+      engine.ensureChannel(scope.platform, scope.channelId)
+      await engine.whenChannelLoaded(scope)
+    }
+    const backlog = new EventBacklog()
+    const pushed: ChatEvent[] = []
+    engine.onIndexChanged((changed) => {
+      retokenizeColumns(changed, {
+        columns: () =>
+          sources.map((source) => ({
+            id: source.id,
+            platform: source.platform,
+            scope: manager.emoteScope(source.id)
+          })),
+        engine,
+        backlog,
+        push: (event) => {
+          pushed.push(event)
+        }
+      })
+    })
+    handlers.clear()
+    registerIpc({
+      ...hooks(),
+      manager,
+      rendererUrl: RENDERER,
+      appFilePath: '/nonexistent/index.html',
+      sendDebug: false,
+      getConfigStore: () => store,
+      getAuthStore: () => ({ refreshPersistence: vi.fn() }),
+      getEmoteEngine: () => engine
+    } as unknown as IpcDeps)
+    return {
+      engine,
+      pushed,
+      /** A chat line arriving in the Moss column: tokenized as it stands, then buffered. */
+      say: (id: string, text: string): void => {
+        backlog.record({
+          kind: 'message',
+          channelId: MOSS_COLUMN,
+          message: {
+            id,
+            platform: 'twitch',
+            channelId: MOSS_COLUMN,
+            timestamp: 1_700_000_000_000,
+            author: {
+              id: 'u-42',
+              name: 'mossflower',
+              displayName: 'Mossflower',
+              badges: [],
+              roles: { broadcaster: false, moderator: false }
+            },
+            fragments: engine.tokenize([{ type: 'text', text }], 'twitch', TWITCH_MOSS.channelId)
+          }
+        })
+      },
+      /** The Moss column's buffered rows as a reader sees them: each emote as `<code>`. */
+      rows: (): string[] =>
+        backlog
+          .messagesFor(MOSS_COLUMN)
+          .map((row) =>
+            row.fragments.map((f) => (f.type === 'emote' ? `<${f.code}>` : f.text)).join('')
+          )
+    }
+  }
+
+  function invoke(channel: string, arg: unknown): unknown {
+    const handler = handlers.get(channel)
+    if (handler === undefined) {
+      throw new Error(`${channel} was not registered`)
+    }
+    return handler({ senderFrame: { url: `${RENDERER}/` } }, arg)
+  }
+
+  function sourceKeys(columnId: string): string[] {
+    return (invoke('chat:getEmotes', columnId) as ColumnEmotes).sources.map((source) => source.key)
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    for (const engine of engines.splice(0)) {
+      engine.dispose()
+    }
+    vi.useRealTimers()
+  })
+
+  it("renders a linked channel's emotes in the buffered rows after linking, and text after unlinking", async () => {
+    const store = new ConfigStore()
+    const wired = await wire(store)
+    const changed = vi.spyOn(wired.engine, 'resolutionInputsChanged')
+    wired.say('moss-1', `hi ${FERN_JAM}`)
+    expect(wired.rows()).toEqual([`hi ${FERN_JAM}`])
+    expect(sourceKeys(MOSS_COLUMN)).toEqual([MOSS, 'global'])
+
+    // Stored reversed: the store orders the pair.
+    expect(invoke('chat:setSettings', { emoteLinks: [{ a: FERN, b: MOSS }] })).toMatchObject({
+      ok: true,
+      settings: { emoteLinks: [LINK] }
+    })
+    expect(changed).toHaveBeenCalledOnce()
+    vi.advanceTimersByTime(WINDOW_MS)
+
+    expect(wired.rows()).toEqual([`hi <${FERN_JAM}>`])
+    expect(wired.pushed).toMatchObject([{ kind: 'fragments', channelId: MOSS_COLUMN }])
+    expect(sourceKeys(MOSS_COLUMN)).toEqual([MOSS, FERN, 'global'])
+    expect(sourceKeys(FERN_COLUMN)).toEqual([FERN, MOSS, 'global'])
+
+    wired.pushed.length = 0
+    invoke('chat:setSettings', { emoteLinks: [] })
+    expect(changed).toHaveBeenCalledTimes(2)
+    vi.advanceTimersByTime(WINDOW_MS)
+
+    expect(wired.rows()).toEqual([`hi ${FERN_JAM}`])
+    expect(wired.pushed).toMatchObject([{ kind: 'fragments', channelId: MOSS_COLUMN }])
+    expect(sourceKeys(MOSS_COLUMN)).toEqual([MOSS, 'global'])
+  })
+
+  it('links nothing, and re-renders nothing, when the link could not be saved', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const store = new ConfigStore()
+    const wired = await wire(store)
+    const changed = vi.spyOn(wired.engine, 'resolutionInputsChanged')
+    wired.say('moss-1', `hi ${FERN_JAM}`)
+    mkdirSync(TEMP)
+
+    expect(invoke('chat:setSettings', { emoteLinks: [LINK] })).toMatchObject({
+      ok: false,
+      settings: { emoteLinks: [] }
+    })
+
+    expect(changed).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(WINDOW_MS)
+    expect(wired.pushed).toEqual([])
+    expect(wired.rows()).toEqual([`hi ${FERN_JAM}`])
+    expect(sourceKeys(MOSS_COLUMN)).toEqual([MOSS, 'global'])
+    expect(invoke('chat:getEmoteLinkMenu', MOSS_COLUMN)).toMatchObject({
+      targets: [{ scope: FERN, link: 'none' }]
+    })
+  })
+
+  it("offers the other platform's open channels, labelled, marked by the stored links", async () => {
+    const store = new ConfigStore()
+    await wire(store)
+    // The unresolved YouTube column waits on the Twitch side; nothing waits on the YouTube side.
+    expect(invoke('chat:getEmoteLinkMenu', MOSS_COLUMN)).toEqual({
+      scope: MOSS,
+      targets: [{ scope: FERN, label: 'Tidal Fern (YouTube)', link: 'none' }],
+      waiting: 1
+    })
+
+    store.setSettings({ emoteLinks: [LINK] })
+
+    expect(invoke('chat:getEmoteLinkMenu', MOSS_COLUMN)).toEqual({
+      scope: MOSS,
+      targets: [{ scope: FERN, label: 'Tidal Fern (YouTube)', link: 'manual' }],
+      waiting: 1
+    })
+    expect(invoke('chat:getEmoteLinkMenu', FERN_COLUMN)).toEqual({
+      scope: FERN,
+      targets: [{ scope: MOSS, label: `${MOSS_COLUMN} (Twitch)`, link: 'manual' }],
+      waiting: 0
+    })
+  })
+
+  it.each<[string, unknown, number]>([
+    ['an id that is not a string', 42, 0],
+    ['an unknown column', 'twitch:nobody', 0],
+    // Its Twitch column waits for this column's own channel.
+    ['a column whose scope is unresolved', UNRESOLVED_COLUMN, 1]
+  ])('answers no scope for %s, and saves nothing', async (_label, columnId, waiting) => {
+    const store = new ConfigStore()
+    store.setSettings({ emoteLinks: [LINK] })
+    const wired = await wire(store)
+    const changed = vi.spyOn(wired.engine, 'resolutionInputsChanged')
+    const save = vi.spyOn(store, 'setSettings')
+
+    expect(invoke('chat:getEmoteLinkMenu', columnId)).toEqual({ targets: [], waiting })
+    expect(save).not.toHaveBeenCalled()
+    expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('tells apart channels whose labels collide, and leaves the others as they are', async () => {
+    const clips: EmoteScope = { platform: 'youtube', channelId: 'UCmossclipsAAAAAAAAAAAAA' }
+    const vods: EmoteScope = { platform: 'youtube', channelId: 'UCmossvodsAAAAAAAAAAAAAA' }
+    const otherMoss: EmoteScope = { platform: 'twitch', channelId: '41000009' }
+    await wire(new ConfigStore(), [
+      // A handle column, and a stream column with no handle: both creators are named "Moss".
+      new ScopedSource('youtube:@mossclips', 'youtube', {
+        scope: clips,
+        key: 'mossclips',
+        creatorName: 'Moss'
+      }),
+      new ScopedSource('youtube:vid00000002', 'youtube', {
+        scope: vods,
+        key: 'mossvods',
+        creatorName: 'Moss'
+      }),
+      // A second Twitch channel named like the first.
+      new ScopedSource('twitch:mossflowertwo', 'twitch', {
+        scope: otherMoss,
+        key: 'mossflowertwo',
+        creatorName: MOSS_COLUMN
+      })
+    ])
+
+    expect((invoke('chat:getEmoteLinkMenu', MOSS_COLUMN) as EmoteLinkMenu).targets).toEqual([
+      {
+        scope: `youtube:${clips.channelId}`,
+        label: 'Moss (YouTube, @mossclips)',
+        link: 'none'
+      },
+      {
+        scope: `youtube:${vods.channelId}`,
+        label: `Moss (YouTube, ${vods.channelId})`,
+        link: 'none'
+      },
+      { scope: FERN, label: 'Tidal Fern (YouTube)', link: 'none' }
+    ])
+    expect((invoke('chat:getEmoteLinkMenu', FERN_COLUMN) as EmoteLinkMenu).targets).toEqual([
+      { scope: MOSS, label: `${MOSS_COLUMN} (Twitch, mossflower)`, link: 'none' },
+      {
+        scope: `twitch:${otherMoss.channelId}`,
+        label: `${MOSS_COLUMN} (Twitch, mossflowertwo)`,
+        link: 'none'
+      }
+    ])
   })
 })
 

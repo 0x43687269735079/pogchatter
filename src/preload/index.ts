@@ -11,6 +11,7 @@ import type {
   ChatEvent,
   ChatMessage,
   ColumnEmotes,
+  EmoteLinkMenu,
   ModerationExport,
   ModerationImport,
   ModerationRule,
@@ -163,6 +164,9 @@ const api: ChatApi = {
   },
   getEmotes(channelId: string): Promise<ColumnEmotes> {
     return ipcRenderer.invoke('chat:getEmotes', channelId) as Promise<ColumnEmotes>
+  },
+  getEmoteLinkMenu(columnId: string): Promise<EmoteLinkMenu> {
+    return ipcRenderer.invoke('chat:getEmoteLinkMenu', columnId) as Promise<EmoteLinkMenu>
   },
   refreshEmotes(): Promise<void> {
     return ipcRenderer.invoke('chat:refreshEmotes') as Promise<void>

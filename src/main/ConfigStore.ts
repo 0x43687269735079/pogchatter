@@ -7,12 +7,14 @@ import {
   type BanRule,
   type ChatLogSettings,
   DEFAULT_SETTINGS,
+  type EmoteLink,
   type EmoteProvider,
   type Favourite,
   type HiddenSevenTvSet,
   type HighlightRule,
   MAX_BUFFER_SIZE,
   DEFAULT_AGE_DAYS,
+  MAX_EMOTE_LINKS,
   MAX_FAVOURITES,
   MAX_FONT_SIZE,
   MAX_HIDDEN_SEVENTV_SETS,
@@ -29,6 +31,7 @@ import {
   type SettingsSaveResult
 } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
+import { emoteLinkOf } from '@shared/emoteLinks'
 import { canonicalAuthorId } from '@shared/identity'
 import { MAX_PATTERN_LENGTH } from '@shared/patternMatch'
 import { normaliseStreamerKey } from '@shared/streamerKey'
@@ -451,6 +454,41 @@ function sanitizeHiddenSevenTvSets(value: unknown): HiddenSevenTvSet[] | undefin
   return unique.slice(0, MAX_HIDDEN_SEVENTV_SETS)
 }
 
+/**
+ * One emote link from untrusted JSON, rebuilt from its known fields with its keys in code-unit
+ * order, or undefined unless both keys are scope keys on different platforms.
+ */
+function sanitizeEmoteLink(value: unknown): EmoteLink | undefined {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
+  }
+  const { a, b } = value as Record<string, unknown>
+  if (!isScopeKey(a) || !isScopeKey(b)) {
+    return undefined
+  }
+  const platformOf = (key: string): string => key.slice(0, key.indexOf(':'))
+  return platformOf(a) === platformOf(b) ? undefined : emoteLinkOf(a, b)
+}
+
+/**
+ * The valid emote links of a stored or submitted list, or undefined when it isn't a list. One per
+ * pair, sorted by `a` then `b`; the first {@link MAX_EMOTE_LINKS} of that order.
+ */
+function sanitizeEmoteLinks(value: unknown): EmoteLink[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined
+  }
+  const sorted = value
+    .map(sanitizeEmoteLink)
+    .filter((link): link is EmoteLink => link !== undefined)
+    .sort((x, y) => compareCodeUnits(x.a, y.a) || compareCodeUnits(x.b, y.b))
+  const unique = sorted.filter((link, index) => {
+    const previous = sorted[index - 1]
+    return previous?.a !== link.a || previous.b !== link.b
+  })
+  return unique.slice(0, MAX_EMOTE_LINKS)
+}
+
 /** Keep only known setting keys with the right types, so a stale file or the renderer can't inject arbitrary config. */
 function sanitizeSettings(value: unknown): Partial<AppSettings> {
   if (typeof value !== 'object' || value === null) {
@@ -583,6 +621,10 @@ function sanitizeSettings(value: unknown): Partial<AppSettings> {
   const hiddenSevenTvSets = sanitizeHiddenSevenTvSets(input['hiddenSevenTvSets'])
   if (hiddenSevenTvSets !== undefined) {
     settings.hiddenSevenTvSets = hiddenSevenTvSets
+  }
+  const emoteLinks = sanitizeEmoteLinks(input['emoteLinks'])
+  if (emoteLinks !== undefined) {
+    settings.emoteLinks = emoteLinks
   }
   return settings
 }

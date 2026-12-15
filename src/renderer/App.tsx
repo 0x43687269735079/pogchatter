@@ -78,7 +78,13 @@ import {
 } from '@renderer/columnOrder'
 import { playPing, showPing } from '@renderer/ping'
 import { isOnline } from '@renderer/status'
-import { streamsTargetFor } from '@renderer/tabMenu'
+import {
+  emoteLinkEntries,
+  type OpenTabMenu,
+  streamsTargetFor,
+  withLinkMenu
+} from '@renderer/tabMenu'
+import { toggleEmoteLink } from '@shared/emoteLinks'
 import { composerFor, focusContext, routesToComposer } from '@renderer/typeToFocus'
 import { flaggedViewVisible } from '@renderer/moderation'
 import { clearUnread, type UnreadLevel } from '@renderer/unread'
@@ -173,10 +179,9 @@ export function App(): ReactElement {
   const [activeIdState, setActiveId] = useState<string | undefined>(undefined)
   // Per-column unread level for the tabs layout (none/activity/alert); transient, never persisted.
   const [unread, setUnread] = useState<ReadonlyMap<string, UnreadLevel>>(new Map())
-  // The tab/header "add this streamer's other streams" context menu, if open.
-  const [tabMenu, setTabMenu] = useState<
-    { channel: ChannelInfo; anchor: { x: number; y: number } } | undefined
-  >(undefined)
+  // The tab/header context menu, if open, and a count of its openings to match link answers by.
+  const [tabMenu, setTabMenu] = useState<OpenTabMenu | undefined>(undefined)
+  const tabMenuRequestRef = useRef(0)
   // Moderator notes by account, with where loading them stands. The loader owns the state (one
   // request at a time, events folded in); the editor stays off until the notes are known, so it
   // can't save over one unseen. It asks main only when told to: at mount, when a card is opened
@@ -672,7 +677,45 @@ export function App(): ReactElement {
 
   /** Open the tab/header context menu for a chat column's channel (right-click on a tab or header). */
   function openTabMenu(channel: ChannelInfo, x: number, y: number): void {
-    setTabMenu({ channel, anchor: { x, y } })
+    tabMenuRequestRef.current += 1
+    const request = tabMenuRequestRef.current
+    setTabMenu({ channel, anchor: { x, y }, request })
+    // Ask main what this column can link its emotes with; the answer lands only on this opening.
+    window.chat.getEmoteLinkMenu(channel.id).then(
+      (links) => {
+        setTabMenu((open) => withLinkMenu(open, request, links))
+      },
+      () => {
+        // Shown as a disabled entry saying so; reopening the menu asks again.
+        setTabMenu((open) => withLinkMenu(open, request, 'failed'))
+      }
+    )
+  }
+
+  /**
+   * The tab/header menu's emote-link items: link the column's channel with an open channel on the
+   * other platform, or unlink a manual link, through the settings against the latest list.
+   */
+  function emoteLinkItems(menu: OpenTabMenu): TabContextMenuItem[] {
+    const own = typeof menu.links === 'object' ? menu.links.scope : undefined
+    return emoteLinkEntries(menu.links, settings.emoteLinks.length).map((entry) => {
+      const target = entry.scope
+      return {
+        id: entry.id,
+        label: entry.label,
+        disabled: entry.disabled,
+        hint: entry.hint,
+        onSelect:
+          own === undefined || target === undefined
+            ? () => {}
+            : () => {
+                setTabMenu(undefined)
+                updateSettings({
+                  emoteLinks: toggleEmoteLink(settingsRef.current.emoteLinks, own, target)
+                })
+              }
+      }
+    })
   }
 
   /** The tab/header menu's single item, resolved from the channel that opened it. */
@@ -1136,6 +1179,7 @@ export function App(): ReactElement {
           jumpTo={jumpTarget?.channelId === column.id ? jumpTarget : undefined}
           onJumpHandled={consumeJump}
           hiddenSevenTvSets={settings.hiddenSevenTvSets}
+          emoteLinks={settings.emoteLinks}
           onToggleHiddenSevenTvSet={toggleHiddenSevenTvSet}
           favourites={settings.favourites}
           onToggleFavourite={toggleFavouriteEntry}
@@ -1581,7 +1625,10 @@ export function App(): ReactElement {
             items={[
               tabMenuItem(tabMenu.channel),
               donationItem(tabMenu.channel),
-              ...(tabMenu.channel.platform === 'youtube' ? [chatterStatsItem(tabMenu.channel)] : [])
+              ...(tabMenu.channel.platform === 'youtube'
+                ? [chatterStatsItem(tabMenu.channel)]
+                : []),
+              ...emoteLinkItems(tabMenu)
             ]}
             onClose={() => {
               setTabMenu(undefined)

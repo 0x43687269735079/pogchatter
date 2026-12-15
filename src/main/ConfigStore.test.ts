@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PREBAN_RESTART_NOTE } from '@shared/model'
 
 // ConfigStore reads/writes a real config.json under Electron's userData dir; point that at a temp
 // dir (cross-platform via os.tmpdir — imported dynamically because hoisted code runs before the
@@ -635,6 +636,52 @@ describe('ConfigStore pre-ban switch-off when the save fails', () => {
       expect(new ConfigStore().settings().preban).toEqual(LIVE_PREBAN)
     })
   }
+
+  it('repeats the restart warning on every failed save while the file still has it live', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ preban: LIVE_PREBAN })
+    const store = new ConfigStore()
+    breakWrites()
+    const first = store.setSettings({ preban: { ...LIVE_PREBAN, enabled: false } })
+    const second = store.setSettings({ fontSize: 15 })
+    const third = store.setSettings({ preban: LIVE_PREBAN })
+    for (const result of [first, second, third]) {
+      expect(result.ok).toBe(false)
+      expect(result.ok ? '' : result.error).toContain(PREBAN_RESTART_NOTE)
+      expect(result.ok ? '' : result.error).toContain('the last saved settings are back')
+    }
+    expect(store.settings().preban).toEqual({ ...LIVE_PREBAN, enabled: false })
+    expect(new ConfigStore().settings().preban).toEqual(LIVE_PREBAN)
+  })
+
+  it('stops warning once any later save writes the switch-off to the file', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ preban: LIVE_PREBAN })
+    const store = new ConfigStore()
+    breakWrites()
+    store.setSettings({ preban: { ...LIVE_PREBAN, dryRun: true } })
+    rmSync(TEMP, { recursive: true })
+    expect(store.setSettings({ activeTabId: 'youtube:@somechannel' }).ok).toBe(true)
+    expect(new ConfigStore().settings().preban).toEqual({ ...LIVE_PREBAN, dryRun: true })
+    breakWrites()
+    const later = store.setSettings({ fontSize: 15 })
+    expect(later.ok).toBe(false)
+    expect(later.ok ? '' : later.error).not.toContain('restart')
+  })
+
+  it('a channel write after a failed switch-off also saves the switch-off', () => {
+    silenceErrors()
+    new ConfigStore().setSettings({ preban: LIVE_PREBAN })
+    const store = new ConfigStore()
+    breakWrites()
+    store.setSettings({ preban: { ...LIVE_PREBAN, enabled: false } })
+    rmSync(TEMP, { recursive: true })
+    store.addChannel(CHANNEL)
+    expect(new ConfigStore().settings().preban).toEqual({ ...LIVE_PREBAN, enabled: false })
+    breakWrites()
+    const later = store.setSettings({ devMode: true })
+    expect(later.ok ? '' : later.error).not.toContain('restart')
+  })
 
   it('applies only the switch-off from a failed save, not its rule changes', () => {
     silenceErrors()

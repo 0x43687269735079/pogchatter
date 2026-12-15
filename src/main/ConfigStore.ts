@@ -486,11 +486,14 @@ export class ConfigStore {
   readonly #path: string
   readonly #firstRun: boolean
   #config: Config
+  // What a fresh load would read: differs from `#config` only by a suspended pre-ban.
+  #committed: Config
 
   constructor() {
     this.#path = join(app.getPath('userData'), 'config.json')
     this.#firstRun = !existsSync(this.#path)
     this.#config = this.#load()
+    this.#committed = this.#config
   }
 
   /** True when no config file existed at startup (so env channels can seed it once). */
@@ -584,9 +587,11 @@ export class ConfigStore {
       // The write throws only saveFailure errors, whose message names the code, never the path.
       const reason = error instanceof Error ? error.message : 'unknown error'
       console.error('Failed to save config:', reason)
-      let text = `${reason}; the last saved settings are back.`
       if (switchesPrebanOff(this.#config.settings.preban, settings.preban)) {
         this.#suspendPreban(settings.preban)
+      }
+      let text = `${reason}; the last saved settings are back.`
+      if (switchesPrebanOff(this.#committed.settings.preban, this.#config.settings.preban)) {
         text += ` ${PREBAN_RESTART_NOTE}`
       }
       return { ok: false, error: text, settings: this.settings() }
@@ -645,10 +650,14 @@ export class ConfigStore {
     }
   }
 
-  /** Write `next` to disk, then adopt it; on a failed write memory keeps what the file holds. */
+  /**
+   * Write `next` to disk, then adopt it; on a failed write memory keeps what it held (the file's
+   * contents, apart from a suspended pre-ban, which `next` carries to disk when built from memory).
+   */
   #commit(next: Config): void {
     this.#write(next)
     this.#config = next
+    this.#committed = next
   }
 
   /**

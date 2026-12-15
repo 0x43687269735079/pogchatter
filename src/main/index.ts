@@ -49,6 +49,7 @@ import { EventAdmission } from '@main/EventAdmission'
 import { ConfigStore, writeOrLog } from '@main/ConfigStore'
 import { closeDebugLog, debugLog, debugLogEnabled, devFlag, initDebugLog } from '@main/debugLog'
 import { KeepAlive } from '@main/KeepAlive'
+import { holdQuitForTeardown } from '@main/quitTeardown'
 import { migrateLegacyUserData } from '@main/migrateUserData'
 import { RawMessageLogger, rawLogBytes } from '@main/RawMessageLogger'
 import { SourceManager } from '@main/SourceManager'
@@ -1433,13 +1434,9 @@ app.on('window-all-closed', () => {
 
 // Teardown is async (source disconnects); hold the quit until it finishes — capped so a hung
 // socket can never trap the user in a zombie process.
-let quitting = false
-app.on('before-quit', (event) => {
-  if (quitting) {
-    return
-  }
-  quitting = true
-  event.preventDefault()
+app.on('before-quit', holdQuitForTeardown(teardownForQuit, finishQuit))
+
+function teardownForQuit(): Array<Promise<unknown>> {
   debugLog('app', 'quitting')
   keepAlive?.stop()
   batcher?.dispose()
@@ -1461,27 +1458,23 @@ app.on('before-quit', (event) => {
   // Note saves still queued (asked for in the last moments) get the same two seconds to reach
   // disk. One that hasn't by then was never acknowledged: the notes file is whole, old or new.
   const notesFlushed = userNotes?.flush() ?? Promise.resolve()
-  void Promise.race([
-    Promise.all([disposed, logFlushed, rawLogFlushed, notesFlushed]).then(
-      () => 'completed',
-      () => 'failed'
-    ),
-    new Promise<string>((resolve) => setTimeout(() => resolve('2s timeout'), 2000))
-  ]).then((outcome) => {
-    debugLog('app', 'shutdown teardown settled', { outcome })
-    debugLog('app', 're-invoking app.quit()')
-    // After the chat-log close above, so shutdown debug lines flush with everything else.
-    closeDebugLog()
-    app.quit()
-    // A SIGTERM-initiated quit can swallow the deferred re-quit (Chromium's signal shutdown and
-    // this handler race); if the graceful path didn't take, stop waiting and exit outright.
-    setTimeout(() => {
-      // stdout only — closeDebugLog already ended the file stream.
-      debugLog('app', 'graceful quit did not exit — forcing app.exit(0)')
-      app.exit(0)
-    }, 1500)
-  })
-})
+  return [disposed, logFlushed, rawLogFlushed, notesFlushed]
+}
+
+function finishQuit(outcome: string): void {
+  debugLog('app', 'shutdown teardown settled', { outcome })
+  debugLog('app', 're-invoking app.quit()')
+  // After the chat-log close above, so shutdown debug lines flush with everything else.
+  closeDebugLog()
+  app.quit()
+  // A SIGTERM-initiated quit can swallow the deferred re-quit (Chromium's signal shutdown and
+  // this handler race); if the graceful path didn't take, stop waiting and exit outright.
+  setTimeout(() => {
+    // stdout only — closeDebugLog already ended the file stream.
+    debugLog('app', 'graceful quit did not exit — forcing app.exit(0)')
+    app.exit(0)
+  }, 1500)
+}
 
 // Quit-path tracing for "the process never exits" reports: together with the lines above these
 // bracket where a hang sits. Both fire after closeDebugLog, so they reach stdout only.

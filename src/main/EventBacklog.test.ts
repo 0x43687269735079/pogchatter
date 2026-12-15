@@ -120,25 +120,44 @@ describe('EventBacklog', () => {
     expect(backlog.messagesFor('twitch:unknown')).toEqual([])
   })
 
-  it('replaceMessage swaps a buffered message so snapshot reflects the new fragments', () => {
+  it('gives the rows a fragment refresh names their new fragments, so the replay shows them', () => {
     const backlog = new EventBacklog()
+    const held: ChatMessage = { ...message('h'), held: { actions: [] } }
     backlog.record(messageEvent('a'))
+    backlog.record({ kind: 'message', channelId: 'youtube:c', message: held })
     backlog.record(messageEvent('b'))
-    const updated: ChatMessage = { ...message('a'), fragments: [{ type: 'text', text: 'edited' }] }
-    expect(backlog.replaceMessage('youtube:c', updated)).toBe(true)
-    const replayed = backlog
-      .snapshot()
-      .flatMap((event) => (event.kind === 'message' ? [event.message] : []))
-    expect(replayed.find((m) => m.id === 'a')?.fragments).toEqual([
-      { type: 'text', text: 'edited' }
+    backlog.record(messageEvent('d'))
+    backlog.record({ kind: 'clear', channelId: 'youtube:c', target: { messageId: 'd' } })
+    const edited: ChatMessage['fragments'] = [{ type: 'text', text: 'edited' }]
+
+    backlog.record({
+      kind: 'fragments',
+      channelId: 'youtube:c',
+      rows: ['a', 'h', 'd'].map((id) => ({ id, fragments: edited }))
+    })
+
+    // Only the fragments change: the held row is still held and the deleted row still deleted.
+    expect(backlog.snapshot()).toEqual([
+      { kind: 'message', channelId: 'youtube:c', message: { ...message('a'), fragments: edited } },
+      { kind: 'message', channelId: 'youtube:c', message: { ...held, fragments: edited } },
+      messageEvent('b'),
+      {
+        kind: 'message',
+        channelId: 'youtube:c',
+        message: { ...message('d'), fragments: edited, deleted: true }
+      }
     ])
   })
 
-  it('replaceMessage returns false and leaves the ring untouched for an unknown id', () => {
+  it('leaves the ring as it was for a fragment refresh of an unknown id or channel', () => {
     const backlog = new EventBacklog()
     backlog.record(messageEvent('a'))
-    expect(backlog.replaceMessage('youtube:c', message('gone'))).toBe(false)
-    expect(backlog.messagesFor('youtube:c').map((m) => m.id)).toEqual(['a'])
+    const fragments: ChatMessage['fragments'] = [{ type: 'text', text: 'edited' }]
+
+    backlog.record({ kind: 'fragments', channelId: 'youtube:c', rows: [{ id: 'gone', fragments }] })
+    backlog.record({ kind: 'fragments', channelId: 'twitch:d', rows: [{ id: 'a', fragments }] })
+
+    expect(backlog.snapshot()).toEqual([messageEvent('a')])
   })
 
   it('ignores status and auth events', () => {

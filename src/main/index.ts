@@ -614,9 +614,10 @@ function debugLogChatEvent(event: ChatEvent): void {
     event.kind === 'donationsRemoved' ||
     event.kind === 'rates' ||
     event.kind === 'baseCurrency' ||
-    event.kind === 'replay'
+    event.kind === 'replay' ||
+    event.kind === 'fragments'
   ) {
-    // Local bookkeeping; nothing diagnostic to record.
+    // Local bookkeeping, or rows already shown rendering differently; nothing diagnostic to record.
     return
   }
   if (event.kind === 'userNote') {
@@ -816,6 +817,9 @@ void app
           admission.retainChannels(open)
           autoMod?.retainChannels(open)
           accountAges?.onColumnsRetained(open)
+          // Columns opened, closed, relabelled or moved to another stream: their emote links may
+          // have moved with them, so every column's buffered rows are resolved again.
+          emoteEngine?.resolutionInputsChanged()
         }
       },
       // A following column (e.g. a @handle) rolled onto a video that's also open as a standalone
@@ -825,7 +829,8 @@ void app
         void channelService?.remove(duplicateChannelId)
       },
       // The last column using this emote scope was removed; drop its third-party emotes so they
-      // stop tokenizing everywhere and the engine stops re-fetching/watching the channel.
+      // stop tokenizing in the columns linked to it and the engine stops re-fetching/watching the
+      // channel.
       (scope) => {
         emoteEngine?.releaseChannel(scope.platform, scope.channelId)
       },
@@ -1073,7 +1078,9 @@ void app
     const rateTimer = setInterval(refreshRates, 24 * 60 * 60 * 1000)
     rateTimer.unref()
 
-    const emotes = new EmoteEngine(undefined, () => config.settings().emoteProviders)
+    const emotes = new EmoteEngine(undefined, () => config.settings().emoteProviders, undefined, {
+      linkedScopes: (scope) => sourceManager.linkedEmoteScopes(scope)
+    })
     emoteEngine = emotes
     // Rows go straight to the renderer, not through emitEvent: see retokenizeColumns.
     emotes.onIndexChanged((changed) => {
@@ -1118,8 +1125,8 @@ void app
       emotes.setTwitchGlobal([...global, ...user])
     }
 
-    // Load the logged-in account's own 7TV/BTTV/FFZ emotes into the shared library so they
-    // (like every added channel's emotes) work in every column, including YouTube chats.
+    // Load the logged-in account's own 7TV/BTTV/FFZ emotes so they work in every column,
+    // including YouTube chats.
     async function loadUserEmotes(): Promise<void> {
       const userId = twitchAuth.userId
       if (userId === undefined) {

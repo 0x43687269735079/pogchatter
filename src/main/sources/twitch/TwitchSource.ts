@@ -298,6 +298,13 @@ export class TwitchSource extends BaseChatSource {
         if (msg.command === 'USERNOTICE' && msg.tags.get('msg-id') === 'anongiftpaidupgrade') {
           this.#anonGiftUpgrade(msg.tags)
         }
+        // The room state sent on join names the room, so a quiet column signed out (no Helix
+        // lookup) gets its emote scope without waiting for a chat message. A settings change can
+        // send one without the tag; that leaves the room as it was.
+        const roomStateRoom = msg.command === 'ROOMSTATE' ? msg.tags.get('room-id') : undefined
+        if (roomStateRoom !== undefined && roomStateRoom !== '') {
+          this.#takeRoomId(roomStateRoom)
+        }
       }),
       client.onConnect(() => {
         this.#setConnected()
@@ -335,11 +342,8 @@ export class TwitchSource extends BaseChatSource {
           return
         }
         const roomId = msg.channelId ?? undefined
-        if (roomId !== undefined && roomId !== this.#roomId) {
-          this.#roomId = roomId
-          this.#emotes.ensureChannel('twitch', roomId)
-          void this.#loadChannelBadges(roomId)
-          void this.#loadChannelEmotes(roomId)
+        if (roomId !== undefined) {
+          this.#takeRoomId(roomId)
         }
         const message = normalizeTwitchMessage(this.id, text, msg, this.#normalizeOptions())
         message.fragments = this.#emotes.tokenize(message.fragments, 'twitch', this.#roomId)
@@ -1170,6 +1174,20 @@ export class TwitchSource extends BaseChatSource {
       await this.#cheermotes.ensureChannel(this.#roomId, helix)
       void this.#loadChannelEmotes(this.#roomId)
     }
+  }
+
+  /**
+   * Take the room id the live chat connection reported, from a chat message or the join room
+   * state, and load that room's emotes and badges when it is new. Never fed from the backlog.
+   */
+  #takeRoomId(roomId: string): void {
+    if (roomId === this.#roomId) {
+      return
+    }
+    this.#roomId = roomId
+    this.#emotes.ensureChannel('twitch', roomId)
+    void this.#loadChannelBadges(roomId)
+    void this.#loadChannelEmotes(roomId)
   }
 
   /** This channel's numeric user/room id, resolved (and remembered) via Helix on first need. */

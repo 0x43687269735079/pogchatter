@@ -1,7 +1,24 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { EmoteEngine } from '@main/emotes/EmoteEngine'
+
+// Only the provider fetchers are faked, for the tests below that drive the real engine.
+vi.mock('@main/emotes/providers/sevenTv', () => ({
+  fetchSevenTvGlobal: vi.fn().mockResolvedValue({ setId: undefined, emotes: [] }),
+  fetchSevenTvChannel: vi.fn().mockResolvedValue({ setId: undefined, emotes: [] })
+}))
+vi.mock('@main/emotes/providers/bttv', () => ({
+  fetchBttvGlobal: vi.fn().mockResolvedValue([]),
+  fetchBttvChannel: vi.fn().mockResolvedValue([])
+}))
+vi.mock('@main/emotes/providers/ffz', () => ({
+  fetchFfzGlobal: vi.fn().mockResolvedValue([]),
+  fetchFfzChannel: vi.fn().mockResolvedValue([])
+}))
+
+import { EmoteEngine } from '@main/emotes/EmoteEngine'
+import { fetchBttvChannel } from '@main/emotes/providers/bttv'
+import { BaseChatSource } from '@main/sources/ChatSource'
 import { SourceManager } from '@main/SourceManager'
-import type { Fragment, SourceStatus } from '@shared/model'
+import type { Fragment, Platform, SourceStatus } from '@shared/model'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 import { YouTubeSource } from '@main/sources/youtube/YouTubeSource'
 import { PanelScheduler } from '@main/accountAge/PanelScheduler'
@@ -2398,6 +2415,7 @@ describe('YouTubeSource stream target across a video change', () => {
    * 60 s) and `NEXT_VIDEO` from then on; `nextInfo` answers the `getInfo` calls for `NEXT_VIDEO`.
    * Sends and panel reads are recorded with the video and broadcaster they were made for; a panel
    * read answers `answer()` (refused unless given), and panel requests take turns on `panels`.
+   * An anonymous `get_panel` request answers `replyThread`.
    */
   function rollingSource(
     nextInfo: () => Promise<unknown>,
@@ -2405,6 +2423,8 @@ describe('YouTubeSource stream target across a video change', () => {
       panels?: PanelScheduler
       answer?: () => Promise<unknown>
       firstInfo?: unknown
+      engine?: EmoteEngine
+      replyThread?: unknown
     } = {}
   ): {
     source: YouTubeSource
@@ -2439,9 +2459,14 @@ describe('YouTubeSource stream target across a video change', () => {
       ),
       getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
       actions: {
-        execute: vi.fn((endpoint: string) =>
-          Promise.resolve(endpoint === '/updated_metadata' ? { data: {} } : emptyChatResponse())
-        )
+        execute: vi.fn((endpoint: string) => {
+          if (endpoint === 'get_panel') {
+            return Promise.resolve({ data: options.replyThread })
+          }
+          return Promise.resolve(
+            endpoint === '/updated_metadata' ? { data: {} } : emptyChatResponse()
+          )
+        })
       }
     }
     const page = (videoId: string): unknown => ({
@@ -2457,7 +2482,7 @@ describe('YouTubeSource stream target across a video change', () => {
       '@pixelgardener',
       () => Promise.resolve(yt as never),
       pageFetch as unknown as typeof fetch,
-      emotes,
+      options.engine ?? emotes,
       recording,
       options.panels === undefined ? undefined : { panels: options.panels }
     )
@@ -2503,7 +2528,8 @@ describe('YouTubeSource stream target across a video change', () => {
       await expect(source.getUserModerationHistory(AUTHOR)).resolves.toBeUndefined()
       expect(source.resolvedVideoId()).toBeUndefined()
       expect(source.currentStream()).toBeUndefined()
-      expect(source.emoteScope()).toBeUndefined()
+      // The emote scope is the column's channel, not a write target: it holds through the roll.
+      expect(source.emoteScope()).toEqual({ platform: 'youtube', channelId: FIRST_BROADCASTER })
       expect(sends).toHaveLength(1)
       expect(panelReads).toHaveLength(1)
 
@@ -2525,6 +2551,159 @@ describe('YouTubeSource stream target across a video change', () => {
         { videoId: NEXT_VIDEO, current: NEXT_VIDEO, scope: NEXT_BROADCASTER }
       ])
       await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  /** A Twitch column of the same streamer, on its own room. */
+  class TwitchPeer extends BaseChatSource {
+    readonly id = 'twitch:pixelgardener'
+    readonly platform = 'twitch' as const
+
+    emoteScope(): { platform: 'twitch'; channelId: string } {
+      return { platform: 'twitch', channelId: '42000001' }
+    }
+
+    streamerKey(): string {
+      return 'pixelgardener'
+    }
+
+    async connect(): Promise<void> {}
+    async disconnect(): Promise<void> {}
+    async send(): Promise<void> {}
+  }
+
+  /**
+   * The YouTube column and its Twitch peer on one manager and one real engine, wired as the app
+   * wires them; the YouTube channel's BTTV set holds `gardenWave`. The next video's read fails.
+   */
+  async function linkedRoll(replyThread?: unknown): Promise<{
+    source: YouTubeSource
+    manager: SourceManager
+    engine: EmoteEngine
+    rendersIn: (platform: Platform, channelId: string) => boolean
+  }> {
+    vi.mocked(fetchBttvChannel).mockImplementation((platform, id) =>
+      Promise.resolve(
+        platform === 'youtube' && id === FIRST_BROADCASTER
+          ? [
+              {
+                code: 'gardenWave',
+                provider: 'bttv' as const,
+                url: 'https://cdn.betterttv.net/emote/000000000000000000000001/1x',
+                zeroWidth: false,
+                animated: false
+              }
+            ]
+          : []
+      )
+    )
+    let manager: SourceManager | undefined
+    const engine = new EmoteEngine(undefined, undefined, undefined, {
+      linkedScopes: (scope) => manager?.linkedEmoteScopes(scope) ?? []
+    })
+    manager = new SourceManager(
+      () => {},
+      () => {},
+      (scope) => engine.releaseChannel(scope.platform, scope.channelId)
+    )
+    const { source } = rollingSource(() => Promise.reject(new Error('network down')), {
+      engine,
+      replyThread
+    })
+    await manager.add(new TwitchPeer(), '#pixelgardener')
+    await manager.add(source, source.id)
+    await vi.advanceTimersByTimeAsync(0)
+    await engine.whenChannelLoaded({ platform: 'youtube', channelId: FIRST_BROADCASTER })
+    const rendersIn = (platform: Platform, channelId: string): boolean =>
+      engine.tokenize([{ type: 'text', text: 'gardenWave' }], platform, channelId)[0]?.type ===
+      'emote'
+    return { source, manager, engine, rendersIn }
+  }
+
+  it("keeps rendering the column's emotes in a linked column while the next video fails to read", async () => {
+    vi.useFakeTimers()
+    try {
+      const { source, manager, engine, rendersIn } = await linkedRoll()
+      expect(rendersIn('twitch', '42000001')).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(60_000) // the next video's read fails
+      expect(source.resolvedVideoId()).toBeUndefined()
+      expect(rendersIn('twitch', '42000001')).toBe(true)
+      await manager.disposeAll()
+      engine.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("renders the column's emotes in a reply thread fetched while the next video fails to read", async () => {
+    vi.useFakeTimers()
+    try {
+      const thread = {
+        content: {
+          engagementPanelSectionListRenderer: {
+            content: {
+              sectionListRenderer: {
+                header: {
+                  liveChatItemDisplayRenderer: {
+                    item: {
+                      liveChatPaidMessageRenderer: {
+                        id: 'sc1',
+                        authorName: { simpleText: '@leafwhistle' },
+                        timestampUsec: '1780960616391332',
+                        purchaseAmountText: { simpleText: '$5.00' },
+                        message: { runs: [{ text: 'gardenWave' }] }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      const { source, manager, engine } = await linkedRoll(thread)
+      const rendered = [
+        [
+          expect.objectContaining({
+            type: 'emote',
+            code: 'gardenWave',
+            url: 'https://cdn.betterttv.net/emote/000000000000000000000001/1x'
+          })
+        ]
+      ]
+      const fetched = async (): Promise<unknown> =>
+        (await source.getReplyThread('TOKEN')).map((message) => message.fragments)
+      expect(await fetched()).toEqual(rendered)
+
+      await vi.advanceTimersByTimeAsync(60_000) // the next video's read fails
+      expect(source.resolvedVideoId()).toBeUndefined()
+      expect(source.streamTarget()).toBeUndefined()
+      expect(await fetched()).toEqual(rendered)
+      await manager.disposeAll()
+      engine.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("releases the column's emote scope when it is removed while the next video fails to read", async () => {
+    vi.useFakeTimers()
+    try {
+      const { source, manager, engine, rendersIn } = await linkedRoll()
+
+      await vi.advanceTimersByTimeAsync(60_000) // the next video's read fails
+      expect(source.resolvedVideoId()).toBeUndefined()
+      expect(rendersIn('youtube', FIRST_BROADCASTER)).toBe(true)
+      await manager.remove(source.id)
+
+      // Released: the channel's set is gone from the engine, not only unlinked from the peer.
+      expect(rendersIn('youtube', FIRST_BROADCASTER)).toBe(false)
+      expect(rendersIn('twitch', '42000001')).toBe(false)
+      await manager.disposeAll()
+      engine.dispose()
     } finally {
       vi.useRealTimers()
     }

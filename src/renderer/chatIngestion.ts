@@ -102,6 +102,8 @@ interface Fold {
  * - A replacement that newly holds a row for review, buffered or not, raises the chat's tab and the
  *   flagged view's tab, silently, like a held message.
  * - Any row that becomes held or age-flagged latches the review panel, replay included.
+ * - A `fragments` refresh changes how rows already shown render and has no other effect: no row is
+ *   tagged against the rules, counted, alerted for or added, and no tab or latch changes.
  *
  * The result does not depend on where in the batch a review item sits: the flagged view's tab is
  * raised after the fold, when the view was showing or this batch latched it. While account-age

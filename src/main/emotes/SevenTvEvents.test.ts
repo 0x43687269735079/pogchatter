@@ -323,7 +323,8 @@ describe('EmoteEngine live 7TV updates', () => {
         url: 'https://cdn.7tv.app/emote/e2/2x.webp',
         provider: '7tv',
         zeroWidth: true,
-        animated: true
+        animated: true,
+        matched: true
       }
     ])
 
@@ -361,7 +362,8 @@ describe('EmoteEngine live 7TV updates', () => {
         url: 'https://cdn.7tv.app/emote/e2/2x.webp',
         provider: '7tv',
         zeroWidth: false,
-        animated: true
+        animated: true,
+        matched: true
       },
       { type: 'text', text: ' NewEmote' }
     ])
@@ -392,7 +394,8 @@ describe('EmoteEngine live 7TV updates', () => {
         url: 'https://cdn.7tv.app/emote/e3/2x.webp',
         provider: '7tv',
         zeroWidth: false,
-        animated: false
+        animated: false,
+        matched: true
       }
     ])
     engine.dispose()

@@ -4,6 +4,7 @@ import {
   FLAGGED_RETENTION,
   markDeleted,
   mergeReplacement,
+  refreshFragments,
   trimToCapacity
 } from '@shared/retainedRows'
 
@@ -126,6 +127,62 @@ describe('mergeReplacement', () => {
     const copies = [structuredClone(existing), structuredClone(incoming)]
     mergeReplacement(existing, incoming)
     expect([existing, incoming]).toEqual(copies)
+  })
+})
+
+describe('refreshFragments', () => {
+  const again = (text: string): ChatMessage['fragments'] => [{ type: 'text', text }]
+
+  it('changes only the fragments of the named rows, in a new buffer', () => {
+    const list = [
+      row('a', { ping: { color: '#e8b339' } }),
+      row('h', { held: HELD, flagged: true, termMatch: true }),
+      row('d', { deleted: true }),
+      row('z')
+    ]
+    const before = structuredClone(list)
+
+    const refreshed = refreshFragments(list, [
+      { id: 'd', fragments: again('d again') },
+      { id: 'a', fragments: again('a again') },
+      { id: 'h', fragments: again('h again') }
+    ])
+
+    expect(refreshed).toEqual([
+      { ...before[0], fragments: again('a again') },
+      { ...before[1], fragments: again('h again') },
+      { ...before[2], fragments: again('d again') },
+      before[3]
+    ])
+    expect(refreshed[3]).toBe(list[3])
+    expect(list).toEqual(before)
+  })
+
+  it('returns the buffer itself when it holds none of the named rows', () => {
+    const list = [row('a'), row('b')]
+    expect(refreshFragments(list, [{ id: 'gone', fragments: again('unseen') }])).toBe(list)
+    expect(refreshFragments(list, [])).toBe(list)
+    expect(refreshFragments([], [{ id: 'a', fragments: again('unseen') }])).toEqual([])
+  })
+
+  it('skips an id that is not buffered and adds no row for it', () => {
+    const list = [row('a'), row('b')]
+    const refreshed = refreshFragments(list, [
+      { id: 'gone', fragments: again('unseen') },
+      { id: 'b', fragments: again('b again') }
+    ])
+    expect(refreshed).toEqual([list[0], { ...list[1], fragments: again('b again') }])
+  })
+
+  it('uses the later entry when a row is named twice', () => {
+    const refreshed = refreshFragments(
+      [row('a')],
+      [
+        { id: 'a', fragments: again('first') },
+        { id: 'a', fragments: again('second') }
+      ]
+    )
+    expect(refreshed[0]?.fragments).toEqual(again('second'))
   })
 })
 

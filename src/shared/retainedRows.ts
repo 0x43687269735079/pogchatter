@@ -1,4 +1,4 @@
-import type { ChatMessage } from '@shared/model'
+import type { ChatMessage, FragmentRefresh } from '@shared/model'
 
 /**
  * The rules for rows a chat buffer retains, shared by main's replay ring (`EventBacklog`) and the
@@ -61,6 +61,34 @@ function keptFlags(existing: ChatMessage, incoming: ChatMessage): Partial<ChatMe
     ...(termMatch === undefined ? {} : { termMatch }),
     ...(flagged ? { flagged } : {})
   }
+}
+
+/**
+ * The buffer with each row that `rows` names carrying its new fragments (a `fragments` event), and
+ * everything else about the row as it was. The buffer is read once, however many rows are named.
+ * An id that is not buffered is skipped; none is added. Returns `list` itself when none of its
+ * rows is named, so that buffer isn't rebuilt; `list` is never modified.
+ *
+ * Args:
+ *   list: A chat's buffered messages.
+ *   rows: The new fragments by message id. When an id is named twice, the later entry is used.
+ */
+export function refreshFragments(
+  list: ChatMessage[],
+  rows: readonly FragmentRefresh[]
+): ChatMessage[] {
+  const fragmentsById = new Map(rows.map((row) => [row.id, row.fragments]))
+  let next: ChatMessage[] | undefined
+  for (const [index, message] of list.entries()) {
+    const fragments = fragmentsById.get(message.id)
+    if (fragments === undefined) {
+      next?.push(message)
+      continue
+    }
+    next ??= list.slice(0, index)
+    next.push({ ...message, fragments })
+  }
+  return next ?? list
 }
 
 /**

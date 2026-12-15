@@ -63,6 +63,12 @@ export type Fragment =
       /** Overlay/zero-width emote stacked on the preceding emote. */
       zeroWidth?: boolean
       animated?: boolean
+      /**
+       * Set on an emote the emote engine matched from a word of text against its catalogues, and
+       * on no other: an emote the platform tagged, a cheer's artwork and an emote rebuilt from the
+       * chat log have none. Only a matched emote is resolved again when the catalogues change.
+       */
+      matched?: true
     }
   | { type: 'mention'; text: string; userId?: string }
   /** A hyperlink — rendered as a clickable link (used for Twitch GIFs). */
@@ -887,6 +893,9 @@ export type TwitchLoginPrompt =
   | { userCode: string; verificationUri: string; expiresIn: number }
   | { error: string }
 
+/** A buffered row's new fragments, as a `fragments` event carries them. */
+export type FragmentRefresh = Pick<ChatMessage, 'id' | 'fragments'>
+
 /** Events pushed from the main process to the renderer. */
 export type ChatEvent =
   | { kind: 'message'; channelId: string; message: ChatMessage }
@@ -896,6 +905,14 @@ export type ChatEvent =
    * Updates the buffered row without re-firing alerts or moving it; ignored if the row is gone.
    */
   | { kind: 'replace'; channelId: string; message: ChatMessage }
+  /**
+   * New fragments for rows of one chat, keyed by message id: a change to the emotes that resolve
+   * there made their text render differently. Only the fragments of a row still buffered change. It
+   * keeps its review state, deletion, flags and highlight as they are, nothing is tagged, counted or
+   * alerted, and an id that is no longer buffered is skipped. One event carries every changed row
+   * of the chat.
+   */
+  | { kind: 'fragments'; channelId: string; rows: FragmentRefresh[] }
   | { kind: 'status'; channelId: string; status: SourceStatus }
   /** The signed-in user's ability to send here changed (reason set = blocked, undefined = allowed). */
   | { kind: 'sendRestriction'; channelId: string; reason: string | undefined }

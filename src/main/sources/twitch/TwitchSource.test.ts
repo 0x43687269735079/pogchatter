@@ -546,6 +546,88 @@ describe('TwitchSource anonymous gift-sub upgrade', () => {
   })
 })
 
+describe('TwitchSource room id from the join ROOMSTATE', () => {
+  const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
+  /** The full room state Twitch sends on join, in the documented tag layout. */
+  const JOIN_ROOMSTATE = {
+    rawLine:
+      '@emote-only=0;followers-only=-1;r9k=0;room-id=600000001;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #somechannel',
+    command: 'ROOMSTATE',
+    tags: new Map([
+      ['emote-only', '0'],
+      ['followers-only', '-1'],
+      ['r9k', '0'],
+      ['room-id', '600000001'],
+      ['slow', '0'],
+      ['subs-only', '0']
+    ])
+  }
+
+  function engineFake(): EmoteEngine & { ensureChannel: ReturnType<typeof vi.fn> } {
+    return {
+      ensureChannel: vi.fn(),
+      whenChannelLoaded: vi.fn().mockResolvedValue(undefined),
+      tokenize: (fragments: unknown): unknown => fragments,
+      setTwitchChannel: vi.fn()
+    } as unknown as EmoteEngine & { ensureChannel: ReturnType<typeof vi.fn> }
+  }
+
+  it('gives a signed-out column its emote scope on join, before any chat message', async () => {
+    const engine = engineFake()
+    const source = makeSource(loggedOutAuth, { engine })
+    const client = await connectSource(source)
+    expect(source.emoteScope()).toBeUndefined()
+
+    client.handlers.get('anyMessage')?.(JOIN_ROOMSTATE)
+    await flush()
+
+    expect(source.emoteScope()).toEqual({ platform: 'twitch', channelId: '600000001' })
+    expect(engine.ensureChannel).toHaveBeenCalledWith('twitch', '600000001')
+    expect(twitchEmotes.fetchChannel).toHaveBeenCalledWith('600000001', expect.anything())
+    await source.disconnect()
+  })
+
+  it('keeps waiting for a chat message when the room state names no room', async () => {
+    const engine = engineFake()
+    const source = makeSource(loggedOutAuth, { engine })
+    const client = await connectSource(source)
+
+    client.handlers.get('anyMessage')?.({
+      rawLine: '@slow=10 :tmi.twitch.tv ROOMSTATE #somechannel',
+      command: 'ROOMSTATE',
+      tags: new Map([['slow', '10']])
+    })
+    await flush()
+    expect(source.emoteScope()).toBeUndefined()
+    expect(engine.ensureChannel).not.toHaveBeenCalled()
+
+    deliverLive(client, 'live-1')
+    expect(source.emoteScope()).toEqual({ platform: 'twitch', channelId: '500' })
+    await source.disconnect()
+  })
+
+  it('never takes a room id from the recent-messages backlog', async () => {
+    serveBacklog([
+      '@emote-only=0;followers-only=-1;r9k=0;room-id=600000009;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #somechannel',
+      BACKLOG_LINE
+    ])
+    const engine = engineFake()
+    const source = makeSource(loggedOutAuth, { engine, twitchHistory: () => true })
+    const ids: string[] = []
+    source.on('message', (message) => ids.push(message.id))
+    await connectSource(source)
+    for (let i = 0; i < 5; i++) {
+      await flush()
+    }
+    // The backlog did arrive and render; it only never names the room.
+    expect(ids).toContain('backlog-1')
+    expect(source.emoteScope()).toBeUndefined()
+    expect(engine.ensureChannel).not.toHaveBeenCalled()
+    await source.disconnect()
+  })
+})
+
 describe('TwitchSource.streamerKey', () => {
   it('normalises the target login', () => {
     expect(makeSource(makeAuth(), { login: 'Some_Login' }).streamerKey()).toBe('somelogin')

@@ -14,9 +14,14 @@ vi.mock('@main/emotes/providers/ffz', () => ({
 }))
 vi.mock('@main/debugLog', () => ({ debugLog: vi.fn() }))
 
-import type { EmoteProviderSettings } from '@shared/model'
+import type { EmoteProviderSettings, Fragment } from '@shared/model'
 import { debugLog } from '@main/debugLog'
-import { EmoteEngine, type IndexChange } from '@main/emotes/EmoteEngine'
+import {
+  EmoteEngine,
+  type ColumnInputs,
+  type EmoteScope,
+  type IndexChange
+} from '@main/emotes/EmoteEngine'
 import type { EventsSocket } from '@main/emotes/SevenTvEvents'
 import { fetchBttvChannel, fetchBttvGlobal } from '@main/emotes/providers/bttv'
 import { fetchFfzChannel, fetchFfzGlobal } from '@main/emotes/providers/ffz'
@@ -61,7 +66,8 @@ describe('EmoteEngine Twitch emotes', () => {
         url: 'http://cdn/Kappa',
         provider: 'twitch',
         zeroWidth: false,
-        animated: false
+        animated: false,
+        matched: true
       }
     ])
   })
@@ -122,7 +128,10 @@ describe('EmoteEngine Twitch emotes', () => {
   })
 })
 
-describe('EmoteEngine shared library', () => {
+// The account's own emotes are the one channel set that still applies in every column. The
+// everywhere-library of every open channel's emotes is gone; `list` keeps the `library` tag for
+// the account's (and linked channels') emotes until its shape changes.
+describe("EmoteEngine account's own emotes", () => {
   it("renders the account's own 7TV emotes in every column, tagged library", async () => {
     vi.mocked(fetchSevenTvChannel).mockResolvedValueOnce({
       setId: undefined,
@@ -131,7 +140,7 @@ describe('EmoteEngine shared library', () => {
     const engine = new EmoteEngine()
     await engine.loadUserEmotes('twitch', '578762718')
 
-    // Used as text in a YouTube chat — still tokenized (shared pool applies everywhere).
+    // Used as text in a YouTube chat — still tokenized (the account's emotes apply everywhere).
     const out = engine.tokenize(
       [{ type: 'text', text: 'gg glorpass' }],
       'youtube',
@@ -139,12 +148,15 @@ describe('EmoteEngine shared library', () => {
     )
     expect(out).toContainEqual(expect.objectContaining({ type: 'emote', code: 'glorpass' }))
 
-    // And it shows in the picker for any column under the library scope.
+    // And it shows in the picker for any column, with or without a resolved scope.
     const listed = engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })
     expect(listed).toContainEqual(expect.objectContaining({ code: 'glorpass', scope: 'library' }))
+    expect(engine.list()).toContainEqual(
+      expect.objectContaining({ code: 'glorpass', scope: 'library' })
+    )
   })
 
-  it('clearUserEmotes removes them from the shared pool', async () => {
+  it('clearUserEmotes removes them from every column', async () => {
     vi.mocked(fetchSevenTvChannel).mockResolvedValueOnce({
       setId: undefined,
       emotes: [sevenTvEmote('glorpass')]
@@ -398,17 +410,22 @@ describe('EmoteEngine releaseChannel', () => {
     vi.mocked(fetchSevenTvGlobal).mockReset().mockResolvedValue({ setId: undefined, emotes: [] })
   })
 
-  it('drops the channel from its column, the shared library, and the re-fetch scopes', async () => {
-    const engine = new EmoteEngine()
+  // A channel's emotes reach another column only through a link, so this test links the YouTube
+  // column to the Twitch channel where it used to rely on the everywhere-library.
+  it('drops the channel from its column, its linked column, and the re-fetch scopes', async () => {
+    const engine = new EmoteEngine(undefined, undefined, undefined, {
+      linkedScopes: (scope) =>
+        scope.platform === 'youtube' ? [{ platform: 'twitch', channelId: '123' }] : []
+    })
     engine.ensureChannel('twitch', '123')
     await new Promise((resolve) => setImmediate(resolve))
-    // The shared library applies the channel's emotes in every column…
+    // The link applies the channel's emotes in the same streamer's YouTube column…
     expect(
       engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz0000000000000000000')
     ).toEqual([expect.objectContaining({ type: 'emote', code: 'chanJAM' })])
 
     engine.releaseChannel('twitch', '123')
-    // …until the channel is released, then they stop tokenizing everywhere.
+    // …until the channel is released, then they stop tokenizing there too, link or no link.
     expect(engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'twitch', '123')).toEqual([
       { type: 'text', text: 'chanJAM' }
     ])
@@ -416,6 +433,7 @@ describe('EmoteEngine releaseChannel', () => {
       engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz0000000000000000000')
     ).toEqual([{ type: 'text', text: 'chanJAM' }])
     expect(engine.list({ platform: 'twitch', channelId: '123' })).toEqual([])
+    expect(engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })).toEqual([])
 
     // The scope is forgotten: a provider-toggle re-fetch no longer touches it.
     vi.mocked(fetchBttvChannel).mockClear()
@@ -431,7 +449,12 @@ describe('EmoteEngine releaseChannel', () => {
           resolveBttv = resolve
         })
     )
-    const engine = new EmoteEngine()
+    // The YouTube column still names the released channel as linked: a link alone must not bring a
+    // late load into use.
+    const engine = new EmoteEngine(undefined, undefined, undefined, {
+      linkedScopes: (scope) =>
+        scope.platform === 'youtube' ? [{ platform: 'twitch', channelId: '123' }] : []
+    })
     engine.ensureChannel('twitch', '123')
     engine.releaseChannel('twitch', '123')
     resolveBttv?.([bttvEmote('chanJAM')])
@@ -440,6 +463,15 @@ describe('EmoteEngine releaseChannel', () => {
     expect(engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'twitch', '123')).toEqual([
       { type: 'text', text: 'chanJAM' }
     ])
+    expect(
+      engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz0000000000000000000')
+    ).toEqual([{ type: 'text', text: 'chanJAM' }])
+    expect(
+      engine.tokenizerFor(
+        'youtube',
+        'UCxyz0000000000000000000'
+      )([{ type: 'text', text: 'chanJAM' }])
+    ).toEqual([{ type: 'text', text: 'chanJAM' }])
     expect(engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })).toEqual([])
   })
 
@@ -532,7 +564,9 @@ describe('EmoteEngine index-change events', () => {
     vi.mocked(fetchSevenTvChannel).mockReset().mockResolvedValue({ setId: undefined, emotes: [] })
   })
 
-  it('reports each scope once per load and coalesces the shared layer into one notification', async () => {
+  // A channel load reports its own scope and nothing else; what a burst of columns opening
+  // together coalesces is the 'all' each asks for as the column list changes.
+  it('reports each scope once per load and coalesces a burst of all changes into one', async () => {
     vi.useFakeTimers()
     try {
       const engine = new EmoteEngine()
@@ -542,20 +576,31 @@ describe('EmoteEngine index-change events', () => {
       })
 
       engine.ensureChannel('twitch', '1')
+      await vi.advanceTimersByTimeAsync(1)
+      await vi.advanceTimersByTimeAsync(250)
+      expect(changes).toEqual([{ platform: 'twitch', channelId: '1' }])
+
+      engine.resolutionInputsChanged()
       engine.ensureChannel('twitch', '2')
+      engine.resolutionInputsChanged()
       engine.ensureChannel('youtube', 'UC3000000000000000000000')
+      engine.resolutionInputsChanged()
       await vi.advanceTimersByTimeAsync(1)
 
-      const scopes = changes.filter((changed) => changed !== 'shared')
+      const scopes = changes.filter((changed) => changed !== 'all')
       expect(scopes).toHaveLength(3)
-      expect(scopes).toContainEqual({ platform: 'twitch', channelId: '1' })
       expect(scopes).toContainEqual({ platform: 'twitch', channelId: '2' })
       expect(scopes).toContainEqual({ platform: 'youtube', channelId: 'UC3000000000000000000000' })
-      // Three rebuilds inside the window, still nothing emitted yet.
-      expect(changes).not.toContain('shared')
+      // Three requests inside the window, still nothing emitted yet.
+      expect(changes).not.toContain('all')
 
       await vi.advanceTimersByTimeAsync(250)
-      expect(changes.filter((changed) => changed === 'shared')).toEqual(['shared'])
+      expect(changes.filter((changed) => changed === 'all')).toEqual(['all'])
+
+      // The window has closed: the next request opens a new one.
+      engine.resolutionInputsChanged()
+      await vi.advanceTimersByTimeAsync(250)
+      expect(changes.filter((changed) => changed === 'all')).toEqual(['all', 'all'])
       engine.dispose()
     } finally {
       vi.useRealTimers()
@@ -568,7 +613,7 @@ describe('EmoteEngine index-change events', () => {
     const unsubscribe = engine.onIndexChanged((changed) => {
       changes.push(changed)
     })
-    const scopes = (): IndexChange[] => changes.filter((changed) => changed !== 'shared')
+    const scopes = (): IndexChange[] => changes.filter((changed) => changed !== 'all')
 
     engine.ensureChannel('twitch', '1')
     await engine.whenChannelLoaded({ platform: 'twitch', channelId: '1' })
@@ -639,7 +684,8 @@ describe('EmoteEngine not-found re-check', () => {
       engine.onIndexChanged((changed) => seen.push(changed))
       engine.setTwitchGlobal([])
       await vi.advanceTimersByTimeAsync(300)
-      expect(seen).toContain('shared')
+      // The every-column notification was named 'shared'.
+      expect(seen).toContain('all')
       engine.setTwitchChannel('123', [])
       expect(seen).toContainEqual({ platform: 'twitch', channelId: '123' })
     } finally {
@@ -796,5 +842,311 @@ describe('EmoteEngine overlapping loads', () => {
     settleInitial([])
     await flushMicrotasks()
     expect(tokenized()).toBe('emote')
+  })
+})
+
+describe('EmoteEngine column scoping', () => {
+  const TWITCH_MOSS: EmoteScope = { platform: 'twitch', channelId: '41000001' }
+  const YOUTUBE_MOSS: EmoteScope = { platform: 'youtube', channelId: 'UCmossflowerAAAAAAAAAAAA' }
+  const YOUTUBE_MOSS_ALT: EmoteScope = {
+    platform: 'youtube',
+    channelId: 'UCmossflowerBBBBBBBBBBBB'
+  }
+  const TWITCH_FERN: EmoteScope = { platform: 'twitch', channelId: '41000002' }
+  /** The account's own Twitch identity, as `loadUserEmotes` receives it. */
+  const ACCOUNT: EmoteScope = { platform: 'twitch', channelId: '41000009' }
+
+  const engines: EmoteEngine[] = []
+
+  function keyOf(scope: EmoteScope): string {
+    return `${scope.platform}:${scope.channelId}`
+  }
+
+  /** A BTTV emote whose url names the layer it came from, so a lookup shows which layer won. */
+  function bttvFrom(layer: string, code: string): ResolvedEmote {
+    return {
+      code,
+      provider: 'bttv',
+      url: `http://b/${layer}/${code}`,
+      zeroWidth: false,
+      animated: false
+    }
+  }
+
+  /** Serve each named scope's BTTV list; any other scope has none. */
+  function serveBttv(catalogs: Array<[EmoteScope, ResolvedEmote[]]>): void {
+    const byKey = new Map(catalogs.map(([scope, emotes]) => [keyOf(scope), emotes]))
+    vi.mocked(fetchBttvChannel)
+      .mockReset()
+      .mockImplementation((platform, id) => Promise.resolve(byKey.get(`${platform}:${id}`) ?? []))
+  }
+
+  /** Stands in for SourceManager.linkedEmoteScopes: a link table a test can change mid-flight. */
+  function linkTable(): {
+    inputs: ColumnInputs
+    set: (scope: EmoteScope, linked: EmoteScope[]) => void
+  } {
+    const links = new Map<string, EmoteScope[]>()
+    return {
+      inputs: { linkedScopes: (scope) => links.get(keyOf(scope)) ?? [] },
+      set: (scope, linked) => {
+        links.set(keyOf(scope), linked)
+      }
+    }
+  }
+
+  function engineWith(inputs: ColumnInputs): EmoteEngine {
+    const engine = new EmoteEngine(undefined, undefined, undefined, inputs)
+    engines.push(engine)
+    return engine
+  }
+
+  async function load(engine: EmoteEngine, scope: EmoteScope): Promise<void> {
+    engine.ensureChannel(scope.platform, scope.channelId)
+    await engine.whenChannelLoaded(scope)
+  }
+
+  /** The url `code` renders with when typed alone in `column`, or undefined when it stays text. */
+  function rendered(
+    engine: EmoteEngine,
+    code: string,
+    column: EmoteScope | undefined
+  ): string | undefined {
+    const [fragment] = engine.tokenize(
+      [{ type: 'text', text: code }],
+      column?.platform ?? 'youtube',
+      column?.channelId
+    )
+    return fragment?.type === 'emote' ? fragment.url : undefined
+  }
+
+  function listed(
+    engine: EmoteEngine,
+    column?: EmoteScope
+  ): Array<{ code: string; url: string; scope: string }> {
+    return engine.list(column).map(({ code, url, scope }) => ({ code, url, scope }))
+  }
+
+  beforeEach(() => {
+    vi.mocked(fetchFfzChannel).mockReset().mockResolvedValue([])
+    vi.mocked(fetchBttvChannel).mockReset().mockResolvedValue([])
+    vi.mocked(fetchSevenTvChannel).mockReset().mockResolvedValue({ setId: undefined, emotes: [] })
+    vi.mocked(fetchFfzGlobal).mockReset().mockResolvedValue([])
+    vi.mocked(fetchBttvGlobal).mockReset().mockResolvedValue([])
+    vi.mocked(fetchSevenTvGlobal).mockReset().mockResolvedValue({ setId: undefined, emotes: [] })
+  })
+
+  afterEach(() => {
+    for (const engine of engines.splice(0)) {
+      engine.dispose()
+    }
+  })
+
+  it("leaves an unlinked channel's emote as text in another column, out of its list", async () => {
+    serveBttv([
+      [TWITCH_MOSS, [bttvFrom('moss', 'mossJAM')]],
+      [TWITCH_FERN, [bttvFrom('fern', 'fernJAM')]]
+    ])
+    const engine = engineWith(linkTable().inputs)
+    await load(engine, TWITCH_MOSS)
+    await load(engine, TWITCH_FERN)
+
+    expect(rendered(engine, 'mossJAM', TWITCH_FERN)).toBeUndefined()
+    expect(listed(engine, TWITCH_FERN)).toEqual([
+      { code: 'fernJAM', url: 'http://b/fern/fernJAM', scope: 'channel' }
+    ])
+    // The column still renders its own: the text above is scoping, not an engine with nothing.
+    expect(rendered(engine, 'fernJAM', TWITCH_FERN)).toBe('http://b/fern/fernJAM')
+    // A column with no scope yet has no channel's emotes at all.
+    expect(rendered(engine, 'mossJAM', undefined)).toBeUndefined()
+    expect(listed(engine)).toEqual([])
+  })
+
+  it("renders and lists a linked channel's emotes in the peer column, both ways", async () => {
+    serveBttv([
+      [TWITCH_MOSS, [bttvFrom('moss-twitch', 'twitchJAM')]],
+      [YOUTUBE_MOSS, [bttvFrom('moss-youtube', 'youtubeJAM')]],
+      [TWITCH_FERN, [bttvFrom('fern', 'fernJAM')]]
+    ])
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    table.set(YOUTUBE_MOSS, [TWITCH_MOSS])
+    const engine = engineWith(table.inputs)
+    await load(engine, TWITCH_MOSS)
+    await load(engine, YOUTUBE_MOSS)
+    await load(engine, TWITCH_FERN)
+
+    expect(rendered(engine, 'youtubeJAM', TWITCH_MOSS)).toBe('http://b/moss-youtube/youtubeJAM')
+    expect(rendered(engine, 'twitchJAM', YOUTUBE_MOSS)).toBe('http://b/moss-twitch/twitchJAM')
+    expect(rendered(engine, 'fernJAM', TWITCH_MOSS)).toBeUndefined()
+    expect(rendered(engine, 'youtubeJAM', TWITCH_FERN)).toBeUndefined()
+    expect(listed(engine, TWITCH_MOSS)).toEqual([
+      { code: 'twitchJAM', url: 'http://b/moss-twitch/twitchJAM', scope: 'channel' },
+      { code: 'youtubeJAM', url: 'http://b/moss-youtube/youtubeJAM', scope: 'library' }
+    ])
+  })
+
+  it('resolves a code own over linked over the account over global', async () => {
+    serveBttv([
+      [TWITCH_MOSS, [bttvFrom('own', 'OwnLinked')]],
+      [
+        YOUTUBE_MOSS,
+        [
+          bttvFrom('linked', 'OwnLinked'),
+          bttvFrom('linked', 'LinkedUser'),
+          bttvFrom('linked', 'Sub')
+        ]
+      ],
+      [ACCOUNT, [bttvFrom('user', 'LinkedUser'), bttvFrom('user', 'UserGlobal')]]
+    ])
+    vi.mocked(fetchBttvGlobal).mockResolvedValue([bttvFrom('global', 'UserGlobal')])
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    await engine.loadGlobals()
+    await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+    await load(engine, YOUTUBE_MOSS)
+    await load(engine, TWITCH_MOSS)
+    engine.setTwitchChannel(TWITCH_MOSS.channelId, [twitchEmote('Sub')])
+
+    expect(rendered(engine, 'OwnLinked', TWITCH_MOSS)).toBe('http://b/own/OwnLinked')
+    expect(rendered(engine, 'LinkedUser', TWITCH_MOSS)).toBe('http://b/linked/LinkedUser')
+    expect(rendered(engine, 'UserGlobal', TWITCH_MOSS)).toBe('http://b/user/UserGlobal')
+    // A linked channel's third-party emote outranks the column's native Twitch one, like its own.
+    expect(rendered(engine, 'Sub', TWITCH_MOSS)).toBe('http://b/linked/Sub')
+  })
+
+  it("keeps a Twitch channel's native emotes out of its linked column", async () => {
+    const table = linkTable()
+    table.set(YOUTUBE_MOSS, [TWITCH_MOSS])
+    const engine = engineWith(table.inputs)
+    await load(engine, TWITCH_MOSS)
+    engine.setTwitchChannel(TWITCH_MOSS.channelId, [twitchEmote('mossSub')])
+
+    expect(rendered(engine, 'mossSub', TWITCH_MOSS)).toBe('http://cdn/mossSub')
+    expect(rendered(engine, 'mossSub', YOUTUBE_MOSS)).toBeUndefined()
+    expect(listed(engine, YOUTUBE_MOSS)).toEqual([])
+  })
+
+  it('gives a code two linked channels define to the smaller scope key in any order', async () => {
+    const orders: Array<[EmoteScope, EmoteScope]> = [
+      [YOUTUBE_MOSS, YOUTUBE_MOSS_ALT],
+      [YOUTUBE_MOSS_ALT, YOUTUBE_MOSS]
+    ]
+    for (const ensureOrder of orders) {
+      for (const settleOrder of orders) {
+        for (const linkOrder of orders) {
+          const settle = new Map<string, (emotes: ResolvedEmote[]) => void>()
+          vi.mocked(fetchBttvChannel)
+            .mockReset()
+            .mockImplementation(
+              (platform, id) =>
+                new Promise<ResolvedEmote[]>((resolve) => {
+                  settle.set(`${platform}:${id}`, resolve)
+                })
+            )
+          const table = linkTable()
+          table.set(TWITCH_MOSS, linkOrder)
+          const engine = engineWith(table.inputs)
+          for (const scope of ensureOrder) {
+            engine.ensureChannel(scope.platform, scope.channelId)
+          }
+          const [first, second] = settleOrder
+          settle.get(keyOf(first))?.([bttvFrom(first.channelId, 'Clash')])
+          await engine.whenChannelLoaded(first)
+          // Only one of the two has loaded: it is the only one that can answer.
+          expect(rendered(engine, 'Clash', TWITCH_MOSS)).toBe(`http://b/${first.channelId}/Clash`)
+          settle.get(keyOf(second))?.([bttvFrom(second.channelId, 'Clash')])
+          await engine.whenChannelLoaded(second)
+
+          const winner = `http://b/${YOUTUBE_MOSS.channelId}/Clash`
+          expect(rendered(engine, 'Clash', TWITCH_MOSS)).toBe(winner)
+          expect(listed(engine, TWITCH_MOSS)).toEqual([
+            { code: 'Clash', url: winner, scope: 'library' }
+          ])
+        }
+      }
+    }
+  })
+
+  it('follows a link that moves between two calls, keeping no copy of it', async () => {
+    serveBttv([
+      [YOUTUBE_MOSS, [bttvFrom('moss', 'mossJAM')]],
+      [TWITCH_FERN, [bttvFrom('fern', 'fernJAM')]]
+    ])
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    await load(engine, YOUTUBE_MOSS)
+    await load(engine, TWITCH_FERN)
+    expect(rendered(engine, 'mossJAM', TWITCH_MOSS)).toBe('http://b/moss/mossJAM')
+
+    table.set(TWITCH_MOSS, [TWITCH_FERN])
+    expect(rendered(engine, 'mossJAM', TWITCH_MOSS)).toBeUndefined()
+    expect(rendered(engine, 'fernJAM', TWITCH_MOSS)).toBe('http://b/fern/fernJAM')
+    expect(listed(engine, TWITCH_MOSS)).toEqual([
+      { code: 'fernJAM', url: 'http://b/fern/fernJAM', scope: 'library' }
+    ])
+
+    table.set(TWITCH_MOSS, [])
+    expect(rendered(engine, 'fernJAM', TWITCH_MOSS)).toBeUndefined()
+    expect(listed(engine, TWITCH_MOSS)).toEqual([])
+  })
+
+  it('tokenizes a batch through tokenizerFor as tokenize does message by message', async () => {
+    serveBttv([
+      [TWITCH_MOSS, [bttvFrom('own', 'ownJAM')]],
+      [YOUTUBE_MOSS, [bttvFrom('linked', 'linkedJAM')]]
+    ])
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    await load(engine, TWITCH_MOSS)
+    await load(engine, YOUTUBE_MOSS)
+    const batch: Fragment[][] = [
+      [{ type: 'text', text: 'hi ownJAM and linkedJAM' }],
+      [{ type: 'text', text: 'nothing here' }],
+      [
+        { type: 'text', text: 'ownJAM', verbatim: true },
+        { type: 'text', text: ' linkedJAM' }
+      ]
+    ]
+
+    const tokenizer = engine.tokenizerFor(TWITCH_MOSS.platform, TWITCH_MOSS.channelId)
+    expect(batch.map((fragments) => tokenizer(fragments))).toEqual(
+      batch.map((fragments) =>
+        engine.tokenize(fragments, TWITCH_MOSS.platform, TWITCH_MOSS.channelId)
+      )
+    )
+    expect(tokenizer([{ type: 'text', text: 'hi ownJAM and linkedJAM' }])).toEqual([
+      { type: 'text', text: 'hi ' },
+      expect.objectContaining({ type: 'emote', code: 'ownJAM', url: 'http://b/own/ownJAM' }),
+      { type: 'text', text: ' and ' },
+      expect.objectContaining({
+        type: 'emote',
+        code: 'linkedJAM',
+        url: 'http://b/linked/linkedJAM'
+      })
+    ])
+  })
+
+  it('says a change reaches every column for all, else the scope’s column and its links', () => {
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    table.set(YOUTUBE_MOSS, [TWITCH_MOSS])
+    const engine = engineWith(table.inputs)
+
+    expect(engine.affects('all', TWITCH_FERN)).toBe(true)
+    expect(engine.affects('all', undefined)).toBe(true)
+    expect(engine.affects(TWITCH_MOSS, TWITCH_MOSS)).toBe(true)
+    expect(engine.affects({ ...TWITCH_MOSS }, YOUTUBE_MOSS)).toBe(true)
+    expect(engine.affects(YOUTUBE_MOSS, TWITCH_MOSS)).toBe(true)
+    expect(engine.affects(TWITCH_MOSS, TWITCH_FERN)).toBe(false)
+    expect(engine.affects(TWITCH_FERN, TWITCH_MOSS)).toBe(false)
+    expect(engine.affects(TWITCH_MOSS, undefined)).toBe(false)
+    // The same channel id on the other platform is another scope.
+    expect(
+      engine.affects({ platform: 'youtube', channelId: TWITCH_MOSS.channelId }, TWITCH_MOSS)
+    ).toBe(false)
   })
 })

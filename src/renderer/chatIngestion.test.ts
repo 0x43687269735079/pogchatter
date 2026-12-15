@@ -496,6 +496,79 @@ describe('a replacement', () => {
   })
 })
 
+describe('a fragment refresh', () => {
+  /** New fragments for rows of `CHAT`, each one text run reading `text`. */
+  function refreshed(
+    ...rows: Array<[id: string, text: string]>
+  ): Extract<ChatEvent, { kind: 'fragments' }> {
+    return {
+      kind: 'fragments',
+      channelId: CHAT,
+      rows: rows.map(([id, text]) => ({ id, fragments: [{ type: 'text', text }] }))
+    }
+  }
+
+  // Rules that would tag, flag and alert every refreshed row below, were it treated as a message.
+  const EVERY_RULE = settingsWith({
+    highlights: [{ pattern: 'quietheron', isRegex: false, target: 'user', notify: true }],
+    moderation: { rules: [{ pattern: 'scam', isRegex: false }], sound: true, notify: true }
+  })
+
+  it('gives the rows it names their new fragments and changes nothing else about them', () => {
+    const cleared = ingest(
+      [{ kind: 'clear', channelId: CHAT, target: { messageId: 'gone' } }],
+      {},
+      buffered([msg('plain'), msg('held', HELD), msg('gone'), msg('other')])
+    ).messages
+    const [plain, held, gone, other] = cleared[CHAT] ?? []
+
+    const result = ingest(
+      [refreshed(['plain', 'a scam'], ['held', 'a scam'], ['gone', 'a scam'])],
+      { settings: EVERY_RULE, wasFlaggedVisible: true },
+      cleared
+    )
+
+    const scam = [{ type: 'text', text: 'a scam' }]
+    expect(result.messages[CHAT]).toEqual([
+      { ...plain, fragments: scam },
+      { ...held, fragments: scam },
+      { ...gone, fragments: scam },
+      other
+    ])
+    expect(result.messages[CHAT]?.[1]?.held).toEqual({ actions: [] })
+    expect(result.messages[CHAT]?.[2]?.deleted).toBe(true)
+    expect(result.messages[CHAT]?.[3]).toBe(other)
+    expectNoAlert(result)
+    expect(result.unread.size).toBe(0)
+    expect(result.latchReviewPanel).toBe(false)
+  })
+
+  it('skips an id that is not buffered, and inserts nothing for it', () => {
+    const prev = buffered([msg('m1'), msg('m2')])
+    const result = ingest([refreshed(['m9', 'unseen'], ['m2', 'seen'])], {}, prev)
+    expect(result.messages[CHAT]?.map((row) => row.id)).toEqual(['m1', 'm2'])
+    expect(result.messages[CHAT]?.[0]).toBe(prev[CHAT]?.[0])
+    expect(result.messages[CHAT]?.[1]?.fragments).toEqual([{ type: 'text', text: 'seen' }])
+  })
+
+  it('hands the buffers back unchanged when it names no buffered row', () => {
+    const prev = buffered([msg('m1')])
+    expect(ingest([refreshed(['m9', 'unseen'])], {}, prev).messages).toBe(prev)
+    expect(ingest([refreshed()], {}, prev).messages).toBe(prev)
+    expect(
+      ingest([{ ...refreshed(['m1', 'elsewhere']), channelId: OTHER }], {}, prev).messages
+    ).toBe(prev)
+  })
+
+  it('applies in arrival order, after a row that arrived in the same batch', () => {
+    const result = ingest([added(msg('m1')), refreshed(['m1', 'refreshed'])])
+    expect(result.messages[CHAT]?.map((row) => row.fragments)).toEqual([
+      [{ type: 'text', text: 'refreshed' }]
+    ])
+    expect(result.added).toBe(1)
+  })
+})
+
 describe('tab levels', () => {
   it('never accumulate on the active tab', () => {
     const result = ingest([added(msg('m1'))], { settings: HERON_HIGHLIGHT, activeId: CHAT })

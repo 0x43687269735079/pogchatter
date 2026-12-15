@@ -1,7 +1,12 @@
 import { DEFAULT_BUFFER_SIZE } from '@shared/model'
 import type { ChannelInfo, ChatEvent, ChatMessage } from '@shared/model'
 import { flagAuthorMessages } from '@shared/authorFlag'
-import { markDeleted, mergeReplacement, trimToCapacity } from '@shared/retainedRows'
+import {
+  markDeleted,
+  mergeReplacement,
+  refreshFragments,
+  trimToCapacity
+} from '@shared/retainedRows'
 
 /** Per-channel buffer of messages, oldest first. */
 export type MessageMap = Record<string, ChatMessage[]>
@@ -19,7 +24,7 @@ export const PAUSED_TRIM_HEADROOM = 1000
  * Channels in `paused` (being read while scrolled up) trim only at a hard ceiling of
  * `cap + PAUSED_TRIM_HEADROOM`; flagged and held rows survive trimming (up to
  * `FLAGGED_RETENTION` beyond the limit) so they stay reviewable until a moderator sees them.
- * Deletion, replacement and trimming follow the rules main's replay ring uses
+ * Deletion, replacement, fragment refreshes and trimming follow the rules main's replay ring uses
  * (`@shared/retainedRows`).
  *
  * Messages are deduplicated by id: YouTube re-sends recent chat items across polls (invalidation
@@ -60,7 +65,8 @@ export interface MessageBatch {
  * a row was `inserted` (a new message, or a held or hidden replacement of a row never buffered), a
  * buffered row was `replaced` by its merged copy, or an account-age flag `flagged` at least one
  * buffered row. Every other outcome is `none`: an event that adds, replaces or flags no row, such
- * as a re-sent id, a flag for an author with no row left to mark, a clear or a channel list.
+ * as a re-sent id, a flag for an author with no row left to mark, a fragment refresh, a clear or a
+ * channel list.
  */
 export type RowChange =
   | { readonly kind: 'none' }
@@ -82,6 +88,9 @@ export function applyToBatch(batch: MessageBatch, event: ChatEvent): RowChange {
       return addMessage(batch, event.channelId, event.message)
     case 'replace':
       return replaceMessage(batch, event.channelId, event.message)
+    case 'fragments':
+      refreshRows(batch, event)
+      return NO_ROW_CHANGE
     case 'clear':
       clearMessages(batch, event)
       return NO_ROW_CHANGE
@@ -184,6 +193,22 @@ function replaceMessage(batch: MessageBatch, channelId: string, message: ChatMes
     return { kind: 'inserted', row }
   }
   return NO_ROW_CHANGE
+}
+
+/**
+ * Rows of a chat render differently after an emote change: give those still buffered their new
+ * fragments. No row is added, moved or otherwise changed, so none is trimmed or reported.
+ */
+function refreshRows(batch: MessageBatch, event: EventOf<'fragments'>): void {
+  const list = batch.next[event.channelId]
+  if (list === undefined) {
+    return
+  }
+  const refreshed = refreshFragments(list, event.rows)
+  if (refreshed !== list) {
+    batch.next[event.channelId] = refreshed
+    batch.changed = true
+  }
 }
 
 function clearMessages(batch: MessageBatch, event: EventOf<'clear'>): void {

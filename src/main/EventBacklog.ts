@@ -1,15 +1,26 @@
 import { BACKLOG_MESSAGES_PER_CHANNEL } from '@shared/model'
-import type { ChannelInfo, ChatEvent, ChatMessage, ClearTarget } from '@shared/model'
+import type {
+  ChannelInfo,
+  ChatEvent,
+  ChatMessage,
+  ClearTarget,
+  FragmentRefresh
+} from '@shared/model'
 import { flagAuthorMessages } from '@shared/authorFlag'
-import { markDeleted, mergeReplacement, trimToCapacity } from '@shared/retainedRows'
+import {
+  markDeleted,
+  mergeReplacement,
+  refreshFragments,
+  trimToCapacity
+} from '@shared/retainedRows'
 
 /**
  * Bounded per-channel ring of the chat already sent to the renderer, replayed via
  * `chat:requestBacklog` so a fresh renderer (startup race, crash-reload) refills its buffers instead
  * of opening empty. Clears are applied in place — deletions marked, whole-chat wipes emptied — so
  * the snapshot is plain message events the renderer folds through its normal path; channel
- * removals prune the ring via the same `channels` events the renderer sees. Deletion, replacement
- * and trimming follow the rules the renderer uses (`@shared/retainedRows`).
+ * removals prune the ring via the same `channels` events the renderer sees. Deletion, replacement,
+ * fragment refreshes and trimming follow the rules the renderer uses (`@shared/retainedRows`).
  */
 export class EventBacklog {
   readonly #byChannel = new Map<string, ChatMessage[]>()
@@ -32,6 +43,9 @@ export class EventBacklog {
         return
       case 'replace':
         this.#applyReplace(event.channelId, event.message)
+        return
+      case 'fragments':
+        this.#applyFragments(event.channelId, event.rows)
         return
       case 'clear':
         this.#applyClear(event.channelId, event.target)
@@ -64,20 +78,6 @@ export class EventBacklog {
   /** The channel's currently buffered chat messages (from `message` events only), oldest first. */
   messagesFor(channelId: string): ChatMessage[] {
     return [...(this.#byChannel.get(channelId) ?? [])]
-  }
-
-  /**
-   * Swap the buffered message sharing `message.id` for `message` (merged as any replacement is), so
-   * a later `snapshot()` reflects its new fragments. Returns `false` (leaving the ring untouched)
-   * when no such message is buffered for the channel.
-   */
-  replaceMessage(channelId: string, message: ChatMessage): boolean {
-    const list = this.#byChannel.get(channelId)
-    if (list?.some((m) => m.id === message.id) !== true) {
-      return false
-    }
-    this.#replaceInPlace(channelId, list, message)
-    return true
   }
 
   /** Append a row and trim the channel to the configured capacity. */
@@ -114,6 +114,18 @@ export class EventBacklog {
       return
     }
     this.#insert(channelId, mergeReplacement(undefined, message))
+  }
+
+  /** Keep the ring in step with the renderer, so a later replay shows the rows as re-tokenized. */
+  #applyFragments(channelId: string, rows: readonly FragmentRefresh[]): void {
+    const list = this.#byChannel.get(channelId)
+    if (list === undefined) {
+      return
+    }
+    const refreshed = refreshFragments(list, rows)
+    if (refreshed !== list) {
+      this.#byChannel.set(channelId, refreshed)
+    }
   }
 
   #applyClear(channelId: string, target: ClearTarget): void {

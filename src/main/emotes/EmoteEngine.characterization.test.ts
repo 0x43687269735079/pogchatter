@@ -41,8 +41,8 @@ const VIEWER: EmoteScope = { platform: 'youtube', channelId: 'UCviewerColumn0000
 /** The account's own Twitch identity, as `loadUserEmotes` receives it. */
 const USER: EmoteScope = { platform: 'twitch', channelId: '41000009' }
 
-// notification, changes with column scoping (name only)
-const SHARED = 'shared'
+// notification, changed by column scoping (name only): 'shared' is now 'all'
+const SHARED = 'all'
 const SHARED_WINDOW_MS = 250
 
 /** What one fake provider endpoint serves for a scope. */
@@ -257,7 +257,7 @@ describe('EmoteEngine lookup precedence', () => {
     expect(rendered(engine, 'Clash', OWN)).toBe('https://cdn.example/bttv/own/Clash')
   })
 
-  it("renders another channel's emote over third-party global and both Twitch layers", async () => {
+  it("leaves another channel's emote out of a column, which falls to global", async () => {
     const engine = newEngine()
     serve(PEER, { bttv: [emote('bttv', 'Clash', 'peer')] })
     globalCatalog = { bttv: [emote('bttv', 'Clash', 'global')] }
@@ -267,10 +267,10 @@ describe('EmoteEngine lookup precedence', () => {
     engine.setTwitchChannel(OWN.channelId, [emote('twitch', 'Clash', 'twitch-channel')])
     engine.setTwitchGlobal([emote('twitch', 'Clash', 'twitch-global')])
 
-    // library behaviour, changes with column scoping
-    expect(rendered(engine, 'Clash', OWN)).toBe('https://cdn.example/bttv/peer/Clash')
-    // library behaviour, changes with column scoping
-    expect(rendered(engine, 'Clash', VIEWER)).toBe('https://cdn.example/bttv/peer/Clash')
+    // library behaviour, changed by column scoping: was the peer channel's emote
+    expect(rendered(engine, 'Clash', OWN)).toBe('https://cdn.example/bttv/global/Clash')
+    // library behaviour, changed by column scoping: was the peer channel's emote
+    expect(rendered(engine, 'Clash', VIEWER)).toBe('https://cdn.example/bttv/global/Clash')
   })
 
   it('renders third-party global over the Twitch channel and Twitch global layers', async () => {
@@ -346,16 +346,20 @@ describe('EmoteEngine lookup precedence', () => {
     expect(rendered(engine, 'Clash', VIEWER)).toBe('https://cdn.example/bttv/user/Clash')
   })
 
-  it('lets the channel loaded last win a collision between two channels in a third column', async () => {
+  it('renders neither of two other channels that define one code in a third column', async () => {
     const engine = newEngine()
     serve(PEER, { bttv: [emote('bttv', 'Clash', 'peer')] })
     serve(OTHER, { bttv: [emote('bttv', 'Clash', 'other')] })
     await ensureLoaded(engine, PEER)
     await ensureLoaded(engine, OTHER)
 
-    // The library is rebuilt in load order, later channels overwriting earlier ones.
-    // library behaviour, changes with column scoping
-    expect(rendered(engine, 'Clash', VIEWER)).toBe('https://cdn.example/bttv/other/Clash')
+    // library behaviour, changed by column scoping: was the channel loaded last
+    expect(rendered(engine, 'Clash', VIEWER)).toBeUndefined()
+    // Both loaded: each channel's own column renders and lists its own Clash.
+    expect(rendered(engine, 'Clash', PEER)).toBe('https://cdn.example/bttv/peer/Clash')
+    expect(rendered(engine, 'Clash', OTHER)).toBe('https://cdn.example/bttv/other/Clash')
+    expect(listedCodes(engine, PEER)).toEqual(['Clash'])
+    expect(listedCodes(engine, OTHER)).toEqual(['Clash'])
   })
 })
 
@@ -382,20 +386,20 @@ describe('EmoteEngine list', () => {
     ])
   })
 
-  it("lists another channel's emotes in every column, tagged library, over global", async () => {
+  it("lists no other channel's emotes in a column, only the global one of that code", async () => {
     const engine = newEngine()
     serve(PEER, { bttv: [emote('bttv', 'Clash', 'peer')] })
     globalCatalog = { bttv: [emote('bttv', 'Clash', 'global')] }
     await engine.loadGlobals()
     await ensureLoaded(engine, PEER)
 
-    // library behaviour, changes with column scoping
+    // library behaviour, changed by column scoping: was the peer channel's emote, tagged library
     expect(listed(engine, VIEWER)).toEqual([
-      { code: 'Clash', url: 'https://cdn.example/bttv/peer/Clash', tag: 'library' }
+      { code: 'Clash', url: 'https://cdn.example/bttv/global/Clash', tag: 'global' }
     ])
-    // library behaviour, changes with column scoping
+    // library behaviour, changed by column scoping: was the peer channel's emote, tagged library
     expect(listed(engine, OWN)).toEqual([
-      { code: 'Clash', url: 'https://cdn.example/bttv/peer/Clash', tag: 'library' }
+      { code: 'Clash', url: 'https://cdn.example/bttv/global/Clash', tag: 'global' }
     ])
   })
 
@@ -435,7 +439,7 @@ describe('EmoteEngine list', () => {
     expect(rendered(engine, ':member:', VIEWER)).toBeUndefined()
   })
 
-  it('lists every loaded channel as library, then the globals, when given no scope', async () => {
+  it('lists no loaded channel, only the globals, when given no scope', async () => {
     const engine = newEngine()
     serve(OWN, { bttv: [emote('bttv', 'OwnOnly', 'own')] })
     globalCatalog = { bttv: [emote('bttv', 'GlobalOnly', 'global')] }
@@ -444,10 +448,8 @@ describe('EmoteEngine list', () => {
     engine.setTwitchChannel(OWN.channelId, [emote('twitch', 'SubOnly', 'twitch-channel')])
     engine.setTwitchGlobal([emote('twitch', 'Kappa', 'tg')])
 
-    // library behaviour, changes with column scoping
-    expect(listed(engine).filter((entry) => entry.tag === 'library')).toEqual([
-      { code: 'OwnOnly', url: 'https://cdn.example/bttv/own/OwnOnly', tag: 'library' }
-    ])
+    // library behaviour, changed by column scoping: was the loaded channel's emote as library
+    expect(listed(engine).filter((entry) => entry.tag === 'library')).toEqual([])
     // list shape, changes with source tags
     expect(listed(engine).filter((entry) => entry.tag !== 'library')).toEqual([
       { code: 'GlobalOnly', url: 'https://cdn.example/bttv/global/GlobalOnly', tag: 'global' },
@@ -457,7 +459,7 @@ describe('EmoteEngine list', () => {
 })
 
 describe('EmoteEngine index-change notifications', () => {
-  it("reports a channel load's own scope at once and the shared layer after the window", async () => {
+  it("reports a channel load's own scope at once and nothing for every column", async () => {
     const engine = newEngine()
     serve(OWN, { bttv: [emote('bttv', 'OwnOnly', 'own')] })
     const changes = record(engine)
@@ -471,8 +473,8 @@ describe('EmoteEngine index-change notifications', () => {
     // notification, changes with column scoping (name only)
     expect(sharedCount(changes)).toBe(0)
     await vi.advanceTimersByTimeAsync(1)
-    // notification, changes with column scoping (this firing stops)
-    expect(sharedCount(changes)).toBe(1)
+    // notification, changed by column scoping: a channel load no longer fires it (was 1)
+    expect(sharedCount(changes)).toBe(0)
     expect(scopeChanges(changes)).toEqual([OWN])
   })
 
@@ -557,7 +559,7 @@ describe('EmoteEngine index-change notifications', () => {
     expect(changes).toEqual([])
   })
 
-  it("reports a channel's 7TV live update as its scope at once and the shared layer later", async () => {
+  it("reports a channel's 7TV live update as its scope at once and nothing more", async () => {
     const tracker = socketTracker()
     const engine = newEngine(undefined, tracker.create)
     serve(OWN, { sevenTv: [emote('7tv', 'OwnOnly', 'own')], sevenTvSetId: 'set-own' })
@@ -570,11 +572,11 @@ describe('EmoteEngine index-change notifications', () => {
     socket?.pushEmote('set-own', 'emote-live-1', 'LiveEmote')
     expect(scopeChanges(changes)).toEqual([OWN])
     await vi.advanceTimersByTimeAsync(SHARED_WINDOW_MS)
-    // notification, changes with column scoping (this firing stops)
-    expect(sharedCount(changes)).toBe(1)
+    // notification, changed by column scoping: a channel's live update stops firing it (was 1)
+    expect(sharedCount(changes)).toBe(0)
     expect(rendered(engine, 'LiveEmote', OWN)).toBe(sevenTvLiveUrl('emote-live-1'))
-    // library behaviour, changes with column scoping
-    expect(rendered(engine, 'LiveEmote', VIEWER)).toBe(sevenTvLiveUrl('emote-live-1'))
+    // library behaviour, changed by column scoping: was the channel's live emote
+    expect(rendered(engine, 'LiveEmote', VIEWER)).toBeUndefined()
   })
 
   it('reports a 7TV live update to the global set as the shared layer only', async () => {
@@ -620,8 +622,8 @@ describe('EmoteEngine releaseChannel and late loads', () => {
     serve(PEER, { bttv: [emote('bttv', 'PeerOnly', 'peer')] })
     const changes = record(engine)
     await ensureLoaded(engine, PEER)
-    // library behaviour, changes with column scoping
-    expect(rendered(engine, 'PeerOnly', VIEWER)).toBe('https://cdn.example/bttv/peer/PeerOnly')
+    // library behaviour, changed by column scoping: was the peer channel's emote
+    expect(rendered(engine, 'PeerOnly', VIEWER)).toBeUndefined()
     await drain(changes)
 
     engine.releaseChannel(PEER.platform, PEER.channelId)
@@ -644,8 +646,12 @@ describe('EmoteEngine releaseChannel and late loads', () => {
 
     engine.releaseChannel(OTHER.platform, OTHER.channelId)
     expect(rendered(engine, 'OtherOnly', VIEWER)).toBeUndefined()
-    // library behaviour, changes with column scoping
-    expect(rendered(engine, 'PeerOnly', VIEWER)).toBe('https://cdn.example/bttv/peer/PeerOnly')
+    // library behaviour, changed by column scoping: was the peer channel's emote
+    expect(rendered(engine, 'PeerOnly', VIEWER)).toBeUndefined()
+    // The survivor is still loaded: its own column renders and lists its emote.
+    expect(rendered(engine, 'PeerOnly', PEER)).toBe('https://cdn.example/bttv/peer/PeerOnly')
+    expect(listedCodes(engine, PEER)).toEqual(['PeerOnly'])
+    expect(listedCodes(engine, OTHER)).toEqual([])
   })
 
   it('reports nothing when releasing a channel that never loaded', async () => {

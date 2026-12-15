@@ -2,6 +2,7 @@ import type { Innertube, YT } from 'youtubei.js'
 import type {
   ChatAction,
   ChatMessage,
+  Fragment,
   Platform,
   SendReply,
   SourceStatus,
@@ -138,12 +139,18 @@ export class YouTubeSource extends BaseChatSource {
    */
   #videoId: string | undefined
   #channelId: string | undefined
+  /**
+   * The channel whose emotes this column shows: set with the stream by #commitTarget but kept
+   * while the next video is being read, so the column's links and its scope's release on removal
+   * do not lapse during a roll. Not a write target.
+   */
+  #emoteChannelId: string | undefined
   /** The same stream for panel requests, set and withdrawn with them; a new one per change. */
   #streamTarget: StreamTarget | undefined
   /**
    * An open of this connection has set the stream it acts on; cleared by `disconnect()`, by a
    * restart of the chat reader and while the next video is being read. The target itself is kept
-   * across a disconnect (the emote scope and duplicate checks read it), so this is what keeps a
+   * across a disconnect (duplicate checks read it), so this is what keeps a
    * write from going out while the chat is not connected.
    */
   #connected = false
@@ -247,9 +254,17 @@ export class YouTubeSource extends BaseChatSource {
   }
 
   emoteScope(): { platform: Platform; channelId: string } | undefined {
-    return this.#channelId === undefined
+    return this.#emoteChannelId === undefined
       ? undefined
-      : { platform: 'youtube', channelId: this.#channelId }
+      : { platform: 'youtube', channelId: this.#emoteChannelId }
+  }
+
+  /**
+   * Resolve emotes in what this column shows against its emote scope, which holds through a roll,
+   * never against the write target, which is withdrawn while the next video is being read.
+   */
+  #tokenize(fragments: Fragment[]): Fragment[] {
+    return this.#emotes.tokenize(fragments, 'youtube', this.#emoteChannelId)
   }
 
   /** The creator channel (id + name) this chat belongs to, once `basic_info` has resolved both. */
@@ -381,7 +396,7 @@ export class YouTubeSource extends BaseChatSource {
     })
     const messages = parseReplyThread(this.id, response.data)
     for (const message of messages) {
-      message.fragments = this.#emotes.tokenize(message.fragments, 'youtube', this.#channelId)
+      message.fragments = this.#tokenize(message.fragments)
     }
     return messages
   }
@@ -439,11 +454,7 @@ export class YouTubeSource extends BaseChatSource {
     }
     for (const entry of activity.history) {
       if (entry.kind === 'message') {
-        entry.message.fragments = this.#emotes.tokenize(
-          entry.message.fragments,
-          'youtube',
-          this.#channelId
-        )
+        entry.message.fragments = this.#tokenize(entry.message.fragments)
       }
     }
     return activity
@@ -701,6 +712,7 @@ export class YouTubeSource extends BaseChatSource {
     }
     this.#videoId = videoId
     this.#channelId = broadcaster
+    this.#emoteChannelId = broadcaster
     this.#connected = true
     if (broadcaster !== undefined && basic.author !== undefined && basic.author !== '') {
       // The owner link on the watch page carries the channel's canonical URL, which for a channel
@@ -885,7 +897,7 @@ export class YouTubeSource extends BaseChatSource {
           return
         }
         for (const message of messages) {
-          message.fragments = this.#emotes.tokenize(message.fragments, 'youtube', this.#channelId)
+          message.fragments = this.#tokenize(message.fragments)
           this.emitMessage(message)
         }
       },
@@ -894,7 +906,7 @@ export class YouTubeSource extends BaseChatSource {
           return
         }
         for (const message of replacements) {
-          message.fragments = this.#emotes.tokenize(message.fragments, 'youtube', this.#channelId)
+          message.fragments = this.#tokenize(message.fragments)
           this.emitReplace(message)
         }
       },

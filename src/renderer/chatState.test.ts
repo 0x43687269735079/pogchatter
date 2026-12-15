@@ -517,6 +517,43 @@ describe('the renderer buffer and main’s replay ring', () => {
       ['c', undefined, undefined, 'new account']
     ])
   })
+
+  it('end in the same rows after a fragment refresh, with only the fragments changed', () => {
+    const held: ChatMessage = { ...message('h', 'youtube:c', 'u3'), held: { actions: [] } }
+    const fresh = (text: string): ChatMessage['fragments'] => [{ type: 'text', text }]
+    const events: ChatEvent[] = [
+      messageEvent('a'),
+      { kind: 'message', channelId: 'youtube:c', message: held },
+      messageEvent('b'),
+      messageEvent('c'),
+      { kind: 'clear', channelId: 'youtube:c', target: { messageId: 'b' } },
+      {
+        kind: 'fragments',
+        channelId: 'youtube:c',
+        rows: [
+          { id: 'gone', fragments: fresh('never shown') },
+          { id: 'b', fragments: fresh('b again') },
+          { id: 'h', fragments: fresh('h again') },
+          { id: 'a', fragments: fresh('a again') }
+        ]
+      }
+    ]
+    const ring = new EventBacklog(() => 500)
+    for (const event of structuredClone(events)) {
+      ring.record(event)
+    }
+    const replay = ring
+      .snapshot()
+      .flatMap((event) => (event.kind === 'message' ? [event.message] : []))
+    const buffer = applyEventsToMessages({}, structuredClone(events), 500)['youtube:c']
+    expect(replay).toEqual(buffer)
+    expect(buffer).toEqual([
+      { ...message('a'), fragments: fresh('a again') },
+      { ...held, fragments: fresh('h again') },
+      { ...message('b'), fragments: fresh('b again'), deleted: true },
+      message('c')
+    ])
+  })
 })
 
 describe('resolveHeldMessage', () => {

@@ -19,11 +19,67 @@ type EmoteIndex = Map<string, ResolvedEmote>
 /** A loadable emote scope: the platform + channel id a third-party set loads under. */
 export type EmoteScope = { platform: Platform; channelId: string }
 
-/** What {@link EmoteEngine.onIndexChanged} reports: one channel scope, or the everywhere layer. */
-export type IndexChange = EmoteScope | 'shared'
+/**
+ * What {@link EmoteEngine.onIndexChanged} reports: one channel scope, or `'all'` when something
+ * every column resolves against changed.
+ */
+export type IndexChange = EmoteScope | 'all'
+
+/** Where a column gets an emote from, in precedence order. */
+export type EmoteOrigin = 'channel' | 'linked' | 'user' | 'global'
+
+/** What the engine reads about the open columns, each time it resolves one. */
+export interface ColumnInputs {
+  /** The scopes of the same streamer's other open columns; never `scope` itself. */
+  linkedScopes: (scope: EmoteScope) => readonly EmoteScope[]
+}
 
 interface ScopeTag {
   scope: 'global' | 'channel' | 'library'
+}
+
+/** The emote indexes one column resolves against, read when the view is built. */
+interface ColumnView {
+  own: EmoteIndex | undefined
+  /** The linked scopes that have loaded, ordered by scope key. */
+  linked: EmoteIndex[]
+  user: EmoteIndex
+  global: EmoteIndex
+  twitchChannel: EmoteIndex | undefined
+  twitchGlobal: EmoteIndex
+  youtubeEmojis: EmoteIndex | undefined
+}
+
+function scopeKey(scope: EmoteScope): string {
+  return `${scope.platform}:${scope.channelId}`
+}
+
+/** Plain code-unit order, the same on every machine and locale. */
+function compareCodeUnits(a: string, b: string): number {
+  if (a === b) {
+    return 0
+  }
+  return a < b ? -1 : 1
+}
+
+/** The emote `code` renders as in a column, taking the first layer that has it. */
+function lookup(view: ColumnView, code: string): ResolvedEmote | undefined {
+  const own = view.own?.get(code)
+  if (own !== undefined) {
+    return own
+  }
+  for (const index of view.linked) {
+    const linked = index.get(code)
+    if (linked !== undefined) {
+      return linked
+    }
+  }
+  return (
+    view.user.get(code) ??
+    view.global.get(code) ??
+    view.twitchChannel?.get(code) ??
+    view.twitchGlobal.get(code)
+  )
 }
 
 /**
@@ -70,9 +126,11 @@ const RETRY_CAP_MS = 300_000
 // often than this.
 const NOT_FOUND_RECHECK_MS = 300_000
 
-// Every load rebuilds the shared library, so a burst of columns starting together would fan out one
-// 'shared' notification each. Coalesce them into one per window.
-const SHARED_NOTIFY_MS = 250
+// An 'all' notification re-tokenizes every column, and its causes come in bursts (columns opening
+// together at startup, a login loading several catalogues). Coalesce them into one per window.
+const ALL_NOTIFY_MS = 250
+
+const NO_LINKED_SCOPES: ColumnInputs = { linkedScopes: () => [] }
 
 /** What a skipped 7TV fetch yields: no set id (so no EventAPI watch) and no emotes. */
 function emptySevenTvSet(): SevenTvSet {
@@ -160,12 +218,12 @@ function mutateSevenTv(lists: ThirdPartyLists, change: SevenTvSetChange): void {
  * emotes (from Helix), and tokenizes message text against them. Loaded 7TV sets are
  * kept live by a lazily started EventAPI client (`SevenTvEvents`).
  *
- * Lookup precedence, highest first: the current channel's third-party emotes, the
- * shared "library" (every added channel's third-party emotes + this account's own,
- * applied in *every* column), third-party global, Twitch channel, Twitch global;
- * within a third-party scope it's FFZ < BTTV < 7TV. The library + Twitch global layers
- * render everywhere so a 7TV/Twitch emote typed in a YouTube chat still shows for any
- * pogchatter/extension viewer; per-channel layers apply only in their own column.
+ * Lookup precedence in a column, highest first: the column's own channel's third-party emotes;
+ * those of the channels linked to it (the same streamer's other open columns, in scope-key order);
+ * this account's own third-party emotes; third-party global; the Twitch channel's native emotes
+ * (own column only); Twitch global. Within one third-party source it's FFZ < BTTV < 7TV. The
+ * account's own emotes and both global layers render in every column, so a 7TV/Twitch emote typed
+ * in a YouTube chat still shows; another streamer's emotes render only in that streamer's columns.
  */
 export class EmoteEngine {
   #global: EmoteIndex = new Map()
@@ -176,10 +234,8 @@ export class EmoteEngine {
    * it was in flight, so a refresh that finished first is not overwritten by the older request.
    */
   readonly #loadGeneration = new Map<string, number>()
-  /** This account's own 7TV/BTTV/FFZ emotes (from its Twitch identity). */
+  /** This account's own 7TV/BTTV/FFZ emotes (from its Twitch identity); applied in every column. */
   #userEmotes: EmoteIndex = new Map()
-  /** Merged pool of every added channel's third-party emotes + #userEmotes; applied everywhere. */
-  #shared: EmoteIndex = new Map()
   /** Twitch global + this account's usable emotes (Helix); applied in every column. */
   #twitchGlobal: EmoteIndex = new Map()
   /** Twitch channel emotes keyed by room id; applied only in that Twitch channel. */
@@ -207,27 +263,31 @@ export class EmoteEngine {
   readonly #createSocket: SocketFactory | undefined
   readonly #providers: () => EmoteProviderSettings
   readonly #now: () => number
+  readonly #column: ColumnInputs
   /** Index-change subscribers; see {@link onIndexChanged}. */
   readonly #indexListeners = new Set<(changed: IndexChange) => void>()
-  /** The in-flight 'shared' coalescing window, if one is open. */
-  #sharedNotifyTimer: ReturnType<typeof setTimeout> | undefined
+  /** The in-flight 'all' coalescing window, if one is open. */
+  #allNotifyTimer: ReturnType<typeof setTimeout> | undefined
   #disposed = false
 
   constructor(
     createSocket?: SocketFactory,
     providers?: () => EmoteProviderSettings,
-    now?: () => number
+    now?: () => number,
+    column?: ColumnInputs
   ) {
     this.#createSocket = createSocket
     this.#providers = providers ?? ((): EmoteProviderSettings => ALL_PROVIDERS_ENABLED)
     this.#now = now ?? Date.now
+    this.#column = column ?? NO_LINKED_SCOPES
   }
 
   /**
    * Subscribe to emote-index changes so already-rendered messages can be re-tokenized: a channel's
    * set often finishes loading after its first messages (and the recent-messages backlog) arrived,
-   * and 7TV live updates land later still. Reports the channel scope whose index changed, or
-   * 'shared' for the layers that apply in every column. Returns the unsubscribe function.
+   * and 7TV live updates land later still. Reports the channel scope whose index changed (see
+   * {@link affects} for the columns that reaches), or 'all' when something every column resolves
+   * against changed. Returns the unsubscribe function.
    */
   onIndexChanged(listener: (changed: IndexChange) => void): () => void {
     this.#indexListeners.add(listener)
@@ -267,15 +327,41 @@ export class EmoteEngine {
     }
   }
 
-  /** Queue one 'shared' notification per {@link SHARED_NOTIFY_MS} window. */
-  #notifySharedChanged(): void {
-    if (this.#disposed || this.#sharedNotifyTimer !== undefined) {
+  /** Queue one 'all' notification per {@link ALL_NOTIFY_MS} window. */
+  #notifyAllChanged(): void {
+    if (this.#disposed || this.#allNotifyTimer !== undefined) {
       return
     }
-    this.#sharedNotifyTimer = setTimeout(() => {
-      this.#sharedNotifyTimer = undefined
-      this.#notifyIndexChanged('shared')
-    }, SHARED_NOTIFY_MS)
+    this.#allNotifyTimer = setTimeout(() => {
+      this.#allNotifyTimer = undefined
+      this.#notifyIndexChanged('all')
+    }, ALL_NOTIFY_MS)
+  }
+
+  /**
+   * Report that something the engine reads through {@link ColumnInputs} changed (columns opened,
+   * closed or re-linked), so every column's rows are resolved again. Coalesced like every 'all'.
+   */
+  resolutionInputsChanged(): void {
+    this.#notifyAllChanged()
+  }
+
+  /**
+   * Whether an index change reaches a column: every column for 'all'; otherwise the column on the
+   * changed scope and the columns linked to it. Only 'all' reaches a column with no scope yet.
+   */
+  affects(changed: IndexChange, column: EmoteScope | undefined): boolean {
+    if (changed === 'all') {
+      return true
+    }
+    if (column === undefined) {
+      return false
+    }
+    const changedKey = scopeKey(changed)
+    return (
+      scopeKey(column) === changedKey ||
+      this.#column.linkedScopes(column).some((linked) => scopeKey(linked) === changedKey)
+    )
   }
 
   #indexLists(lists: ThirdPartyLists): EmoteIndex {
@@ -301,8 +387,8 @@ export class EmoteEngine {
     this.#global = this.#indexLists(load.lists)
     this.#watchSevenTvSet(load.sevenTvSetId, 'global')
     logScopeLoad('global', load, isNotFound(load))
-    // The global layer applies in every column, so it rides the shared notification.
-    this.#notifySharedChanged()
+    // The global layer applies in every column.
+    this.#notifyAllChanged()
     this.#settleRetry('global', load.complete, () => this.loadGlobals())
   }
 
@@ -375,8 +461,8 @@ export class EmoteEngine {
 
   /**
    * Forget a channel (its column was removed): drop its index, lists, and re-fetch scope,
-   * stop its failure retries, unwatch its 7TV set, and rebuild the shared library so the
-   * channel's emotes stop tokenizing in the remaining columns.
+   * stop its failure retries, and unwatch its 7TV set. A channel that had loaded reports 'all', so
+   * the columns linked to it stop rendering its emotes.
    */
   releaseChannel(platform: Platform, channelId: string): void {
     const key = `${platform}:${channelId}`
@@ -389,7 +475,7 @@ export class EmoteEngine {
     // that load land, and a stale counter costs nothing.
     this.#unbindSevenTvScope(key)
     if (this.#channels.delete(key)) {
-      this.#rebuildShared()
+      this.#notifyAllChanged()
     }
   }
 
@@ -410,7 +496,6 @@ export class EmoteEngine {
     }
     this.#channelLists.set(key, load.lists)
     this.#channels.set(key, this.#indexLists(load.lists))
-    this.#rebuildShared()
     this.#watchSevenTvSet(load.sevenTvSetId, key)
     const notFound = isNotFound(load)
     this.#scopeState.set(key, { loadedAt: this.#now(), notFound })
@@ -420,7 +505,7 @@ export class EmoteEngine {
     this.#settleRetry(key, load.complete, () => this.#loadChannel(key, scope))
   }
 
-  /** Load this account's own 7TV/BTTV/FFZ emotes (from its Twitch id) into the shared pool. */
+  /** Load this account's own 7TV/BTTV/FFZ emotes (from its Twitch id), for every column. */
   async loadUserEmotes(platform: Platform, channelId: string): Promise<void> {
     const scope = { platform, channelId }
     this.#userScope = scope
@@ -444,7 +529,7 @@ export class EmoteEngine {
     this.#unbindSevenTvScope('user')
     this.#userLists = load.lists
     this.#userEmotes = this.#indexLists(load.lists)
-    this.#rebuildShared()
+    this.#notifyAllChanged()
     this.#watchSevenTvSet(load.sevenTvSetId, 'user')
     logScopeLoad('user', load, isNotFound(load))
     this.#settleRetry('user', load.complete, () => this.#loadUser(scope))
@@ -456,7 +541,7 @@ export class EmoteEngine {
     this.#userScope = undefined
     this.#userLists = undefined
     this.#userEmotes = new Map()
-    this.#rebuildShared()
+    this.#notifyAllChanged()
   }
 
   /** After a load: a complete one ends the scope's retry cycle, an incomplete one (re)schedules. */
@@ -512,9 +597,10 @@ export class EmoteEngine {
    * Re-apply the emote-provider toggles at runtime: a disabled provider's emotes drop out of
    * every scope immediately (and the 7TV EventAPI socket stops when 7TV is off); re-enabled
    * providers are re-fetched for everything already loaded — globals, every ensured channel,
-   * the account's own emotes — restarting the 7TV socket as its sets re-bind. Already-rendered
-   * messages keep their emote fragments (they were tokenized at arrival); only future messages
-   * reflect a toggle. Never rejects: a failed re-fetch leaves that scope's filtered emotes.
+   * the account's own emotes — restarting the 7TV socket as its sets re-bind. Each step reports
+   * an index change, so a subscriber re-tokenizing its buffered messages makes rows already
+   * rendered follow the toggle too. Never rejects: a failed re-fetch leaves that scope's filtered
+   * emotes.
    */
   async applyProviderSettings(): Promise<void> {
     // Re-index what's already loaded so a disabled provider's emotes vanish immediately, before the
@@ -528,7 +614,7 @@ export class EmoteEngine {
     if (this.#userLists !== undefined) {
       this.#userEmotes = this.#indexLists(this.#userLists)
     }
-    this.#rebuildShared()
+    this.#notifyAllChanged()
     await this.refreshEmotes()
   }
 
@@ -572,9 +658,9 @@ export class EmoteEngine {
       clearTimeout(timer)
     }
     this.#recheckTimers.clear()
-    if (this.#sharedNotifyTimer !== undefined) {
-      clearTimeout(this.#sharedNotifyTimer)
-      this.#sharedNotifyTimer = undefined
+    if (this.#allNotifyTimer !== undefined) {
+      clearTimeout(this.#allNotifyTimer)
+      this.#allNotifyTimer = undefined
     }
     this.#sevenTvEvents?.stop()
     this.#sevenTvEvents = undefined
@@ -622,54 +708,32 @@ export class EmoteEngine {
     if (scopes === undefined) {
       return
     }
-    let sharedDirty = false
     for (const scope of scopes) {
       if (scope === 'global' && this.#globalLists !== undefined) {
         mutateSevenTv(this.#globalLists, change)
         this.#global = this.#indexLists(this.#globalLists)
-        // Global emotes apply in every column, so they report as the everywhere layer.
-        this.#notifySharedChanged()
+        // Global emotes apply in every column.
+        this.#notifyAllChanged()
       } else if (scope === 'user' && this.#userLists !== undefined) {
         mutateSevenTv(this.#userLists, change)
         this.#userEmotes = this.#indexLists(this.#userLists)
-        sharedDirty = true
+        // So do the account's own.
+        this.#notifyAllChanged()
       } else {
         const lists = this.#channelLists.get(scope)
         if (lists !== undefined) {
           mutateSevenTv(lists, change)
           this.#channels.set(scope, this.#indexLists(lists))
           this.#notifyScopeKey(scope)
-          sharedDirty = true
         }
       }
     }
-    if (sharedDirty) {
-      this.#rebuildShared()
-    }
-  }
-
-  /**
-   * Rebuild the shared library = every added channel's third-party emotes + the user's own, and
-   * report it (coalesced) since it applies in every column.
-   */
-  #rebuildShared(): void {
-    const shared: EmoteIndex = new Map()
-    for (const index of this.#channels.values()) {
-      for (const [code, emote] of index) {
-        shared.set(code, emote)
-      }
-    }
-    for (const [code, emote] of this.#userEmotes) {
-      shared.set(code, emote)
-    }
-    this.#shared = shared
-    this.#notifySharedChanged()
   }
 
   /** Set the Twitch global + user emote catalog (Helix), or clear it on logout. */
   setTwitchGlobal(emotes: ResolvedEmote[]): void {
     this.#twitchGlobal = buildIndex([emotes])
-    this.#notifySharedChanged()
+    this.#notifyAllChanged()
   }
 
   /** Set a Twitch channel's native emotes (Helix), keyed by room id. */
@@ -681,7 +745,7 @@ export class EmoteEngine {
   clearTwitch(): void {
     this.#twitchGlobal = new Map()
     this.#twitchChannels.clear()
-    this.#notifySharedChanged()
+    this.#notifyAllChanged()
   }
 
   /**
@@ -694,9 +758,46 @@ export class EmoteEngine {
   }
 
   /**
-   * All emotes in effect for a scope, tagged `channel` or `global`. A channel emote
-   * shadows a global one with the same code (matching tokenize precedence), so each
-   * code appears once.
+   * The indexes a column resolves against right now. `tokenize`, `tokenizerFor` and `list` all read
+   * a column through this, and the links are read on every call, so none of them can hold a link
+   * that has since moved. A column with no scope yet has no own, linked or native channel layer.
+   */
+  #viewFor(scope: EmoteScope | undefined): ColumnView {
+    return {
+      own: scope === undefined ? undefined : this.#channels.get(scopeKey(scope)),
+      linked: scope === undefined ? [] : this.#linkedIndexes(scope),
+      user: this.#userEmotes,
+      global: this.#global,
+      twitchChannel:
+        scope?.platform === 'twitch' ? this.#twitchChannels.get(scope.channelId) : undefined,
+      twitchGlobal: this.#twitchGlobal,
+      youtubeEmojis:
+        scope?.platform === 'youtube' ? this.#youtubeEmojis.get(scope.channelId) : undefined
+    }
+  }
+
+  /**
+   * The loaded indexes of the scopes linked to `scope`, ordered by scope key whatever order the
+   * links arrive in, so a code two of them define resolves the same on every call.
+   */
+  #linkedIndexes(scope: EmoteScope): EmoteIndex[] {
+    const indexes: EmoteIndex[] = []
+    const keys = this.#column.linkedScopes(scope).map(scopeKey).sort(compareCodeUnits)
+    for (const key of keys) {
+      const index = this.#channels.get(key)
+      if (index !== undefined) {
+        indexes.push(index)
+      }
+    }
+    return indexes
+  }
+
+  /**
+   * All emotes a column can use, each code once, the first source that has it winning: the
+   * column's own third-party, Twitch channel and YouTube member emotes tagged `channel`; its
+   * linked channels' and the account's own tagged `library`; third-party and Twitch global tagged
+   * `global`. With no scope, only the layers every column has: the account's own and the two
+   * global ones.
    */
   list(scope?: EmoteScope): Array<ResolvedEmote & ScopeTag> {
     const out: Array<ResolvedEmote & ScopeTag> = []
@@ -712,75 +813,63 @@ export class EmoteEngine {
         }
       }
     }
-    const channelIndex =
-      scope === undefined ? undefined : this.#channels.get(`${scope.platform}:${scope.channelId}`)
-    const twitchChannelIndex =
-      scope?.platform === 'twitch' ? this.#twitchChannels.get(scope.channelId) : undefined
-    const youtubeEmojiIndex =
-      scope?.platform === 'youtube' ? this.#youtubeEmojis.get(scope.channelId) : undefined
-    push(channelIndex, 'channel')
-    push(twitchChannelIndex, 'channel')
-    push(youtubeEmojiIndex, 'channel')
-    push(this.#shared, 'library')
-    push(this.#global, 'global')
-    push(this.#twitchGlobal, 'global')
+    const view = this.#viewFor(scope)
+    push(view.own, 'channel')
+    push(view.twitchChannel, 'channel')
+    push(view.youtubeEmojis, 'channel')
+    for (const index of view.linked) {
+      push(index, 'library')
+    }
+    push(view.user, 'library')
+    push(view.global, 'global')
+    push(view.twitchGlobal, 'global')
     return out
   }
 
   tokenize(fragments: Fragment[], platform: Platform, channelId: string | undefined): Fragment[] {
-    const channelIndex =
-      channelId === undefined ? undefined : this.#channels.get(`${platform}:${channelId}`)
-    const twitchChannelIndex =
-      platform === 'twitch' && channelId !== undefined
-        ? this.#twitchChannels.get(channelId)
-        : undefined
+    return this.tokenizerFor(platform, channelId)(fragments)
+  }
+
+  /**
+   * A tokenizer for one column, resolved once: use it for a batch of that column's messages, so the
+   * column's links are read once rather than once per message. It reflects the indexes and links as
+   * they were when it was made; make a new one for each batch.
+   */
+  tokenizerFor(
+    platform: Platform,
+    channelId: string | undefined
+  ): (fragments: Fragment[]) => Fragment[] {
+    const view = this.#viewFor(channelId === undefined ? undefined : { platform, channelId })
     if (
-      this.#global.size === 0 &&
-      this.#shared.size === 0 &&
-      this.#twitchGlobal.size === 0 &&
-      channelIndex === undefined &&
-      twitchChannelIndex === undefined
+      view.own === undefined &&
+      view.linked.length === 0 &&
+      view.user.size === 0 &&
+      view.global.size === 0 &&
+      view.twitchChannel === undefined &&
+      view.twitchGlobal.size === 0
     ) {
-      return fragments
+      return (fragments) => fragments
     }
-    const result: Fragment[] = []
-    for (const fragment of fragments) {
-      if (fragment.type === 'text' && fragment.verbatim !== true) {
-        this.#tokenizeText(fragment.text, channelIndex, twitchChannelIndex, result)
-      } else {
-        result.push(fragment)
+    return (fragments) => {
+      const result: Fragment[] = []
+      for (const fragment of fragments) {
+        if (fragment.type === 'text' && fragment.verbatim !== true) {
+          this.#tokenizeText(fragment.text, view, result)
+        } else {
+          result.push(fragment)
+        }
       }
+      return result
     }
-    return result
   }
 
-  #lookup(
-    code: string,
-    channelIndex: EmoteIndex | undefined,
-    twitchChannelIndex: EmoteIndex | undefined
-  ): ResolvedEmote | undefined {
-    return (
-      channelIndex?.get(code) ??
-      this.#shared.get(code) ??
-      this.#global.get(code) ??
-      twitchChannelIndex?.get(code) ??
-      this.#twitchGlobal.get(code)
-    )
-  }
-
-  #tokenizeText(
-    text: string,
-    channelIndex: EmoteIndex | undefined,
-    twitchChannelIndex: EmoteIndex | undefined,
-    out: Fragment[]
-  ): void {
+  #tokenizeText(text: string, view: ColumnView, out: Fragment[]): void {
     let buffer = ''
     for (const piece of text.split(/(\s+)/)) {
       if (piece === '') {
         continue
       }
-      const emote =
-        piece.trim() === '' ? undefined : this.#lookup(piece, channelIndex, twitchChannelIndex)
+      const emote = piece.trim() === '' ? undefined : lookup(view, piece)
       if (emote === undefined) {
         buffer += piece
         continue
@@ -795,7 +884,8 @@ export class EmoteEngine {
         url: emote.url,
         provider: emote.provider,
         zeroWidth: emote.zeroWidth,
-        animated: emote.animated
+        animated: emote.animated,
+        matched: true
       })
     }
     if (buffer !== '') {

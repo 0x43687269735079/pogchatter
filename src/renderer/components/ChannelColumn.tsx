@@ -10,6 +10,8 @@ import {
 import type {
   ChannelInfo,
   ChatMessage,
+  EmoteProviderSettings,
+  Favourite,
   HeldActionHandler,
   HiddenSevenTvSet,
   SendReply
@@ -81,6 +83,12 @@ interface ChannelColumnProps {
   hiddenSevenTvSets: readonly HiddenSevenTvSet[]
   /** Hide a source's 7TV set in a channel, or show it again, through the settings. */
   onToggleHiddenSevenTvSet: (entry: HiddenSevenTvSet) => void
+  /** The settings' favourites, shared by every column's picker. */
+  favourites: readonly Favourite[]
+  /** Star an emote or emoji, or unstar it, through the settings. */
+  onToggleFavourite: (favourite: Favourite) => void
+  /** The settings' emote providers, for the picker's favourite snapshots. */
+  emoteProviders: EmoteProviderSettings
 }
 
 interface ContextMenuState {
@@ -117,7 +125,10 @@ export function ChannelColumn({
   jumpTo,
   onJumpHandled,
   hiddenSevenTvSets,
-  onToggleHiddenSevenTvSet
+  onToggleHiddenSevenTvSet,
+  favourites,
+  onToggleFavourite,
+  emoteProviders
 }: ChannelColumnProps): ReactElement {
   const sectionRef = useRef<HTMLElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -508,15 +519,27 @@ export function ChannelColumn({
           <EmojiPicker
             catalog={emoji.catalog}
             columnEmotes={emoji.columnEmotes}
+            favourites={favourites}
+            emoteProviders={emoteProviders}
+            onToggleFavourite={onToggleFavourite}
             hiddenSetCount={hiddenSevenTvSets.length}
             onToggleHiddenSet={onToggleHiddenSevenTvSet}
-            onPick={(insert) => {
-              emoji.insertText(insert)
-            }}
+            onPick={
+              canSend
+                ? (insert) => {
+                    emoji.insertText(insert)
+                  }
+                : undefined
+            }
             onClose={() => {
-              // An explicit close (✕ or Escape) hands focus back to the composer caret.
+              // An explicit close (✕ or Escape) hands focus back to the composer caret, or to the
+              // picker button when the composer is disabled and cannot take focus.
               setPickerOpen(false)
-              inputRef.current?.focus()
+              if (canSend) {
+                inputRef.current?.focus()
+              } else {
+                emoteButtonRef.current?.focus()
+              }
             }}
           />
         ) : null}
@@ -612,7 +635,6 @@ export function ChannelColumn({
             ref={emoteButtonRef}
             type="button"
             className="emo"
-            disabled={!canSend}
             aria-label="Emoji picker"
             onClick={() => {
               if (!pickerOpen) {

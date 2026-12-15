@@ -17,6 +17,7 @@ import {
   DEFAULT_SETTINGS,
   type AccountAgeSettings,
   type BanRule,
+  type Favourite,
   type HiddenSevenTvSet,
   type HighlightRule,
   type ModerationRule,
@@ -63,7 +64,7 @@ import { YouTubeLoginModal } from '@renderer/components/YouTubeLoginModal'
 import { seenIdCapacity, SeenMessageIds } from '@renderer/chatEvents'
 import { ingestChatBatch, type IngestResult } from '@renderer/chatIngestion'
 import { BacklogGate } from '@renderer/backlogGate'
-import { toggleHiddenSet } from '@renderer/favourites'
+import { toggleFavourite, toggleHiddenSet } from '@renderer/favourites'
 import { applyEventsToChannels, type MessageMap, resolveHeldMessage } from '@renderer/chatState'
 import {
   DONATIONS_COLUMN_ID,
@@ -967,6 +968,12 @@ export function App(): ReactElement {
     })
   }
 
+  // Star an emote or emoji in the picker, or unstar it, against the latest list (same
+  // anti-clobber pattern).
+  function toggleFavouriteEntry(favourite: Favourite): void {
+    updateSettings({ favourites: toggleFavourite(settingsRef.current.favourites, favourite) })
+  }
+
   // Add/remove a user-card Monitor entry against the latest list (same anti-clobber pattern).
   function toggleMonitoredUser(platform: Platform, userId: string, handle: string): void {
     const monitored = settingsRef.current.monitoredUsers
@@ -1129,6 +1136,9 @@ export function App(): ReactElement {
           onJumpHandled={consumeJump}
           hiddenSevenTvSets={settings.hiddenSevenTvSets}
           onToggleHiddenSevenTvSet={toggleHiddenSevenTvSet}
+          favourites={settings.favourites}
+          onToggleFavourite={toggleFavouriteEntry}
+          emoteProviders={settings.emoteProviders}
         />
       )
     }

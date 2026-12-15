@@ -1546,8 +1546,15 @@ body,
   grid-template-columns: repeat(auto-fill, 30px);
   gap: 2px;
   align-content: start;
+  /* fits the set header: 5px + 3px padding, its 19px Hide/Show button, 1px border */
+  --pc-sethead-h: 28px;
+}
+/* a keyboard-selected cell scrolled into view stops below the sticky set header, not under it */
+.pc-picker-grid:has(> .pc-picker-sethead) {
+  scroll-padding-top: var(--pc-sethead-h);
 }
 .pc-picker-cell {
+  position: relative;
   width: 30px;
   height: 30px;
   border: none;
@@ -1562,6 +1569,30 @@ body,
 .pc-picker-cell:hover {
   background: var(--sel);
 }
+/* a favourite this column can't use: greyed, inserts nothing, can still be unstarred */
+.pc-picker-cell.off {
+  cursor: default;
+  opacity: 0.4;
+  filter: grayscale(1);
+}
+.pc-picker-star {
+  position: absolute;
+  top: -1px;
+  right: 0;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--accent);
+  pointer-events: none;
+}
+/* a snapshot image that no longer loads falls back to the emote's code */
+.pc-picker-code {
+  max-width: 28px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+  color: var(--dim);
+}
 .pc-picker-sethead {
   grid-column: 1 / -1;
   display: flex;
@@ -1569,6 +1600,10 @@ body,
   gap: 6px;
   position: sticky;
   top: -6px;
+  /* above the cells (position: relative, later in the tree) that scroll under it */
+  z-index: 1;
+  box-sizing: border-box;
+  min-height: var(--pc-sethead-h);
   padding: 5px 2px 3px;
   margin-top: 2px;
   background: var(--bgElev);
@@ -1596,6 +1631,18 @@ body,
   font-size: var(--fs-ui);
   padding: 14px;
   text-align: center;
+}
+/* the last star or hide outcome, under the grid; takes no room while empty */
+.pc-picker-status {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border-top: 1px solid var(--rule);
+  color: var(--dim);
+  font-size: var(--fs-ui);
+}
+.pc-picker-status:empty {
+  padding: 0;
+  border-top: none;
 }
 .pc-replybar {
   display: flex;

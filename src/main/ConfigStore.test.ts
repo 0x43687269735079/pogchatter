@@ -10,7 +10,12 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PREBAN_RESTART_NOTE } from '@shared/model'
+import {
+  type AppSettings,
+  MAX_FAVOURITES,
+  MAX_HIDDEN_SEVENTV_SETS,
+  PREBAN_RESTART_NOTE
+} from '@shared/model'
 
 // ConfigStore reads/writes a real config.json under Electron's userData dir; point that at a temp
 // dir (cross-platform via os.tmpdir — imported dynamically because hoisted code runs before the
@@ -64,7 +69,9 @@ const DEFAULTS = {
   donationsPanel: true,
   donationStreamers: [],
   chatterStats: true,
-  alwaysShowModerationPanel: false
+  alwaysShowModerationPanel: false,
+  favourites: [],
+  hiddenSevenTvSets: []
 }
 
 // setSettings now answers with a save result (written, or why not) around the settings it holds;
@@ -319,6 +326,280 @@ describe('ConfigStore donation settings', () => {
     // A garbage value must never reach the rate request — the previous good value stands.
     expect(store.setSettings({ baseCurrency: 'pounds' } as never).settings.baseCurrency).toBe('GBP')
     expect(store.setSettings({ baseCurrency: 42 } as never).settings.baseCurrency).toBe('GBP')
+  })
+})
+
+/** The settings a fresh store reads from a config file holding `settings`. */
+function loadedFrom(settings: unknown): AppSettings {
+  writeFileSync(CONFIG, JSON.stringify({ channels: [], settings }))
+  return new ConfigStore().settings()
+}
+
+/** The settings a store with no config file holds after `patch` is saved. */
+function savedFrom(patch: unknown): AppSettings {
+  rmSync(CONFIG, { force: true })
+  return new ConfigStore().setSettings(patch as never).settings
+}
+
+const EMOJI = { kind: 'emoji', native: '😀' } as const
+const EMOTE = {
+  kind: 'emote',
+  code: 'PogBlob',
+  provider: '7tv',
+  url: 'https://cdn.7tv.app/emote/01J0000000000000000000000A/1x.webp',
+  animated: true
+} as const
+const TWITCH_EMOTE = {
+  kind: 'emote',
+  code: 'TestKappa',
+  provider: 'twitch',
+  url: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0',
+  animated: false
+} as const
+const HTTPS_PREFIX = 'https://cdn.7tv.app/'
+
+describe('ConfigStore favourites', () => {
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a number', 7],
+    ['a string', '😀'],
+    ['an object', EMOJI]
+  ])('ignores a favourites value that is %s', (_label, value) => {
+    expect(loadedFrom({ favourites: value }).favourites).toEqual([])
+    const store = new ConfigStore()
+    store.setSettings({ favourites: [EMOJI] })
+    expect(store.setSettings({ favourites: value } as never).settings.favourites).toEqual([EMOJI])
+  })
+
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a number', 7],
+    ['a string', 'PogBlob'],
+    ['a nested array', [EMOJI]],
+    ['an unknown kind', { ...EMOJI, kind: 'sticker' }],
+    ['an empty emoji', { kind: 'emoji', native: '' }],
+    ['an emoji of 33 code units', { kind: 'emoji', native: `${'😀'.repeat(16)}a` }],
+    ['an emoji with a space', { kind: 'emoji', native: '😀 😀' }],
+    ['an emoji with a no-break space', { kind: 'emoji', native: '😀 ' }],
+    ['a non-string emoji', { kind: 'emoji', native: 128_512 }],
+    ['an empty code', { ...EMOTE, code: '' }],
+    ['a code with a space', { ...EMOTE, code: 'Pog Blob' }],
+    ['a code with a tab', { ...EMOTE, code: 'Pog\tBlob' }],
+    ['a code with a newline', { ...EMOTE, code: 'PogBlob\n' }],
+    ['a code of 101 characters', { ...EMOTE, code: 'a'.repeat(101) }],
+    ['an unknown provider', { ...EMOTE, provider: 'kick' }],
+    ['a missing provider', { ...EMOTE, provider: undefined }],
+    ['an http url', { ...EMOTE, url: 'http://cdn.7tv.app/emote/x/1x.webp' }],
+    ['a url with a username', { ...EMOTE, url: 'https://user@cdn.7tv.app/emote/x/1x.webp' }],
+    ['a url with a password', { ...EMOTE, url: 'https://:secret@cdn.7tv.app/emote/x/1x.webp' }],
+    ['a credentialed url', { ...EMOTE, url: 'https://user:secret@cdn.7tv.app/x.webp' }],
+    ['a data url', { ...EMOTE, url: 'data:image/png;base64,AAAA' }],
+    ['a relative url', { ...EMOTE, url: '/emote/x/1x.webp' }],
+    ['an https url on another host', { ...EMOTE, url: 'https://images.example.com/x.webp' }],
+    ['an https url on a look-alike host', { ...EMOTE, url: 'https://cdn.7tv.app.example.com/x' }],
+    [
+      'an https url on a name ending in an approved host',
+      { ...EMOTE, url: 'https://xcdn.7tv.app/x' }
+    ],
+    ['a url of 2,049 characters', { ...EMOTE, url: HTTPS_PREFIX.padEnd(2049, 'a') }],
+    ['a non-boolean animated', { ...EMOTE, animated: 'true' }],
+    ['a missing animated', { ...EMOTE, animated: undefined }]
+  ])('drops a favourite that is %s and keeps the valid ones', (_label, bad) => {
+    const list = [EMOJI, bad, EMOTE]
+    expect(loadedFrom({ favourites: list }).favourites).toEqual([EMOJI, EMOTE])
+    expect(savedFrom({ favourites: list }).favourites).toEqual([EMOJI, EMOTE])
+  })
+
+  it('keeps an emote whose url is on an approved emote host or a subdomain of one', () => {
+    const list = [
+      EMOTE,
+      TWITCH_EMOTE,
+      { ...EMOTE, code: 'TestBttv', provider: 'bttv', url: 'https://cdn.betterttv.net/emote/x/1x' },
+      { ...EMOTE, code: 'TestFfz', provider: 'ffz', url: 'https://cdn.frankerfacez.com/emote/1/1' },
+      { ...EMOTE, code: ':test:', provider: 'youtube', url: 'https://yt3.ggpht.com/x=w24-h24' }
+    ]
+    expect(loadedFrom({ favourites: list }).favourites).toEqual(list)
+    expect(savedFrom({ favourites: list }).favourites).toEqual(list)
+  })
+
+  it('keeps entries at the length limits', () => {
+    const list = [
+      { kind: 'emoji', native: '😀'.repeat(16) },
+      { kind: 'emoji', native: '👩‍💻' },
+      { ...EMOTE, code: 'a'.repeat(100) },
+      { ...EMOTE, code: '😀'.repeat(100) },
+      { ...TWITCH_EMOTE, url: HTTPS_PREFIX.padEnd(2048, 'a') }
+    ]
+    expect(loadedFrom({ favourites: list }).favourites).toEqual(list)
+    expect(savedFrom({ favourites: list }).favourites).toEqual(list)
+  })
+
+  it('rebuilds an entry with __proto__ keys from its known fields only', () => {
+    const list = JSON.parse(
+      '[{"__proto__": {"kind": "emoji", "native": "x"}},' +
+        ' {"kind": "emoji", "native": "😀", "__proto__": {"polluted": true}, "extra": 1}]'
+    ) as unknown[]
+    for (const favourites of [
+      loadedFrom({ favourites: list }),
+      savedFrom({ favourites: list })
+    ].map((settings) => settings.favourites)) {
+      expect(favourites).toEqual([EMOJI])
+      expect(Object.getPrototypeOf(favourites[0])).toBe(Object.prototype)
+      expect(Object.keys(favourites[0] ?? {})).toEqual(['kind', 'native'])
+    }
+  })
+
+  it('keeps the first of each key, in the order added', () => {
+    const list = [
+      EMOTE,
+      EMOJI,
+      { ...EMOTE, provider: 'bttv', url: 'https://cdn.betterttv.net/emote/x/1x', animated: false },
+      TWITCH_EMOTE,
+      { ...EMOJI },
+      { kind: 'emoji', native: 'PogBlob' }
+    ]
+    const expected = [EMOTE, EMOJI, TWITCH_EMOTE, { kind: 'emoji', native: 'PogBlob' }]
+    expect(loadedFrom({ favourites: list }).favourites).toEqual(expected)
+    expect(savedFrom({ favourites: list }).favourites).toEqual(expected)
+  })
+
+  it(`keeps the first ${MAX_FAVOURITES} distinct favourites, after dropping repeats`, () => {
+    const distinct = Array.from({ length: MAX_FAVOURITES + 50 }, (_, index) => ({
+      ...EMOTE,
+      code: `Emote${index}`
+    }))
+    const list = distinct.flatMap((entry) => [entry, entry])
+    const expected = distinct.slice(0, MAX_FAVOURITES)
+    expect(loadedFrom({ favourites: list }).favourites).toEqual(expected)
+    expect(savedFrom({ favourites: list }).favourites).toEqual(expected)
+  })
+})
+
+const TWITCH_A = 'twitch:123456789'
+const TWITCH_B = 'twitch:98765'
+const YOUTUBE_A = 'youtube:UCaBcDeFgHiJkLmNoPqRsTuV'
+// Sorts before YOUTUBE_A by code unit ('Z' < 'a'), after it by localeCompare.
+const YOUTUBE_Z = 'youtube:UCZyXwVuTsRqPoNmLkJiHgFe'
+
+describe('ConfigStore hidden 7TV sets', () => {
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a number', 7],
+    ['a string', TWITCH_A],
+    ['an object', { channel: TWITCH_A, source: 'user' }]
+  ])('ignores a hiddenSevenTvSets value that is %s', (_label, value) => {
+    expect(loadedFrom({ hiddenSevenTvSets: value }).hiddenSevenTvSets).toEqual([])
+    const store = new ConfigStore()
+    const saved = [{ channel: TWITCH_A, source: 'user' }]
+    store.setSettings({ hiddenSevenTvSets: saved })
+    const result = store.setSettings({ hiddenSevenTvSets: value } as never)
+    expect(result.settings.hiddenSevenTvSets).toEqual(saved)
+  })
+
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a number', 7],
+    ['a string', `${TWITCH_A}|user`],
+    ['a nested array', [{ channel: TWITCH_A, source: 'user' }]],
+    ['a login-shaped channel', { channel: 'twitch:somestreamer', source: 'user' }],
+    ['a handle-shaped channel', { channel: 'youtube:@somestreamer', source: 'user' }],
+    [
+      'a channel with a YouTube id on Twitch',
+      { channel: 'twitch:UCaBcDeFgHiJkLmNoPqRsTuV', source: 'user' }
+    ],
+    ['a capitalised platform', { channel: 'Twitch:123456789', source: 'user' }],
+    ['an unknown platform', { channel: 'kick:123456789', source: 'user' }],
+    ['a channel with no platform', { channel: ':123456789', source: 'user' }],
+    ['a channel with no colon', { channel: 'twitch123456789', source: 'user' }],
+    ['a channel with no id', { channel: 'twitch:', source: 'user' }],
+    ['a channel split on its second colon', { channel: 'twitch:123:456', source: 'user' }],
+    ['a non-string channel', { channel: 123_456_789, source: 'user' }],
+    ['a missing source', { channel: TWITCH_A }],
+    ['a capitalised user source', { channel: TWITCH_A, source: 'User' }],
+    ['a login-shaped source', { channel: TWITCH_A, source: 'twitch:somestreamer' }],
+    ['an empty source', { channel: TWITCH_A, source: '' }]
+  ])('drops an entry that is %s and keeps the valid ones', (_label, bad) => {
+    const list = [
+      { channel: TWITCH_A, source: 'user' },
+      bad,
+      { channel: YOUTUBE_A, source: TWITCH_A }
+    ]
+    const expected = [
+      { channel: TWITCH_A, source: 'user' },
+      { channel: YOUTUBE_A, source: TWITCH_A }
+    ]
+    expect(loadedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
+    expect(savedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
+  })
+
+  it('rebuilds an entry with __proto__ keys from its known fields only', () => {
+    const list = JSON.parse(
+      `[{"__proto__": {"channel": "${TWITCH_A}", "source": "user"}},` +
+        ` {"channel": "${TWITCH_A}", "source": "user", "__proto__": {"x": 1}, "extra": 1}]`
+    ) as unknown[]
+    for (const sets of [
+      loadedFrom({ hiddenSevenTvSets: list }),
+      savedFrom({ hiddenSevenTvSets: list })
+    ].map((settings) => settings.hiddenSevenTvSets)) {
+      expect(sets).toEqual([{ channel: TWITCH_A, source: 'user' }])
+      expect(Object.getPrototypeOf(sets[0])).toBe(Object.prototype)
+      expect(Object.keys(sets[0] ?? {})).toEqual(['channel', 'source'])
+    }
+  })
+
+  it('sorts by channel then source in code-unit order, one per pair', () => {
+    const list = [
+      { channel: YOUTUBE_A, source: 'user' },
+      { channel: TWITCH_B, source: YOUTUBE_A },
+      { channel: YOUTUBE_Z, source: YOUTUBE_Z },
+      { channel: TWITCH_A, source: YOUTUBE_A },
+      { channel: TWITCH_B, source: TWITCH_B },
+      { channel: TWITCH_A, source: 'user' },
+      { channel: YOUTUBE_A, source: 'user' },
+      { channel: TWITCH_B, source: 'user' }
+    ]
+    const expected = [
+      { channel: TWITCH_A, source: 'user' },
+      { channel: TWITCH_A, source: YOUTUBE_A },
+      { channel: TWITCH_B, source: TWITCH_B },
+      { channel: TWITCH_B, source: 'user' },
+      { channel: TWITCH_B, source: YOUTUBE_A },
+      { channel: YOUTUBE_Z, source: YOUTUBE_Z },
+      { channel: YOUTUBE_A, source: 'user' }
+    ]
+    expect(loadedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
+    expect(savedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
+    const reversed = list.toReversed()
+    expect(savedFrom({ hiddenSevenTvSets: reversed }).hiddenSevenTvSets).toEqual(expected)
+  })
+
+  it(`keeps the first ${MAX_HIDDEN_SEVENTV_SETS} of the sorted order, after dropping repeats`, () => {
+    // Ids of one length, so code-unit order is numeric order.
+    const distinct = Array.from({ length: MAX_HIDDEN_SEVENTV_SETS + 100 }, (_, index) => ({
+      channel: `twitch:${10_000 + index}`,
+      source: 'user'
+    }))
+    const list = distinct.toReversed().flatMap((entry) => [entry, { ...entry }])
+    const expected = distinct.slice(0, MAX_HIDDEN_SEVENTV_SETS)
+    expect(loadedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
+    expect(savedFrom({ hiddenSevenTvSets: list }).hiddenSevenTvSets).toEqual(expected)
+  })
+})
+
+describe('ConfigStore favourites and hidden sets round trip', () => {
+  it('saves valid entries and reads them back unchanged, from memory and from the file', () => {
+    const favourites = [EMOTE, EMOJI, TWITCH_EMOTE]
+    const hiddenSevenTvSets = [
+      { channel: TWITCH_A, source: 'user' },
+      { channel: TWITCH_A, source: YOUTUBE_A },
+      { channel: YOUTUBE_A, source: YOUTUBE_A }
+    ]
+    const result = new ConfigStore().setSettings({ favourites, hiddenSevenTvSets })
+    expect(result).toEqual({ ok: true, settings: { ...DEFAULTS, favourites, hiddenSevenTvSets } })
+    const file = JSON.parse(readFileSync(CONFIG, 'utf8')) as { settings: AppSettings }
+    expect(file.settings.favourites).toEqual(favourites)
+    expect(file.settings.hiddenSevenTvSets).toEqual(hiddenSevenTvSets)
+    expect(new ConfigStore().settings()).toEqual({ ...DEFAULTS, favourites, hiddenSevenTvSets })
   })
 })
 

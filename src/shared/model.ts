@@ -738,7 +738,36 @@ export interface AppSettings {
    * a moderation term is set or the first held-for-review message arrives.
    */
   alwaysShowModerationPanel: boolean
+  /**
+   * The emote picker's favourites, in the order they were added; one per key, at most
+   * {@link MAX_FAVOURITES}.
+   */
+  favourites: Favourite[]
+  /**
+   * 7TV emote sets the user has hidden in a channel's columns, sorted by `channel` then `source`;
+   * one per pair, at most {@link MAX_HIDDEN_SEVENTV_SETS}.
+   */
+  hiddenSevenTvSets: HiddenSevenTvSet[]
 }
+
+/**
+ * A 7TV emote set hidden in one channel. `channel` is the scope key of the channel whose columns
+ * hide it (`twitch:<user id>` or `youtube:<channel id>`); `source` is `'user'` (the signed-in
+ * user's own set) or the scope key the set belongs to, which may be `channel` itself.
+ */
+export interface HiddenSevenTvSet {
+  channel: string
+  source: string
+}
+
+/**
+ * A favourite in the emote picker: an emoji by its native string, or an emote by its code. An
+ * emote favourite keeps a snapshot of how it looked (`provider`, `url`, `animated`), shown only
+ * while no loaded emote has that code.
+ */
+export type Favourite =
+  | { kind: 'emoji'; native: string }
+  | { kind: 'emote'; code: string; provider: EmoteProvider; url: string; animated: boolean }
 
 /**
  * Bounds for {@link AppSettings.bufferSize}. The ceiling is generous because off-screen rows render
@@ -748,6 +777,9 @@ export interface AppSettings {
 export const MIN_BUFFER_SIZE = 100
 export const MAX_BUFFER_SIZE = 5000
 export const DEFAULT_BUFFER_SIZE = 500
+/** Ceilings on {@link AppSettings.favourites} and {@link AppSettings.hiddenSevenTvSets}. */
+export const MAX_FAVOURITES = 200
+export const MAX_HIDDEN_SEVENTV_SETS = 500
 /**
  * The capacity of main's replay ring ({@link ../main/EventBacklog | EventBacklog}) until the
  * settings have loaded; twice this is the floor of the renderer's seen-id dedup window (see
@@ -800,7 +832,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   donationsPanel: true,
   donationStreamers: [],
   chatterStats: true,
-  alwaysShowModerationPanel: false
+  alwaysShowModerationPanel: false,
+  favourites: [],
+  hiddenSevenTvSets: []
 }
 
 /**

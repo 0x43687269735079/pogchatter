@@ -7,10 +7,15 @@ import {
   type BanRule,
   type ChatLogSettings,
   DEFAULT_SETTINGS,
+  type EmoteProvider,
+  type Favourite,
+  type HiddenSevenTvSet,
   type HighlightRule,
   MAX_BUFFER_SIZE,
   DEFAULT_AGE_DAYS,
+  MAX_FAVOURITES,
   MAX_FONT_SIZE,
+  MAX_HIDDEN_SEVENTV_SETS,
   MIN_BUFFER_SIZE,
   MIN_FONT_SIZE,
   type ModerationRule,
@@ -27,6 +32,7 @@ import { isAccountId } from '@shared/accountId'
 import { canonicalAuthorId } from '@shared/identity'
 import { MAX_PATTERN_LENGTH } from '@shared/patternMatch'
 import { normaliseStreamerKey } from '@shared/streamerKey'
+import { isApprovedEmoteUrl } from '@main/net/imageUrl'
 import { channelId, isPlatform } from '@main/sources/channelId'
 
 export interface PersistedChannel {
@@ -313,6 +319,138 @@ function sanitizeRawLog(value: unknown): RawLogSettings | undefined {
 /** A ceiling on the donation streamer list: a tab per streamer is the realistic scale. */
 const MAX_DONATION_STREAMERS = 200
 
+/** Every {@link EmoteProvider}; typed as a record so a new provider must be listed here. */
+const EMOTE_PROVIDERS: Readonly<Record<EmoteProvider, true>> = {
+  twitch: true,
+  youtube: true,
+  '7tv': true,
+  bttv: true,
+  ffz: true
+}
+
+function isEmoteProvider(value: unknown): value is EmoteProvider {
+  return typeof value === 'string' && Object.hasOwn(EMOTE_PROVIDERS, value)
+}
+
+const MAX_FAVOURITE_URL_LENGTH = 2048
+
+/** True for an approved emote image URL (see `isApprovedEmoteUrl`) of at most 2,048 characters. */
+function isFavouriteUrl(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= MAX_FAVOURITE_URL_LENGTH &&
+    isApprovedEmoteUrl(value)
+  )
+}
+
+/** A string of `min`–`max` units (as `measure` counts them) with no whitespace. */
+function isToken(value: unknown, max: number, measure: (text: string) => number): value is string {
+  if (typeof value !== 'string' || /\s/u.test(value)) {
+    return false
+  }
+  const length = measure(value)
+  return length >= 1 && length <= max
+}
+
+const codeUnits = (text: string): number => text.length
+const codePoints = (text: string): number => [...text].length
+
+/** One favourite from untrusted JSON, rebuilt from its known fields, or undefined if invalid. */
+function sanitizeFavourite(value: unknown): Favourite | undefined {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
+  }
+  const input = value as Record<string, unknown>
+  if (input['kind'] === 'emoji') {
+    const native = input['native']
+    return isToken(native, 32, codeUnits) ? { kind: 'emoji', native } : undefined
+  }
+  const { code, provider, url, animated } = input
+  if (
+    input['kind'] !== 'emote' ||
+    !isToken(code, 100, codePoints) ||
+    !isEmoteProvider(provider) ||
+    !isFavouriteUrl(url) ||
+    typeof animated !== 'boolean'
+  ) {
+    return undefined
+  }
+  return { kind: 'emote', code, provider, url, animated }
+}
+
+/**
+ * The valid favourites of a stored or submitted list, or undefined when it isn't a list. One per
+ * key (an emoji's native string, an emote's code), the first kept, in list order; at most
+ * {@link MAX_FAVOURITES}.
+ */
+function sanitizeFavourites(value: unknown): Favourite[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined
+  }
+  const byKey = new Map<string, Favourite>()
+  for (const entry of value) {
+    const favourite = sanitizeFavourite(entry)
+    if (favourite === undefined) {
+      continue
+    }
+    const key = favourite.kind === 'emoji' ? `emoji:${favourite.native}` : `emote:${favourite.code}`
+    if (!byKey.has(key)) {
+      byKey.set(key, favourite)
+    }
+  }
+  return [...byKey.values()].slice(0, MAX_FAVOURITES)
+}
+
+/** A scope key: `twitch:` or `youtube:` followed by that platform's account id. */
+function isScopeKey(value: unknown): value is string {
+  if (typeof value !== 'string') {
+    return false
+  }
+  const colon = value.indexOf(':')
+  const platform = value.slice(0, colon)
+  return colon > 0 && isPlatform(platform) && isAccountId(platform, value.slice(colon + 1))
+}
+
+/** One hidden 7TV set from untrusted JSON, rebuilt from its known fields, or undefined. */
+function sanitizeHiddenSevenTvSet(value: unknown): HiddenSevenTvSet | undefined {
+  if (typeof value !== 'object' || value === null) {
+    return undefined
+  }
+  const { channel, source } = value as Record<string, unknown>
+  if (!isScopeKey(channel) || (source !== 'user' && !isScopeKey(source))) {
+    return undefined
+  }
+  return { channel, source }
+}
+
+/** Plain code-unit order, so the stored order never depends on the locale. */
+function compareCodeUnits(a: string, b: string): number {
+  if (a === b) {
+    return 0
+  }
+  return a < b ? -1 : 1
+}
+
+/**
+ * The valid hidden 7TV sets of a stored or submitted list, or undefined when it isn't a list. One
+ * per (channel, source) pair, sorted by `channel` then `source`; the first
+ * {@link MAX_HIDDEN_SEVENTV_SETS} of that order.
+ */
+function sanitizeHiddenSevenTvSets(value: unknown): HiddenSevenTvSet[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined
+  }
+  const sorted = value
+    .map(sanitizeHiddenSevenTvSet)
+    .filter((entry): entry is HiddenSevenTvSet => entry !== undefined)
+    .sort((a, b) => compareCodeUnits(a.channel, b.channel) || compareCodeUnits(a.source, b.source))
+  const unique = sorted.filter((entry, index) => {
+    const previous = sorted[index - 1]
+    return previous?.channel !== entry.channel || previous.source !== entry.source
+  })
+  return unique.slice(0, MAX_HIDDEN_SEVENTV_SETS)
+}
+
 /** Keep only known setting keys with the right types, so a stale file or the renderer can't inject arbitrary config. */
 function sanitizeSettings(value: unknown): Partial<AppSettings> {
   if (typeof value !== 'object' || value === null) {
@@ -437,6 +575,14 @@ function sanitizeSettings(value: unknown): Partial<AppSettings> {
       .map((key) => normaliseStreamerKey(key))
       .filter((key) => key !== '')
     settings.donationStreamers = [...new Set(keys)].slice(0, MAX_DONATION_STREAMERS)
+  }
+  const favourites = sanitizeFavourites(input['favourites'])
+  if (favourites !== undefined) {
+    settings.favourites = favourites
+  }
+  const hiddenSevenTvSets = sanitizeHiddenSevenTvSets(input['hiddenSevenTvSets'])
+  if (hiddenSevenTvSets !== undefined) {
+    settings.hiddenSevenTvSets = hiddenSevenTvSets
   }
   return settings
 }

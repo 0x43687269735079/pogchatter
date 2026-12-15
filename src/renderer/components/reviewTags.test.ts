@@ -219,15 +219,14 @@ describe('a YouTube membership card as a line with an author', () => {
 describe('the reply item of the message menu', () => {
   const twitch = (over: Partial<ChatMessage> = {}): ChatMessage =>
     message({ platform: 'twitch', channelId: 'twitch:somechannel', ...over })
-  const offersReply = (target: ChatMessage, liveIds?: ReadonlySet<string>): boolean =>
+  const offersReply = (target: ChatMessage): boolean =>
     renderToStaticMarkup(
       createElement(MessageContextMenu, {
         message: target,
         x: 0,
         y: 0,
         onClose: () => undefined,
-        onReply: () => undefined,
-        liveIds
+        onReply: () => undefined
       })
     ).includes('>reply</button>')
 
@@ -242,10 +241,8 @@ describe('the reply item of the message menu', () => {
     expect(offersReply(twitch({ highlight: { kind: 'subscription' } }))).toBe(false)
   })
 
-  it('is offered on a Twitch history row only when its id also arrived live', () => {
+  it('is never offered on a Twitch history row', () => {
     expect(offersReply(twitch({ backlog: true }))).toBe(false)
-    expect(offersReply(twitch({ backlog: true }), new Set(['other']))).toBe(false)
-    expect(offersReply(twitch({ backlog: true }), new Set(['m1']))).toBe(true)
   })
 })
 

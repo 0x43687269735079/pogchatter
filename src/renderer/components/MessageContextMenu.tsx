@@ -11,8 +11,6 @@ import { canReplyToMessage } from '@shared/identity'
 import { wrapIndex } from '@renderer/listNav'
 import { clampMenuPosition } from '@renderer/overlayPosition'
 
-const NO_LIVE_IDS: ReadonlySet<string> = new Set()
-
 /** A duration in seconds as a human label (e.g. 10 → "10 seconds", 86400 → "24 hours"). */
 function formatDuration(seconds: number): string {
   if (seconds < 60) {
@@ -33,11 +31,6 @@ interface MessageContextMenuProps {
   onClose: () => void
   /** Reply affordance — omitted in read-only/monitor contexts. */
   onReply?: ((message: ChatMessage) => void) | undefined
-  /**
-   * Message ids the opener received live in this chat, which let a history row be a reply target.
-   * Omitted where no such record is kept: a history row is then never offered Reply.
-   */
-  liveIds?: Pick<ReadonlySet<string>, 'has'> | undefined
   /** Jump to the message in its own column — offered outside that column (views, modals). */
   onJump?: ((channelId: string, messageId?: string) => void) | undefined
   /** Open this author's "User activity" view; omitted inside that view to avoid nesting. */
@@ -64,7 +57,6 @@ export function MessageContextMenu({
   y,
   onClose,
   onReply,
-  liveIds,
   onJump,
   onUserActivity,
   onDonationReplies,
@@ -213,8 +205,8 @@ export function MessageContextMenu({
   }
 
   // No Reply on a row that can't be a reply parent: a system notice or self echo (ids the platform
-  // never saw), a removed line, a Twitch sub or gift card, an unvouched history row.
-  const hasReply = onReply !== undefined && canReplyToMessage(message, liveIds ?? NO_LIVE_IDS)
+  // never saw), a removed line, a Twitch sub or gift card, a Twitch history row.
+  const hasReply = onReply !== undefined && canReplyToMessage(message)
   const hasJump = onJump !== undefined
   // "User activity" compiles this author's seen messages locally, so it's offered on any real chat
   // line regardless of login/role (not on system event lines, which have no meaningful author).

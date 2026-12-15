@@ -169,44 +169,35 @@ describe('verifyAuthorIdentity', () => {
 })
 
 describe('canReplyToMessage', () => {
-  const none: ReadonlySet<string> = new Set()
-
   it('offers an ordinary live line on either platform', () => {
-    expect(canReplyToMessage(line(), none)).toBe(true)
-    expect(canReplyToMessage(line({ platform: 'youtube' }), none)).toBe(true)
+    expect(canReplyToMessage(line())).toBe(true)
+    expect(canReplyToMessage(line({ platform: 'youtube' }))).toBe(true)
   })
 
   it('never offers a system line, our own echo or a removed line', () => {
     for (const platform of ['twitch', 'youtube'] as const) {
-      expect(canReplyToMessage(line({ platform, system: true }), none)).toBe(false)
-      expect(canReplyToMessage(line({ platform, self: true }), none)).toBe(false)
-      expect(canReplyToMessage(line({ platform, deleted: true }), none)).toBe(false)
+      expect(canReplyToMessage(line({ platform, system: true }))).toBe(false)
+      expect(canReplyToMessage(line({ platform, self: true }))).toBe(false)
+      expect(canReplyToMessage(line({ platform, deleted: true }))).toBe(false)
     }
   })
 
   it('never offers a Twitch sub or gift card, but does a cheer or a first message', () => {
     const twitchCard = (kind: Highlight['kind']): ChatMessage => line({ highlight: { kind } })
-    expect(canReplyToMessage(twitchCard('subscription'), none)).toBe(false)
-    expect(canReplyToMessage(twitchCard('membership_gift'), none)).toBe(false)
-    expect(canReplyToMessage(twitchCard('bits'), none)).toBe(true)
-    expect(canReplyToMessage(twitchCard('first_message'), none)).toBe(true)
+    expect(canReplyToMessage(twitchCard('subscription'))).toBe(false)
+    expect(canReplyToMessage(twitchCard('membership_gift'))).toBe(false)
+    expect(canReplyToMessage(twitchCard('bits'))).toBe(true)
+    expect(canReplyToMessage(twitchCard('first_message'))).toBe(true)
   })
 
   it('offers a YouTube membership card: a reply there is a mention, not a parent id', () => {
     const card = line({ platform: 'youtube', highlight: { kind: 'membership' } })
-    expect(canReplyToMessage(card, none)).toBe(true)
+    expect(canReplyToMessage(card)).toBe(true)
   })
 
-  it('offers a Twitch history row only when its id also arrived live', () => {
-    expect(canReplyToMessage(backlogLine(), none)).toBe(false)
-    expect(canReplyToMessage(backlogLine(), new Set(['other']))).toBe(false)
-    expect(canReplyToMessage(backlogLine(), new Set(['old']))).toBe(true)
-  })
-
-  it('a live id does not bring back a removed or self row', () => {
-    const live = new Set(['old'])
-    expect(canReplyToMessage(backlogLine({ deleted: true }), live)).toBe(false)
-    expect(canReplyToMessage(backlogLine({ self: true }), live)).toBe(false)
+  it('never offers a Twitch history row', () => {
+    expect(canReplyToMessage(backlogLine())).toBe(false)
+    expect(canReplyToMessage(backlogLine({ highlight: { kind: 'bits' } }))).toBe(false)
   })
 })
 
@@ -234,12 +225,5 @@ describe('LiveMessageIds', () => {
     expect(ids.has('a') && ids.has('b')).toBe(true)
     ids.add('c')
     expect(['a', 'b', 'c'].map((id) => ids.has(id))).toEqual([false, true, true])
-  })
-
-  it('can serve as the live ids a history row is checked against', () => {
-    const ids = new LiveMessageIds()
-    expect(canReplyToMessage(backlogLine(), ids)).toBe(false)
-    ids.add('old')
-    expect(canReplyToMessage(backlogLine(), ids)).toBe(true)
   })
 })

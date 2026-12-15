@@ -77,17 +77,14 @@ export interface ThreadReplyTarget {
   message: ChatMessage | undefined
 }
 
-/** The thread view keeps no record of ids received live, so it vouches for no history row. */
-const NO_LIVE_IDS: ReadonlySet<string> = new Set()
-
 /**
  * Whether a thread line can serve as a reply parent: the one rule every reply affordance uses
- * (see `canReplyToMessage`). Here a row from the third-party recent-messages service is never a
+ * (see `canReplyToMessage`). A row from the third-party recent-messages service is never a
  * parent — its id is untrusted, the same reason `parseRecentMessages` strips its moderation token,
  * and a reply's parent is published.
  */
 function isReplyable(message: ChatMessage): boolean {
-  return canReplyToMessage(message, NO_LIVE_IDS)
+  return canReplyToMessage(message)
 }
 
 /**

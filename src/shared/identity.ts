@@ -115,19 +115,12 @@ function isTwitchNoticeCard(message: ChatMessage): boolean {
 /**
  * Whether a message may be offered as a reply target. Never a system line or our own local echo
  * (their ids were not issued by the platform) or a line a moderator removed. On Twitch, where a
- * reply names its parent by id, also never a sub or gift card, and a line from the third-party
- * history service only when its id is in `corroboratedIds`.
+ * reply names its parent by id, also never a sub or gift card or a line from the third-party
+ * history service: its id is untrusted, and a reply's parent is published.
  *
  * This decides what the interface offers. The Twitch source makes its own check when it sends.
- *
- * Args:
- *   message: The candidate parent.
- *   corroboratedIds: Message ids received live in that chat.
  */
-export function canReplyToMessage(
-  message: ChatMessage,
-  corroboratedIds: Pick<ReadonlySet<string>, 'has'>
-): boolean {
+export function canReplyToMessage(message: ChatMessage): boolean {
   if (message.system === true || message.self === true || message.deleted === true) {
     return false
   }
@@ -137,7 +130,7 @@ export function canReplyToMessage(
   if (isTwitchNoticeCard(message)) {
     return false
   }
-  return message.backlog !== true || corroboratedIds.has(message.id)
+  return message.backlog !== true
 }
 
 /** How many live message ids one chat remembers; the same bound as main's event admission. */

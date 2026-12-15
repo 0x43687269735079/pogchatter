@@ -8,7 +8,7 @@ import {
   useState
 } from 'react'
 import type { ChannelInfo, ChatMessage, HeldActionHandler, SendReply } from '@shared/model'
-import { canReplyToMessage, LiveMessageIds } from '@shared/identity'
+import { canReplyToMessage } from '@shared/identity'
 import { CharCount } from '@renderer/components/CharCount'
 import { EmojiAutocomplete } from '@renderer/components/EmojiAutocomplete'
 import { EmojiPicker } from '@renderer/components/EmojiPicker'
@@ -246,18 +246,6 @@ export function ChannelColumn({
   // indicator and the right-click "view thread" reflect the latest replies without per-keystroke work).
   const counts = useMemo(() => threadCounts(messages), [messages])
 
-  // The ids of this chat's lines that arrived live, which a history row needs to be a reply target.
-  // One bounded record per column (the column is keyed by its chat, so it goes when the chat does).
-  const liveIdsRef = useRef(new LiveMessageIds())
-  const liveIds = useMemo(() => {
-    for (const message of messages) {
-      if (message.backlog !== true) {
-        liveIdsRef.current.add(message.id)
-      }
-    }
-    return liveIdsRef.current
-  }, [messages])
-
   // Render the rows once per message/identity change, not on every keystroke or status update —
   // on a fast, full chat this keeps typing from re-rendering the whole list (see MessageRow memo).
   // The right-click menu is always available — it offers "User activity" for any line, plus reply
@@ -281,7 +269,7 @@ export function ChannelColumn({
 
   function startReply(message: ChatMessage): void {
     setMenu(undefined)
-    if (!canReplyToMessage(message, liveIds)) {
+    if (!canReplyToMessage(message)) {
       return
     }
     // Replying to a message already in a thread opens the thread modal (with its own composer)
@@ -632,7 +620,6 @@ export function ChannelColumn({
             setMenu(undefined)
           }}
           onReply={canSend ? startReply : undefined}
-          liveIds={liveIds}
           onUserActivity={onUserActivity}
           onDonationReplies={onDonationReplies}
           onViewThread={onViewThread}

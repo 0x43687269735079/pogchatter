@@ -27,6 +27,19 @@ export interface EmoteScope {
   channelId: string
 }
 
+/** A scope's `platform:channelId` key. */
+function scopeKey(scope: EmoteScope): string {
+  return `${scope.platform}:${scope.channelId}`
+}
+
+/** Plain code-unit order, the same on every machine and locale (never `localeCompare`). */
+function compareCodeUnits(a: string, b: string): number {
+  if (a === b) {
+    return 0
+  }
+  return a < b ? -1 : 1
+}
+
 /**
  * How long a source's lifecycle queue waits for one `connect()` or `disconnect()` before it moves
  * on without it. A YouTube connect is the anonymous client, the video resolution, `getInfo` and
@@ -151,8 +164,11 @@ export class SourceManager {
     const onRestriction = (reason: string | undefined): void => {
       this.#onEvent({ kind: 'sendRestriction', channelId: source.id, reason })
     }
+    // Re-announce too: a new video can put the source on another emote scope, or on one already
+    // loaded, and a creator found with it can change its streamer key, so links move.
     const onResolved = (videoId: string): void => {
       this.#dedupeResolved(videoId)
+      this.#onEvent({ kind: 'channels', channels: this.list() })
     }
     // Relabel the channel to the resolved stream title (a `@handle` column otherwise shows the bare
     // handle, which reads like a chatter in the monitor's origin tag), and re-announce the list.
@@ -318,6 +334,77 @@ export class SourceManager {
   /** The emote scope (platform + channel id) for a source, if it has resolved one. */
   emoteScope(sourceId: string): { platform: Platform; channelId: string } | undefined {
     return this.#sources.get(sourceId)?.emoteScope?.()
+  }
+
+  /**
+   * The emote scopes of the other open columns of the streamer(s) on `scope`.
+   *
+   * Args:
+   *   scope: The scope whose links to find.
+   *
+   * Returns:
+   *   The scopes of every registered source on another platform whose streamer key equals the key
+   *   of a source on `scope`, without duplicates, sorted by `platform:channelId` in code-unit
+   *   order. Within one platform the scope already names the account, and the lossy name key
+   *   cannot tell two accounts apart, so same-platform scopes never link. An empty key links
+   *   nothing; a source with no scope yet is skipped.
+   */
+  linkedEmoteScopes(scope: EmoteScope): EmoteScope[] {
+    const ownKey = scopeKey(scope)
+    const keys = new Set<string>()
+    for (const source of this.#sources.values()) {
+      const sourceScope = source.emoteScope?.()
+      const key = this.streamerKeyOf(source.id)
+      const onScope = sourceScope !== undefined && scopeKey(sourceScope) === ownKey
+      if (onScope && key !== undefined && key !== '') {
+        keys.add(key)
+      }
+    }
+    const linked = new Map<string, EmoteScope>()
+    for (const source of this.#sources.values()) {
+      const sourceScope = source.emoteScope?.()
+      const key = this.streamerKeyOf(source.id)
+      if (sourceScope === undefined || key === undefined || !keys.has(key)) {
+        continue
+      }
+      if (sourceScope.platform !== scope.platform) {
+        linked.set(scopeKey(sourceScope), { ...sourceScope })
+      }
+    }
+    return [...linked.entries()]
+      .sort(([a], [b]) => compareCodeUnits(a, b))
+      .map(([, linkedScope]) => linkedScope)
+  }
+
+  /**
+   * The name to show for the emotes of `scope`.
+   *
+   * Args:
+   *   scope: The scope to name.
+   *
+   * Returns:
+   *   Among the sources on `scope`, ordered by source id in code-unit order, the first non-empty
+   *   creator name, else the first one's label; undefined when no source is on `scope`.
+   */
+  emoteSourceName(scope: EmoteScope): string | undefined {
+    const key = scopeKey(scope)
+    const onScope = [...this.#sources.values()]
+      .filter((source) => {
+        const sourceScope = source.emoteScope?.()
+        return sourceScope !== undefined && scopeKey(sourceScope) === key
+      })
+      .sort((a, b) => compareCodeUnits(a.id, b.id))
+    const first = onScope[0]
+    if (first === undefined) {
+      return undefined
+    }
+    for (const source of onScope) {
+      const name = source.creator?.()?.name
+      if (name !== undefined && name !== '') {
+        return name
+      }
+    }
+    return this.#labels.get(first.id)
   }
 
   /** A registered source's cross-platform streamer key, or undefined if it isn't registered. */

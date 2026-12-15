@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EmoteScope, SourceManager } from '@main/SourceManager'
 import { BaseChatSource, type UnattendedBanResult } from '@main/sources/ChatSource'
 import type { ChatEvent, ChatMessage, Platform, SourceStatus } from '@shared/model'
+import { streamerKeyOf } from '@shared/streamerKey'
 
 class FakeSource extends BaseChatSource {
   readonly platform: Platform = 'twitch'
@@ -1109,5 +1110,264 @@ describe('SourceManager source lifecycles', () => {
     expect(errorsOf(events)).toEqual([[bad.id, 'socket stuck']])
     expect(bad.count('connect')).toBe(1)
     expect(good.count('connect')).toBe(2)
+  })
+})
+
+/** A source whose platform, emote scope, streamer key and creator a test sets directly. */
+class LinkSource extends BaseChatSource {
+  scope: EmoteScope | undefined
+  key: string
+  creatorName: string | undefined
+
+  constructor(
+    readonly id: string,
+    readonly platform: Platform,
+    options: { scope?: EmoteScope; key: string; creatorName?: string }
+  ) {
+    super()
+    this.scope = options.scope
+    this.key = options.key
+    this.creatorName = options.creatorName
+  }
+
+  emoteScope(): EmoteScope | undefined {
+    return this.scope
+  }
+
+  streamerKey(): string {
+    return this.key
+  }
+
+  creator(): { channelId: string; name: string } | undefined {
+    return this.creatorName === undefined || this.scope === undefined
+      ? undefined
+      : { channelId: this.scope.channelId, name: this.creatorName }
+  }
+
+  /** Test hook: land on a new video, and with it a new scope, as the real source does on a roll. */
+  land(videoId: string, scope: EmoteScope): void {
+    this.scope = scope
+    this.emitResolved(videoId)
+  }
+
+  async connect(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+  async send(): Promise<void> {}
+}
+
+/** Every ordering of `items`. */
+function permutations<T>(items: T[]): T[][] {
+  if (items.length <= 1) {
+    return [items]
+  }
+  return items.flatMap((item, index) =>
+    permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [
+      item,
+      ...rest
+    ])
+  )
+}
+
+const TWITCH_MOSS: EmoteScope = { platform: 'twitch', channelId: '40000001' }
+const TWITCH_FERN: EmoteScope = { platform: 'twitch', channelId: '40000002' }
+const YOUTUBE_MOSS: EmoteScope = { platform: 'youtube', channelId: 'UCmossflowerAAAAAAAAAAAA' }
+const YOUTUBE_MOSS_ALT: EmoteScope = { platform: 'youtube', channelId: 'UCmossflowerBBBBBBBBBBBB' }
+const YOUTUBE_FERN: EmoteScope = { platform: 'youtube', channelId: 'UCtidalfernAAAAAAAAAAAAA' }
+
+describe('SourceManager.linkedEmoteScopes', () => {
+  async function managing(...sources: LinkSource[]): Promise<SourceManager> {
+    const manager = new SourceManager(() => {})
+    for (const source of sources) {
+      await manager.add(source, source.id)
+    }
+    return manager
+  }
+
+  it('links a Twitch and a YouTube column of one streamer both ways', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@mossflower', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' }),
+      new LinkSource('twitch:tidalfern', 'twitch', { scope: TWITCH_FERN, key: 'tidalfern' })
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([YOUTUBE_MOSS])
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS)).toEqual([TWITCH_MOSS])
+    expect(manager.linkedEmoteScopes(TWITCH_FERN)).toEqual([])
+  })
+
+  it('links two Twitch channels whose logins reduce to one key to nothing', async () => {
+    const underscored = streamerKeyOf('twitch', 'some_streamer')
+    const plain = streamerKeyOf('twitch', 'somestreamer')
+    expect(underscored).toBe(plain)
+    const manager = await managing(
+      new LinkSource('twitch:some_streamer', 'twitch', { scope: TWITCH_MOSS, key: underscored }),
+      new LinkSource('twitch:somestreamer', 'twitch', { scope: TWITCH_FERN, key: plain }),
+      new LinkSource('youtube:@somestreamer', 'youtube', { scope: YOUTUBE_MOSS, key: plain })
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([YOUTUBE_MOSS])
+    expect(manager.linkedEmoteScopes(TWITCH_FERN)).toEqual([YOUTUBE_MOSS])
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS)).toEqual([TWITCH_MOSS, TWITCH_FERN])
+  })
+
+  it('links nothing through an empty key', async () => {
+    const manager = await managing(
+      new LinkSource('youtube:vid00000001', 'youtube', { scope: YOUTUBE_MOSS, key: '' }),
+      new LinkSource('youtube:vid00000002', 'youtube', { scope: YOUTUBE_FERN, key: '' })
+    )
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS)).toEqual([])
+    expect(manager.linkedEmoteScopes(YOUTUBE_FERN)).toEqual([])
+  })
+
+  it('skips a column with the same key that has no scope yet', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@mossflower', 'youtube', { key: 'mossflower' })
+    )
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([])
+  })
+
+  it('moves the links when a column’s key changes', async () => {
+    const youtube = new LinkSource('youtube:@mossflower', 'youtube', {
+      scope: YOUTUBE_MOSS,
+      key: 'mossflower'
+    })
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      youtube,
+      new LinkSource('twitch:tidalfern', 'twitch', { scope: TWITCH_FERN, key: 'tidalfern' })
+    )
+    youtube.key = 'tidalfern'
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([])
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS)).toEqual([TWITCH_FERN])
+    expect(manager.linkedEmoteScopes(TWITCH_FERN)).toEqual([YOUTUBE_MOSS])
+  })
+
+  it('drops a removed column', async () => {
+    const manager = await managing(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@mossflower', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' })
+    )
+    await manager.remove('youtube:@mossflower')
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([])
+  })
+
+  it('lists each linked scope once, sorted by key, whatever the order columns were added', async () => {
+    const sources = (): LinkSource[] => [
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@mossflower', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' }),
+      // A second stream of the same YouTube channel: one scope, listed once.
+      new LinkSource('youtube:vid00000001', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:@mossflower2', 'youtube', {
+        scope: YOUTUBE_MOSS_ALT,
+        key: 'mossflower'
+      }),
+      new LinkSource('twitch:tidalfern', 'twitch', { scope: TWITCH_FERN, key: 'tidalfern' })
+    ]
+    for (const order of permutations([0, 1, 2, 3, 4])) {
+      const fresh = sources()
+      const manager = await managing(...order.map((index) => fresh[index] as LinkSource))
+      expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([YOUTUBE_MOSS, YOUTUBE_MOSS_ALT])
+      // Two YouTube channels under one name key are two accounts: neither links the other.
+      expect(manager.linkedEmoteScopes(YOUTUBE_MOSS_ALT)).toEqual([TWITCH_MOSS])
+    }
+  })
+
+  it('links through any key on the scope when its columns disagree', async () => {
+    const manager = await managing(
+      new LinkSource('youtube:vid00000001', 'youtube', { scope: YOUTUBE_MOSS, key: 'mossflower' }),
+      new LinkSource('youtube:vid00000002', 'youtube', { scope: YOUTUBE_MOSS, key: '' }),
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' })
+    )
+    expect(manager.linkedEmoteScopes(YOUTUBE_MOSS)).toEqual([TWITCH_MOSS])
+  })
+})
+
+describe('SourceManager.emoteSourceName', () => {
+  it('prefers a creator name over the label', async () => {
+    const manager = new SourceManager(() => {})
+    await manager.add(
+      new LinkSource('youtube:@mossflower', 'youtube', {
+        scope: YOUTUBE_MOSS,
+        key: 'mossflower',
+        creatorName: 'Moss Flower'
+      }),
+      'Morning stream'
+    )
+    expect(manager.emoteSourceName(YOUTUBE_MOSS)).toBe('Moss Flower')
+  })
+
+  it('falls back to the label without a creator name, and is undefined with no column', async () => {
+    const manager = new SourceManager(() => {})
+    await manager.add(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      '#mossflower'
+    )
+    expect(manager.emoteSourceName(TWITCH_MOSS)).toBe('#mossflower')
+    expect(manager.emoteSourceName(TWITCH_FERN)).toBeUndefined()
+  })
+
+  it('picks by source id, not by the order columns sharing a scope were added', async () => {
+    const entries = (): Array<[LinkSource, string]> => [
+      [
+        new LinkSource('youtube:vid00000001', 'youtube', {
+          scope: YOUTUBE_MOSS,
+          key: 'mossflower',
+          creatorName: ''
+        }),
+        'First by id'
+      ],
+      [
+        new LinkSource('youtube:vid00000002', 'youtube', {
+          scope: YOUTUBE_MOSS,
+          key: 'mossflower',
+          creatorName: 'Moss Flower'
+        }),
+        'Second by id'
+      ],
+      [
+        new LinkSource('youtube:vid00000003', 'youtube', {
+          scope: YOUTUBE_MOSS,
+          key: 'mossflower',
+          creatorName: 'Moss Flower Renamed'
+        }),
+        'Third by id'
+      ]
+    ]
+    async function addedIn(order: number[], named: boolean): Promise<SourceManager> {
+      const fresh = entries()
+      const manager = new SourceManager(() => {})
+      for (const index of order) {
+        const [source, label] = fresh[index] as [LinkSource, string]
+        if (!named) {
+          source.creatorName = undefined
+        }
+        await manager.add(source, label)
+      }
+      return manager
+    }
+    for (const order of permutations([0, 1, 2])) {
+      // The first by id has an empty creator name, so the next one's name wins.
+      expect((await addedIn(order, true)).emoteSourceName(YOUTUBE_MOSS)).toBe('Moss Flower')
+      // No creator names at all: the label of the first by id.
+      expect((await addedIn(order, false)).emoteSourceName(YOUTUBE_MOSS)).toBe('First by id')
+    }
+  })
+})
+
+describe('SourceManager re-announces channels when a source resolves', () => {
+  it('emits channels when a column lands on another scope, and its links follow', async () => {
+    const events: ChatEvent[] = []
+    const manager = new SourceManager((event) => events.push(event))
+    const youtube = new LinkSource('youtube:@mossflower', 'youtube', { key: 'mossflower' })
+    await manager.add(
+      new LinkSource('twitch:mossflower', 'twitch', { scope: TWITCH_MOSS, key: 'mossflower' }),
+      '#mossflower'
+    )
+    await manager.add(youtube, '@mossflower')
+    const before = events.filter((event) => event.kind === 'channels').length
+
+    youtube.land('vid00000001', YOUTUBE_MOSS)
+
+    expect(events.filter((event) => event.kind === 'channels')).toHaveLength(before + 1)
+    expect(manager.linkedEmoteScopes(TWITCH_MOSS)).toEqual([YOUTUBE_MOSS])
   })
 })

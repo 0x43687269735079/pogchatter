@@ -55,10 +55,12 @@ export interface CurrentStream {
 }
 
 /**
- * How an unattended ban ended: `sent` — the ban went out; `abandoned` — `proceed` answered false,
- * nothing was sent; `refused` — no single item could be proven to be the ban, nothing was sent.
+ * How an unattended ban ended: `sent` — the ban went out and the platform confirmed it;
+ * `unconfirmed` — it went out but the platform's answer did not confirm it, so it may or may not
+ * have taken effect; `abandoned` — `proceed` answered false, nothing was sent; `refused` — no single
+ * item could be proven to be the ban, nothing was sent.
  */
-export type UnattendedBanResult = 'sent' | 'abandoned' | 'refused'
+export type UnattendedBanResult = 'sent' | 'unconfirmed' | 'abandoned' | 'refused'
 
 export interface ChatSource {
   readonly id: string

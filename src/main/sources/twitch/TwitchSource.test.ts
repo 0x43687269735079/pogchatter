@@ -1309,28 +1309,33 @@ describe('TwitchSource.runUnattendedBan', () => {
     expect(failure).not.toHaveProperty('statusCode')
   })
 
-  // An answer that never arrived, or a 5xx, may have banned: it is said to be unconfirmed and is
-  // never sent again (a replay could act twice).
+  // An answer that never arrived, or a 5xx, may have banned: the result is `unconfirmed` (as for a
+  // YouTube hide without its success marker) and the request is never sent again (a replay could
+  // act twice). Was: a thrown error, which pre-ban audited as "failed to ban".
   const unconfirmed: Record<string, () => Promise<unknown>> = {
     'the network fails': async () => {
       throw new TypeError('fetch failed')
     },
-    'Twitch answers 503': async () => helixError(503, 'Service Unavailable')
+    'Twitch answers 503': async () => helixError(503, 'Service Unavailable'),
+    'Twitch answers 500': async () => helixError(500, 'Internal Server Error')
   }
 
   for (const [name, answer] of Object.entries(unconfirmed)) {
-    it(`sends the ban once and says it is unconfirmed when ${name}`, async () => {
+    it(`sends the ban once and answers unconfirmed when ${name}`, async () => {
       helixAnswers(answer)
-      const failure = await moderating()
-        .runUnattendedBan(token, () => true)
-        .catch((error: unknown) => error)
-      expect((failure as Error).message).toBe(
-        'Twitch did not confirm the ban for baduser — check the chat before trying again'
-      )
-      expect(failure).not.toHaveProperty('statusCode')
+      await expect(moderating().runUnattendedBan(token, () => true)).resolves.toBe('unconfirmed')
       expect(banRequests()).toHaveLength(1)
     })
   }
+
+  it('reports a 429 as Twitch’s reason, not as unconfirmed', async () => {
+    helixAnswers(async () => helixError(429, 'Too Many Requests'))
+    const failure = await moderating()
+      .runUnattendedBan(token, () => true)
+      .catch((error: unknown) => error)
+    expect((failure as Error).message).toBe('Twitch ban user for baduser failed: Too Many Requests')
+    expect(banRequests()).toHaveLength(1)
+  })
 
   it('rejects a malformed menu token before anything else', async () => {
     const proceed = vi.fn(() => true)

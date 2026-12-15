@@ -18,6 +18,7 @@ import {
   decodeHeldToken,
   deepModerationParams,
   findActionEndpoint,
+  moderateConfirmed,
   moderationParams,
   parseMenuActions,
   resolveConfirmDialog,
@@ -1059,9 +1060,7 @@ export class YouTubeAuthManager {
       const yt = use()
       if (params !== undefined) {
         this.#log(`running moderation action ${actionId} via live_chat/moderate`)
-        await this.#dispatch(() =>
-          yt.actions.execute('live_chat/moderate', { params, parse: false })
-        )
+        await this.#moderateOrThrow(yt, params)
         return
       }
       this.#log(`running message action ${actionId}`)
@@ -1096,8 +1095,7 @@ export class YouTubeAuthManager {
         return 'abandoned'
       }
       this.#log('running unattended hide via live_chat/moderate')
-      await this.#dispatch(() => yt.actions.execute('live_chat/moderate', { params, parse: false }))
-      return 'sent'
+      return (await this.#moderate(yt, params)) ? 'sent' : 'unconfirmed'
     })
   }
 
@@ -1122,8 +1120,27 @@ export class YouTubeAuthManager {
     await this.#write('Log in to YouTube to use chat actions', async (use) => {
       const yt = use()
       this.#log('running held action via live_chat/moderate')
-      await this.#dispatch(() => yt.actions.execute('live_chat/moderate', { params, parse: false }))
+      await this.#moderateOrThrow(yt, params)
     })
+  }
+
+  /**
+   * POST one moderation token to `live_chat/moderate` through {@link #dispatch}. True only when
+   * YouTube's answer carries its success marker ({@link moderateConfirmed}); a 2xx without it may or
+   * may not have taken effect.
+   */
+  async #moderate(yt: Innertube, params: string): Promise<boolean> {
+    const response = await this.#dispatch(() =>
+      yt.actions.execute('live_chat/moderate', { params, parse: false })
+    )
+    return moderateConfirmed(response.data)
+  }
+
+  /** {@link #moderate} for an action someone asked for: an unconfirmed answer is said, not hidden. */
+  async #moderateOrThrow(yt: Innertube, params: string): Promise<void> {
+    if (!(await this.#moderate(yt, params))) {
+      throw new DeliveryUnknownError(new Error('live_chat/moderate answered without success'))
+    }
   }
 
   /**

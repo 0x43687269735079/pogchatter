@@ -259,6 +259,17 @@ export function moderationParams(endpoint: RawEndpoint | undefined): string | un
 }
 
 /**
+ * Whether a `live_chat/moderate` answer body confirms the action. Every captured success (hide and
+ * unhide user, remove, approve a held message) carries `"success": true`; no other answer is taken
+ * as done.
+ */
+export function moderateConfirmed(data: unknown): boolean {
+  return (
+    typeof data === 'object' && data !== null && (data as { success?: unknown }).success === true
+  )
+}
+
+/**
  * Whether a label reads as the undo of a ban ("Unhide user", "Unban", "Un-ban"). Such an item is
  * never run unattended, whatever icon and endpoint it carries.
  */

@@ -166,17 +166,6 @@ async function helixErrorReason(response: Response): Promise<string> {
   return `HTTP ${response.status}`
 }
 
-/**
- * A ban that was sent but whose answer never arrived, or was a 5xx: it may have taken effect, so it
- * is reported unconfirmed and never sent again (a replay could act twice).
- */
-function unconfirmedBan(userLogin: string, cause: unknown): Error {
-  return new Error(
-    `Twitch did not confirm the ban for ${userLogin} — check the chat before trying again`,
-    { cause }
-  )
-}
-
 /** The broadcast Helix last reported live. */
 interface LiveBroadcast {
   viewers: number
@@ -797,9 +786,9 @@ export class TwitchSource extends BaseChatSource {
    * when the signed-in account can't ban here, or changed or logged out while this was being
    * prepared.
    *
-   * The request is sent once. A 401/403 throws {@link actionError}'s refusal (with its status); a
-   * network failure or a 5xx throws an unconfirmed-ban error (it may have taken effect, so it is
-   * never resent); any other answer throws Twitch's reason.
+   * The request is sent once. A network failure or a 5xx answers `unconfirmed`: the ban may have
+   * taken effect, so it is never resent here. A 401/403 throws {@link actionError}'s refusal (with
+   * its status); any other answer throws Twitch's reason.
    */
   async runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
     const target = decodeTwitchMenuToken(menuToken)
@@ -833,10 +822,12 @@ export class TwitchSource extends BaseChatSource {
     try {
       response = await proxiedFetch(`https://api.twitch.tv/helix/moderation/bans?${query}`, init)
     } catch (error) {
-      throw unconfirmedBan(target.userLogin, error)
+      debugLog('twitch', 'unattended ban unconfirmed: no answer', { error: String(error) })
+      return 'unconfirmed'
     }
     if (response.status >= 500) {
-      throw unconfirmedBan(target.userLogin, new Error(`HTTP ${response.status}`))
+      debugLog('twitch', 'unattended ban unconfirmed', { status: response.status })
+      return 'unconfirmed'
     }
     if (!response.ok) {
       const reason = new Error(await helixErrorReason(response))

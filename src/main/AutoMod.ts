@@ -572,6 +572,12 @@ export class AutoMod {
       remember(this.#actioned, channelId, key)
       this.#audit(channelId, message, `banned ${label}`)
     }
+    if (result === 'unconfirmed') {
+      // It went out (its rate slot stays spent) but may not have taken effect: not marked banned,
+      // so the author's next message is acted on again.
+      const next = 'check the chat; their next message tries again'
+      this.#audit(channelId, message, `ban not confirmed for ${label} — ${next}`)
+    }
     if (result === 'abandoned' && permit.last?.kind === 'dry-run') {
       this.#recordVerdict(message, decision, permit.last.rule)
     }

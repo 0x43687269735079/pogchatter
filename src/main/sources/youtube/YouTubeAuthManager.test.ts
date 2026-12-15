@@ -86,6 +86,13 @@ const SIGNED_IN_MENU = {
 }
 /** An account-menu answer for a session YouTube treats as a signed-out visitor. */
 const SIGNED_OUT_MENU = { data: { responseContext: {} } }
+/**
+ * A `live_chat/moderate` answer as raw `execute` returns it. Every captured success (hide and
+ * unhide user, remove, approve a held message) carries `"success": true` in the body.
+ */
+const MODERATED = { success: true, status_code: 200, data: { actions: [], success: true } }
+/** A 2xx `live_chat/moderate` answer without YouTube's success marker. */
+const UNCONFIRMED = { success: true, status_code: 200, data: { actions: [] } }
 
 const answersAccountMenu = new WeakSet<object>()
 
@@ -817,7 +824,10 @@ describe('YouTubeAuthManager.runMessageAction', () => {
         }
       }
     }
-    const execute = vi.fn().mockResolvedValue(menuResponse([blockItem(dialog)]))
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce(menuResponse([blockItem(dialog)]))
+      .mockResolvedValueOnce(MODERATED)
     const manager = await managerWith(execute)
 
     await manager.runMessageAction('menu-token', 'NOT_INTERESTED')
@@ -826,6 +836,15 @@ describe('YouTubeAuthManager.runMessageAction', () => {
       params: 'block-token',
       parse: false
     })
+
+    // The same action answered without YouTube's success marker is reported unconfirmed.
+    execute
+      .mockResolvedValueOnce(menuResponse([blockItem(dialog)]))
+      .mockResolvedValueOnce(UNCONFIRMED)
+    await expect(manager.runMessageAction('menu-token', 'NOT_INTERESTED')).rejects.toThrow(
+      'YouTube did not confirm this — check the chat before trying again'
+    )
+    expect(execute).toHaveBeenCalledTimes(4)
   })
 
   it('refuses with a clear error when the confirm dialog has no confirm button', async () => {
@@ -857,7 +876,7 @@ describe('YouTubeAuthManager.runMessageAction', () => {
     const retryExecute = vi
       .fn()
       .mockResolvedValueOnce(menuResponse([blockItem(dialog)]))
-      .mockResolvedValueOnce({ data: {} })
+      .mockResolvedValueOnce(MODERATED)
     create
       .mockResolvedValueOnce({
         session: { logged_in: true },
@@ -941,12 +960,13 @@ describe('YouTubeAuthManager.runUnattendedHide', () => {
   const HIDE = directItem('REMOVE_CIRCLE', 'Hide user on this channel', 'hide-token')
   const REMOVE = directItem('DELETE', 'Remove', 'remove-token')
 
-  /** A manager whose client answers the menu read with `items` and accepts anything else. */
+  /** A manager whose client answers the menu read with `items` and confirms the moderation. */
   async function managerWithMenu(
-    items: unknown[]
+    items: unknown[],
+    moderated: unknown = MODERATED
   ): Promise<{ manager: YouTubeAuthManager; execute: ReturnType<typeof vi.fn> }> {
     const execute = vi.fn(async (endpoint: string) =>
-      endpoint === MENU ? menuResponse(items) : { data: {} }
+      endpoint === MENU ? menuResponse(items) : moderated
     )
     const manager = newManager(new FakeStore())
     create.mockResolvedValueOnce({
@@ -972,6 +992,20 @@ describe('YouTubeAuthManager.runUnattendedHide', () => {
       [MENU, { params: 'menu-token', parse: false }],
       [MODERATE, { params: 'hide-token', parse: false }]
     ])
+  })
+
+  it('reports a hide YouTube answered without its success marker as unconfirmed', async () => {
+    const { manager, execute } = await managerWithMenu([HIDE], UNCONFIRMED)
+
+    await expect(manager.runUnattendedHide('menu-token', () => true)).resolves.toBe('unconfirmed')
+    expect(endpointsCalled(execute)).toEqual([MENU, MODERATE])
+  })
+
+  it('reports a hide YouTube answered with "success": false as unconfirmed', async () => {
+    const refused = { success: true, status_code: 200, data: { success: false } }
+    const { manager } = await managerWithMenu([HIDE], refused)
+
+    await expect(manager.runUnattendedHide('menu-token', () => true)).resolves.toBe('unconfirmed')
   })
 
   const refusedMenus: Record<string, unknown[]> = {
@@ -1249,12 +1283,22 @@ describe('YouTubeAuthManager.runHeldAction', () => {
   }
 
   it('replays a moderation held token via live_chat/moderate', async () => {
-    const execute = vi.fn().mockResolvedValue({ data: {} })
+    const execute = vi.fn().mockResolvedValue(MODERATED)
     const manager = await loggedIn(execute)
 
     await manager.runHeldAction(encodeToken({ moderateLiveChatEndpoint: { params: 'SHOW' } }))
 
     expect(execute).toHaveBeenCalledWith('live_chat/moderate', { params: 'SHOW', parse: false })
+  })
+
+  it('says a held action YouTube answered without its success marker is unconfirmed', async () => {
+    const execute = vi.fn().mockResolvedValue(UNCONFIRMED)
+    const manager = await loggedIn(execute)
+
+    await expect(
+      manager.runHeldAction(encodeToken({ moderateLiveChatEndpoint: { params: 'SHOW' } }))
+    ).rejects.toThrow('YouTube did not confirm this — check the chat before trying again')
+    expect(execute).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a held token that is not a moderation action, executing nothing (S2-6)', async () => {

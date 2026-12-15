@@ -152,11 +152,21 @@ function unreachableMenu(): Mock {
 }
 
 /**
+ * The answer an unlisted InnerTube path gets: `{ data: {} }`, except `live_chat/moderate`, which
+ * answers as every captured success does, with `"success": true` in the body.
+ */
+function defaultAnswer(path: string): Promise<unknown> {
+  return Promise.resolve(
+    path === 'live_chat/moderate' ? { data: { actions: [], success: true } } : { data: {} }
+  )
+}
+
+/**
  * An InnerTube stand-in. `execute` answers every InnerTube call except the account menu, which
  * `accountMenu` answers: as a signed-in session unless told otherwise.
  */
 function fakeClient(
-  execute: Mock = vi.fn().mockResolvedValue({ data: {} }),
+  execute: Mock = vi.fn(defaultAnswer),
   accounts: unknown[] = [],
   accountMenu: Mock = signedInMenu()
 ): FakeClient {
@@ -178,11 +188,11 @@ function staleClient(status = 401): FakeClient {
   return fakeClient(vi.fn().mockRejectedValue(httpError(status, 'request')), [], signedOutMenu())
 }
 
-/** An `execute` that answers by InnerTube path; unlisted paths answer `{ data: {} }`. */
+/** An `execute` that answers by InnerTube path; unlisted paths get {@link defaultAnswer}. */
 function routed(routes: Record<string, () => Promise<unknown>>): Mock {
   return vi.fn((path: string) => {
     const route = routes[path]
-    return route === undefined ? Promise.resolve({ data: {} }) : route()
+    return route === undefined ? defaultAnswer(path) : route()
   })
 }
 

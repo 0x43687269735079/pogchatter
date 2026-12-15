@@ -1004,6 +1004,24 @@ describe('AutoMod — the ban is permitted only at the moment it is sent', () =>
     expect(bannedLines(h)).toHaveLength(5)
   })
 
+  it('says a ban the platform could not confirm, and tries the author again next time', async () => {
+    const h = harness(rules)
+    h.run.mockImplementationOnce(
+      async (_channelId: string, _menuToken: string, proceed: () => boolean) =>
+        proceed() ? 'unconfirmed' : 'abandoned'
+    )
+    await say(h, 0)
+    expect(bannedLines(h)).toEqual([])
+    expect(noticeTexts(h.emitted)).toEqual([
+      'ban not confirmed for "user0" (user0) (rule "user\\d+") — check the chat; their next message tries again'
+    ])
+
+    // Not remembered as banned: the next message is acted on again.
+    await say(h, 0)
+    expect(h.run).toHaveBeenCalledTimes(2)
+    expect(bannedLines(h)).toHaveLength(1)
+  })
+
   it('says once per channel when no safe ban item is found on the second read', async () => {
     const h = harness(rules)
     h.run.mockResolvedValue('refused')

@@ -43,8 +43,9 @@ export class SessionChangedError extends Error {
 
 /**
  * A write (a chat message or a moderation action) was dispatched but YouTube's answer never arrived
- * (network error, abort, timeout) or was a 5xx, so it may or may not have taken effect. It is never
- * sent again automatically: a replay could post or act twice.
+ * (network error, abort, timeout), was a 5xx, or (for a moderation action) arrived without YouTube's
+ * success marker, so it may or may not have taken effect. It is never sent again automatically: a
+ * replay could post or act twice.
  */
 export class DeliveryUnknownError extends Error {
   constructor(cause: unknown) {

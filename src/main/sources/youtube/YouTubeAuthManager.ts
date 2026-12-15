@@ -532,8 +532,8 @@ export class YouTubeAuthManager {
   /**
    * Restore the stored login at startup. The stored cookies are deleted only when they are shown
    * to be dead (see {@link #restoreCandidate}); a transport failure or a sign-in YouTube did not
-   * confirm leaves them for the next launch. The end of a restore, signed in or not, is an
-   * identity change.
+   * confirm leaves them for the next launch, with every cookie YouTube set while they were tried.
+   * The end of a restore, signed in or not, is an identity change.
    */
   async init(): Promise<void> {
     const intent = this.#beginIntent()
@@ -542,17 +542,19 @@ export class YouTubeAuthManager {
       return
     }
     this.#phase = 'restoring'
-    const { restored, rotatedJar } = await this.#restoreCandidate(stored, intent)
+    const jar = parseJar(stored.cookie)
+    const restored = await this.#restoreCandidate(jar, stored.channelId, intent)
     if (intent !== this.#intentSeq) {
       // A login, logout or channel switch started meanwhile: it owns the state and the store.
       return
     }
     if (restored === 'dead') {
       this.#store.delete(STORE_KEY)
-    } else if (rotatedJar !== undefined) {
-      // The rotation went through: its cookies are the newest set, whether or not the session
-      // came up, and the stored ones may no longer be valid. The stored channel choice stays.
-      this.#store.set(STORE_KEY, { ...stored, cookie: jarString(rotatedJar) })
+    } else if (jarString(jar) !== stored.cookie) {
+      // YouTube set cookies while the restore tried them (a refresh, a rotation): they are the
+      // newest set, whether or not the session came up, and the ones they replaced may no longer
+      // be valid. The stored channel choice stays.
+      this.#store.set(STORE_KEY, { ...stored, cookie: jarString(jar) })
     }
     if (typeof restored !== 'string') {
       this.#install(restored, intent, false)
@@ -563,47 +565,43 @@ export class YouTubeAuthManager {
   }
 
   /**
-   * Build a session from the stored cookies. They are validated as they are first; only if the
-   * channel list is refused with HTTP 401/403 or YouTube reports them signed out (the browser
-   * rotated `__Secure-1PSIDTS` while the app was closed) are they rotated once and tried again:
-   * rotating is single-use and invalidates the browser's copy of the token.
+   * Build a session from the stored cookies in `jar`, which keeps every cookie YouTube sets
+   * meanwhile. They are validated as they are first; only if the channel list is refused with
+   * HTTP 401/403 or YouTube reports them signed out (the browser rotated `__Secure-1PSIDTS` while
+   * the app was closed) are they rotated once and tried again: rotating is single-use and
+   * invalidates the browser's copy of the token.
    *
-   * `restored` is the session, or `dead` when the cookies are shown not to be a signed-in session
-   * (the jar lacks the identity cookies; or, after a rotation that could be asked for, YouTube
-   * still reports them signed out), or `kept` for everything that proves nothing: a transport
-   * failure, an unconfirmed sign-in, an HTTP 401/403 after the rotation, a later intent
-   * overtaking the restore. `rotatedJar` holds the cookies when the rotation went through.
-   * Never throws.
+   * The session, or `dead` when the cookies are shown not to be a signed-in session (the jar lacks
+   * the identity cookies; or, after a rotation that could be asked for, YouTube still reports them
+   * signed out), or `kept` for everything that proves nothing: a transport failure, an unconfirmed
+   * sign-in, an HTTP 401/403 after the rotation, a later intent overtaking the restore. Never
+   * throws.
    */
   async #restoreCandidate(
-    stored: StoredYouTube,
+    jar: Map<string, string>,
+    channelId: string | undefined,
     intent: number
-  ): Promise<{
-    restored: Candidate | 'dead' | 'kept'
-    rotatedJar: Map<string, string> | undefined
-  }> {
-    const jar = parseJar(stored.cookie)
-    const first = await this.#restoreAttempt(jar, stored.channelId)
+  ): Promise<Candidate | 'dead' | 'kept'> {
+    const first = await this.#restoreAttempt(jar, channelId)
     if (first !== 'signed-out' && first !== 'refused') {
       // The session, or a jar without the identity cookies (no rotating token to refresh), or
       // nothing learnt: none of them is helped by a rotation.
-      return { restored: first === 'unconfirmed' ? 'kept' : first, rotatedJar: undefined }
+      return first === 'unconfirmed' ? 'kept' : first
     }
     if (intent !== this.#intentSeq) {
-      return { restored: 'kept', rotatedJar: undefined }
+      return 'kept'
     }
     this.#log('restored session is stale — rotating cookies once and retrying')
     const rotation = await this.#rotateCookies(jar)
     if (intent !== this.#intentSeq) {
-      return { restored: 'kept', rotatedJar: undefined }
+      return 'kept'
     }
-    const second = await this.#restoreAttempt(jar, stored.channelId)
-    const rotatedJar = rotation === 'rotated' ? jar : undefined
+    const second = await this.#restoreAttempt(jar, channelId)
     if (typeof second !== 'string') {
-      return { restored: second, rotatedJar }
+      return second
     }
     const dead = (second === 'signed-out' || second === 'dead') && rotation !== 'transport-error'
-    return { restored: dead ? 'dead' : 'kept', rotatedJar }
+    return dead ? 'dead' : 'kept'
   }
 
   /**
@@ -1492,28 +1490,32 @@ export class YouTubeAuthManager {
   }
 
   /**
-   * Refresh `session` off to the side: rotate a copy of its cookies, rebuild its clients from the
-   * copy, and ask YouTube whether the rebuilt base client is signed in. Then, only if the identity
-   * is still `session`'s and no login, logout or channel switch has started:
+   * Refresh `session`: rotate the cookies in its own jar, which its clients keep sending from and
+   * which keeps every cookie YouTube sets meanwhile (stored by {@link #makeFetch} while `session`
+   * is current), rebuild its clients from that jar, and ask YouTube whether the rebuilt base
+   * client is signed in. Rotating changes only the `SIDCC` and `PSIDTS` cookies, never the
+   * `SAPISID` the clients sign their requests with, so the clients in use keep working on the
+   * rotated jar. Then, only if the identity is still `session`'s and no login, logout or channel
+   * switch has started:
    * - signed in → install the rebuilt clients as the next `clientGen` and persist the cookies
    *   (`recovered`; the identity is unchanged, so nothing is announced);
    * - signed out, with no transport error during the rotation → the session is dead: end it
    *   (`expired`);
    * - anything else (a network failure, a timeout, clients that could not be rebuilt, an
-   *   unconfirmed sign-in) → `failed`: the session and its client stay, and if the rotation itself
-   *   went through its cookies are kept and persisted (see {@link #keepRotatedCookies}).
+   *   unconfirmed sign-in) → `failed`: the session and its client stay, with the cookies YouTube
+   *   set in its jar.
    */
   async #runRecovery(session: Session, intent: number): Promise<RecoveryOutcome> {
     this.#log('rotating cookies and rebuilding the session')
-    const before = new Map(session.jar)
-    const jar = new Map(before)
-    const rotation = await this.#step(() => this.#rotateCookies(jar)).catch(
+    const rotation = await this.#step(() => this.#rotateCookies(session.jar)).catch(
       (): RotationOutcome => 'transport-error'
     )
-    const rebuilt = await this.#rebuildClients(jar, session.selectedId).catch((error: unknown) => {
-      this.#log(`session rebuild failed: ${error instanceof Error ? error.message : error}`)
-      return undefined
-    })
+    const rebuilt = await this.#rebuildClients(session.jar, session.selectedId).catch(
+      (error: unknown) => {
+        this.#log(`session rebuild failed: ${error instanceof Error ? error.message : error}`)
+        return undefined
+      }
+    )
     const evidence = rebuilt === undefined ? 'unknown' : await this.#signInOf(rebuilt.base)
     if (this.#identityEpoch !== session.identityEpoch) {
       return 'superseded'
@@ -1523,7 +1525,7 @@ export class YouTubeAuthManager {
     }
     if (evidence === 'signed-in' && rebuilt !== undefined) {
       this.#clientGen += 1
-      this.#session = { ...session, ...rebuilt, jar, clientGen: this.#clientGen }
+      this.#session = { ...session, ...rebuilt, clientGen: this.#clientGen }
       this.#persist()
       return 'recovered'
     }
@@ -1532,34 +1534,7 @@ export class YouTubeAuthManager {
       this.#expire()
       return 'expired'
     }
-    if (rotation === 'rotated') {
-      this.#keepRotatedCookies(session, before, jar)
-    }
     return 'failed'
-  }
-
-  /**
-   * A rotation went through but its session was not installed. The rotated cookies are the newest
-   * set, and the ones they replaced may already be invalid, so carry what the rotation changed
-   * (`before` → `rotated`) into the session's own jar, which its clients keep sending from, and
-   * persist it. Cookies the session captured meanwhile are left as they are.
-   */
-  #keepRotatedCookies(
-    session: Session,
-    before: Map<string, string>,
-    rotated: Map<string, string>
-  ): void {
-    for (const [name, value] of rotated) {
-      if (before.get(name) !== value) {
-        session.jar.set(name, value)
-      }
-    }
-    for (const name of before.keys()) {
-      if (!rotated.has(name)) {
-        session.jar.delete(name)
-      }
-    }
-    this.#persist()
   }
 
   /** The base and selected-channel clients for `jar`, each built under its own step deadline. */
@@ -1661,10 +1636,10 @@ export class YouTubeAuthManager {
   /**
    * Fetch bound to a specific jar: sends it (so rotated cookies go out) and captures
    * `Set-Cookie` back into it. Persists only when `jar` is the current session's jar, so a
-   * candidate being validated, a recovery's copy and a replaced session never write over the
-   * stored cookies. youtubei.js bakes its own copy of the cookie at create time and derives the
-   * SAPISIDHASH from it, so when a rotation here diverges from that copy, writes 401 — the
-   * recovery rebuilds the clients from the refreshed cookies.
+   * candidate being validated and a replaced session never write over the stored cookies.
+   * youtubei.js bakes its own copy of the cookie at create time and derives the SAPISIDHASH from
+   * it, so when a rotation here diverges from that copy, writes 401 — the recovery rebuilds the
+   * clients from the refreshed cookies.
    */
   #makeFetch(jar: Map<string, string>): typeof fetch {
     return async (input, init) => {

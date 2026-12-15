@@ -292,6 +292,41 @@ function stubHalfRotation(): void {
   })
 }
 
+/**
+ * A network where each listed URL path answers 200 with that `Set-Cookie`, from its own YouTube
+ * URL; the rotation token page answers with its token. Returns the Cookie header of every request,
+ * in order. `gate`, when given, holds the answer to that path until it settles.
+ */
+function stubCookieTraffic(
+  setCookie: Record<string, string>,
+  gate?: { path: string; until: Promise<void> }
+): Array<string | null> {
+  const sent: Array<string | null> = []
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    sent.push(new Headers(init?.headers).get('cookie'))
+    const path = new URL(input).pathname
+    if (gate?.path === path) {
+      await gate.until
+    }
+    const cookie = setCookie[path]
+    const response = new Response(
+      path === '/RotateCookiesPage' ? "init('-1', 0.0)" : '',
+      cookie === undefined ? {} : { headers: { 'Set-Cookie': cookie } }
+    )
+    Object.defineProperty(response, 'url', { value: input })
+    return response
+  })
+  return sent
+}
+
+/** An account menu that goes out through `fetch` (so its `Set-Cookie` lands), then answers. */
+function menuThroughFetch(fetch: () => typeof globalThis.fetch, answer: () => unknown): Mock {
+  return vi.fn(async () => {
+    await fetch()('https://www.youtube.com/youtubei/v1/account/account_menu')
+    return answer()
+  })
+}
+
 interface Harness {
   manager: YouTubeAuthManager
   /** The manager's identity-change listener. */
@@ -833,6 +868,36 @@ describe('characterization: startup restore (init)', () => {
     expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=rotated', channelId: PAGE_ID })
   })
 
+  it.each<[string, () => unknown, boolean]>([
+    ['the session comes up', () => SIGNED_IN_MENU, true],
+    ['the sign-in cannot be confirmed', () => Promise.reject(httpError(500, 'menu')), false]
+  ])(
+    'stores a cookie YouTube refreshed while the stored session was checked, when %s',
+    async (_label, answer, loggedIn) => {
+      stubCookieTraffic({
+        '/youtubei/v1/account/account_menu': '__Secure-1PSIDTS=fresh; Path=/; Secure'
+      })
+      const store = new FakeStore()
+      store.set('youtube', { cookie: COOKIE_A, channelId: PAGE_ID })
+      const { manager } = harness(store)
+      queueClient(
+        fakeClient(
+          undefined,
+          [],
+          menuThroughFetch(() => createdFetch(0), answer)
+        )
+      )
+
+      await manager.init()
+
+      expect(manager.isLoggedIn).toBe(loggedIn)
+      expect(store.get('youtube')).toEqual({
+        cookie: 'SAPISID=aaa; SID=aaa; __Secure-1PSIDTS=fresh',
+        channelId: PAGE_ID
+      })
+    }
+  )
+
   it.each<[string, () => void]>([
     ['cannot be confirmed', () => queueClient(fakeClient(undefined, [], unreachableMenu()))],
     ['cannot be built', () => create.mockRejectedValueOnce(new Error('fetch failed'))],
@@ -857,7 +922,9 @@ describe('characterization: startup restore (init)', () => {
     expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=rotated', channelId: PAGE_ID })
   })
 
-  it('writes no cookies from a rotation that did not go through', async () => {
+  it('stores what a rotation that did not go through set, with the session it restored', async () => {
+    // Was: such cookies were left out of the store though the restored session sends them. The
+    // stored cookies are now the restored session's own, as YouTube set them.
     stubHalfRotation()
     const store = storedCookies()
     const { manager } = harness(store)
@@ -867,7 +934,7 @@ describe('characterization: startup restore (init)', () => {
     await manager.init()
 
     expect(manager.readerInnertube()).toBe(restored)
-    expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
+    expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=half' })
   })
 
   it('deletes rotated cookies that YouTube still reports signed out', async () => {
@@ -2281,6 +2348,49 @@ describe('characterization: channel-activity panel read', () => {
     expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=rotated' })
   })
 
+  it('keeps a cookie the session received from other traffic while its recovery ran', async () => {
+    const sent = stubCookieTraffic({
+      '/RotateCookies': 'SID=rotated; Path=/; Secure',
+      '/youtubei/v1/next': 'other=fresh; Path=/; Secure'
+    })
+    const { manager, store } = await loggedIn(fakeClient(refusedPanel(), [], signedOutMenu()))
+    const rebuild = holdCreate()
+    const read = manager.readChannelActivity(CHANNEL, VIDEO, AUTHOR)
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
+    // A chat poll on the session's client is answered with a cookie refresh meanwhile.
+    await createdFetch(0)('https://www.youtube.com/youtubei/v1/next')
+
+    rebuild.resolve(fakeClient(vi.fn().mockResolvedValue(PANEL)))
+
+    await expect(read).resolves.toEqual({ kind: 'panel', data: { panel: 1 } })
+    const jar = 'SAPISID=aaa; SID=rotated; other=fresh'
+    expect(store.get('youtube')).toEqual({ cookie: jar })
+    sent.length = 0
+    await createdFetch(1)('https://www.youtube.com/youtubei/v1/browse')
+    expect(sent).toEqual([jar])
+  })
+
+  it('never gives a login that replaced the session the cookies its recovery rotated', async () => {
+    const rotation = deferred<undefined>()
+    const sent = stubCookieTraffic(
+      { '/RotateCookies': 'SID=rotated; Path=/; Secure' },
+      { path: '/RotateCookies', until: rotation.promise }
+    )
+    const { manager, store } = await loggedIn(fakeClient(refusedPanel(), [], signedOutMenu()))
+    const read = manager.readChannelActivity(CHANNEL, VIDEO, AUTHOR)
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
+    queueClient(fakeClient())
+    await manager.setCookies(COOKIE_B)
+
+    rotation.resolve(undefined)
+
+    await expect(read).resolves.toEqual({ kind: 'identity-changed' })
+    expect(store.get('youtube')).toEqual({ cookie: COOKIE_B })
+    sent.length = 0
+    await createdFetch(1)('https://www.youtube.com/youtubei/v1/browse')
+    expect(sent).toEqual([COOKIE_B])
+  })
+
   it('keeps the session when the rotated cookies no longer build a logged-in client', async () => {
     // The library's own logged-in flag is not YouTube's word on the session either way.
     stubNetwork()
@@ -2341,7 +2451,9 @@ describe('characterization: channel-activity panel read', () => {
     }
   )
 
-  it('stores no cookies from a rotation that did not go through', async () => {
+  it('keeps and stores what a rotation that did not go through set', async () => {
+    // Was: dropped with the recovery's copy of the jar. The rotation now runs in the session's
+    // own jar, which keeps the cookies as YouTube set them, as a browser does.
     stubHalfRotation()
     const { manager, store } = await loggedIn(fakeClient(refusedPanel(), [], signedOutMenu()))
     create.mockRejectedValueOnce(new Error('fetch failed'))
@@ -2350,10 +2462,13 @@ describe('characterization: channel-activity panel read', () => {
       kind: 'failed'
     })
 
-    expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
+    expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=half' })
   })
 
-  it('stores no rotated cookies once another login has started', async () => {
+  it('keeps the rotated cookies on the session that stays when a login started meanwhile fails', async () => {
+    // Was: a rotation that went through was dropped once a login had started, though the session
+    // that stayed had had its token rotated. It now lands in that session's own jar; a login that
+    // replaces the session never receives it (see the test above).
     stubRotatingNetwork()
     const { manager, store } = await loggedIn(fakeClient(refusedPanel(), [], signedOutMenu()))
     const rebuild = holdCreate()
@@ -2365,11 +2480,12 @@ describe('characterization: channel-activity panel read', () => {
 
     rebuild.reject(new Error('fetch failed'))
     await expect(read).resolves.toEqual({ kind: 'failed' })
-    expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
+    expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=rotated' })
 
     paste.reject(new Error('fetch failed'))
     await refused
-    expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
+    expect(store.get('youtube')).toEqual({ cookie: 'SAPISID=aaa; SID=rotated' })
+    expect(createdCookie(2)).toBe(COOKIE_B)
   })
 
   it('stores no rotated cookies after a logout', async () => {

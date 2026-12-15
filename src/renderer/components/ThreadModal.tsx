@@ -1,6 +1,7 @@
 import { type ReactElement, useEffect, useRef, useState } from 'react'
 import type { ChatMessage, SendReply } from '@shared/model'
 import { atName } from '@renderer/format'
+import { composerEnterAction } from '@renderer/heldEnter'
 import { threadReplyTarget } from '@renderer/threads'
 import { useEmojiInput } from '@renderer/useEmojiInput'
 import { CharCount } from '@renderer/components/CharCount'
@@ -128,9 +129,13 @@ function ThreadReplyBox({
               event.stopPropagation()
               return
             }
-            if (event.key === 'Enter' && !event.shiftKey) {
+            const enter = composerEnterAction(event)
+            if (enter !== undefined) {
+              // Enter sends; a held Enter's repeats (after choosing a suggestion) do nothing.
               event.preventDefault()
-              void submit()
+              if (enter === 'send') {
+                void submit()
+              }
             } else if (event.key === 'Escape' && error !== undefined) {
               // Clear the error without letting Escape bubble up and close the modal.
               event.preventDefault()

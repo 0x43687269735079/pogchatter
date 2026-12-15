@@ -21,6 +21,7 @@ import { CharCount } from '@renderer/components/CharCount'
 import { EmojiAutocomplete } from '@renderer/components/EmojiAutocomplete'
 import { EmojiPicker } from '@renderer/components/EmojiPicker'
 import { atName, plainText } from '@renderer/format'
+import { composerEnterAction, isHeldEnter } from '@renderer/heldEnter'
 import { MessageContextMenu } from '@renderer/components/MessageContextMenu'
 import { MessageRow } from '@renderer/components/MessageRow'
 import { StatusChip } from '@renderer/components/StatusChip'
@@ -602,10 +603,14 @@ export function ChannelColumn({
               if (emoji.onKeyDown(event)) {
                 return
               }
-              // Enter sends; Shift+Enter inserts a newline (the textarea's default).
-              if (event.key === 'Enter' && !event.shiftKey) {
+              // Enter sends and a held Enter's repeats do nothing; Shift+Enter inserts a newline
+              // (the textarea's default).
+              const enter = composerEnterAction(event)
+              if (enter !== undefined) {
                 event.preventDefault()
-                void submit()
+                if (enter === 'send') {
+                  void submit()
+                }
                 return
               }
               // Escape layers: autocomplete first (above), then the open picker (picking
@@ -636,6 +641,12 @@ export function ChannelColumn({
             type="button"
             className="emo"
             aria-label="Emoji picker"
+            onKeyDown={(event) => {
+              // A held Enter that closed the picker lands here; its repeats must not reopen it.
+              if (isHeldEnter(event)) {
+                event.preventDefault()
+              }
+            }}
             onClick={() => {
               if (!pickerOpen) {
                 emoji.refreshEmotes()

@@ -405,6 +405,7 @@ class SignInUnknownError extends Error {
 const EXPIRED_MESSAGE = 'Your YouTube session expired — please log in to YouTube again'
 const REJECTED_MESSAGE =
   'YouTube rejected this and the session could not be refreshed — try again in a minute'
+const REFUSED_MESSAGE = 'YouTube refused this — your account may not be able to do it here'
 
 function leaseOf(session: Session): SessionLease {
   return {
@@ -1307,7 +1308,10 @@ export class YouTubeAuthManager {
    * same-identity refresh installed meanwhile.
    *
    * A write refused with HTTP 401/403 was not acted on (ASSUMPTION from HTTP semantics: the server
-   * refuses before acting). It is run once more after a recovery of the same identity succeeded;
+   * refuses before acting). A 403 also refuses a signed-in account that may not do this here (a
+   * chat it does not moderate), so the account menu is asked first: unless it reports the session
+   * signed out, a user-facing refusal is thrown and nothing is rotated. A 401, or a 403 on a session
+   * reported signed out, is run once more after a recovery of the same identity succeeded;
    * otherwise it throws: `SessionChangedError` if the login changed, the session-expired message if
    * the recovery found the session dead, a try-again message if the session couldn't be refreshed
    * or the write is refused again. Only a recovery ends the login, never the write itself. Other
@@ -1322,13 +1326,13 @@ export class YouTubeAuthManager {
       throw new Error(loggedOutMessage)
     }
     const epoch = bound.identityEpoch
-    let clientGen = bound.clientGen
+    let used = bound
     const use = (): Innertube => {
       const session = this.#session
       if (session === undefined || session.identityEpoch !== epoch) {
         throw new SessionChangedError()
       }
-      clientGen = session.clientGen
+      used = session
       return session.authed
     }
     try {
@@ -1337,8 +1341,15 @@ export class YouTubeAuthManager {
       if (!isAuthError(error)) {
         throw error
       }
+      if (
+        httpStatusOf(error) === 403 &&
+        (await this.checkSignIn(leaseOf(used), true)) !== 'signed-out'
+      ) {
+        this.#log('write refused (403) on a session not reported signed out — the refusal stands')
+        throw new Error(REFUSED_MESSAGE)
+      }
       this.#log('write rejected (auth) — recovering the session before one retry')
-      await this.#recoverForWrite(epoch, clientGen)
+      await this.#recoverForWrite(epoch, used.clientGen)
     }
     try {
       return await operation(use)

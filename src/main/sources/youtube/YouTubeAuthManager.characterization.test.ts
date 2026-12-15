@@ -1183,30 +1183,42 @@ describe('characterization: startup restore (init)', () => {
 })
 
 describe('characterization: write recovery (send)', () => {
-  it.each([401, 403])('replays a send rejected with %i on a rebuilt client', async (status) => {
-    // Was: the rebuild was announced like a login. The identity is the same, so the client is
-    // swapped under the same epoch and nothing is announced.
-    const network = stubNetwork()
-    const rejected = fakeClient(vi.fn().mockRejectedValue(httpError(status, 'send_message')))
-    const { manager, onIdentityChange, store } = await loggedIn(rejected)
-    const before = leaseOf(manager)
-    const rebuilt = queueClient(fakeClient(vi.fn().mockResolvedValue(SENT)))
+  it.each([
+    [401, 'without asking the account menu', signedInMenu, 0],
+    [403, 'once the account menu reports it signed out', signedOutMenu, 1]
+  ])(
+    'replays a send rejected with %i on a rebuilt client, %s',
+    async (status, _how, menu, asked) => {
+      // Was: the rebuild was announced like a login. The identity is the same, so the client is
+      // swapped under the same epoch and nothing is announced. Was also: a 403 recovered without
+      // asking; a 403 also refuses a signed-in account, so only a signed-out session recovers.
+      const network = stubNetwork()
+      const rejected = fakeClient(
+        vi.fn().mockRejectedValue(httpError(status, 'send_message')),
+        [],
+        menu()
+      )
+      const { manager, onIdentityChange, store } = await loggedIn(rejected)
+      const before = leaseOf(manager)
+      const rebuilt = queueClient(fakeClient(vi.fn().mockResolvedValue(SENT)))
 
-    await manager.sendMessage(VIDEO, CHANNEL, 'hello')
+      await manager.sendMessage(VIDEO, CHANNEL, 'hello')
 
-    expect(network.rotations).toEqual([expect.stringContaining('SID=aaa')])
-    expect(createdCookie(1)).toBe(COOKIE_A)
-    expect(rebuilt.accountMenu).toHaveBeenCalledTimes(1)
-    expect(rebuilt.actions.execute).toHaveBeenCalledWith(
-      '/live_chat/send_message',
-      expect.objectContaining({ parse: false })
-    )
-    expect(manager.readerInnertube()).toBe(rebuilt)
-    expect(manager.clientForEpoch(before.identityEpoch)).toBe(rebuilt)
-    expect(leaseOf(manager)).toEqual({ ...before, clientGen: before.clientGen + 1 })
-    expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
-    expect(onIdentityChange).not.toHaveBeenCalled()
-  })
+      expect(rejected.accountMenu).toHaveBeenCalledTimes(asked)
+      expect(network.rotations).toEqual([expect.stringContaining('SID=aaa')])
+      expect(createdCookie(1)).toBe(COOKIE_A)
+      expect(rebuilt.accountMenu).toHaveBeenCalledTimes(1)
+      expect(rebuilt.actions.execute).toHaveBeenCalledWith(
+        '/live_chat/send_message',
+        expect.objectContaining({ parse: false })
+      )
+      expect(manager.readerInnertube()).toBe(rebuilt)
+      expect(manager.clientForEpoch(before.identityEpoch)).toBe(rebuilt)
+      expect(leaseOf(manager)).toEqual({ ...before, clientGen: before.clientGen + 1 })
+      expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
+      expect(onIdentityChange).not.toHaveBeenCalled()
+    }
+  )
 
   it.each([
     ['a network failure', new Error('fetch failed')],
@@ -1535,9 +1547,14 @@ describe('characterization: write recovery (moderation and held actions)', () =>
   })
 
   it('replays a rejected held action on a rebuilt client', async () => {
-    // Was: the rebuild was announced like a login.
+    // Was: the rebuild was announced like a login. Was also: a 403 recovered without asking; only
+    // a session the account menu reports signed out recovers now.
     const network = stubNetwork()
-    const rejected = fakeClient(vi.fn().mockRejectedValue(httpError(403, 'live_chat/moderate')))
+    const rejected = fakeClient(
+      vi.fn().mockRejectedValue(httpError(403, 'live_chat/moderate')),
+      [],
+      signedOutMenu()
+    )
     const { manager, onIdentityChange } = await loggedIn(rejected)
     const rebuilt = queueClient(fakeClient())
 
@@ -1561,6 +1578,119 @@ describe('characterization: write recovery (moderation and held actions)', () =>
 
     expect(execute).toHaveBeenCalledTimes(1)
   })
+
+  const HIDE_ITEM = {
+    menuServiceItemRenderer: {
+      text: { runs: [{ text: 'Hide user on this channel' }] },
+      icon: { iconType: 'REMOVE_CIRCLE' },
+      serviceEndpoint: { commandMetadata: {}, moderateLiveChatEndpoint: { params: 'hide-params' } }
+    }
+  }
+  const ACTION_MENU = {
+    data: {
+      liveChatItemContextMenuSupportedRenderers: {
+        menuRenderer: { items: [REMOVE_ITEM, HIDE_ITEM] }
+      }
+    }
+  }
+  const SEND = '/live_chat/send_message'
+  const MODERATE = 'live_chat/moderate'
+  /** Every write, with the request YouTube refuses for it. */
+  const writes: Array<[string, (manager: YouTubeAuthManager) => Promise<unknown>, string]> = [
+    ['a send', (manager) => manager.sendMessage(VIDEO, CHANNEL, 'hello'), SEND],
+    [
+      'a moderation action',
+      (manager) => manager.runMessageAction('menu-token', 'DELETE'),
+      MODERATE
+    ],
+    ['a held action', (manager) => manager.runHeldAction(heldToken), MODERATE],
+    [
+      'an unattended hide',
+      (manager) => manager.runUnattendedHide('menu-token', () => true),
+      MODERATE
+    ]
+  ]
+  const answered = (): Mock =>
+    routed({
+      'live_chat/get_item_context_menu': () => Promise.resolve(ACTION_MENU),
+      [SEND]: () => Promise.resolve(SENT)
+    })
+  const refusedAt = (path: string, refusal: Error): Mock =>
+    routed({
+      'live_chat/get_item_context_menu': () => Promise.resolve(ACTION_MENU),
+      [path]: () => Promise.reject(refusal)
+    })
+
+  it.each(
+    writes.flatMap(([label, write, path]) => [
+      [label, 'reports it signed in', signedInMenu, write, path] as const,
+      [label, 'cannot say', unreachableMenu, write, path] as const
+    ])
+  )(
+    'reports %s refused with 403 as a refusal when the account menu %s, rotating nothing',
+    async (_label, _menu, menu, write, path) => {
+      // Was: every 403 rotated the cookies and replayed. A 403 also answers a signed-in account
+      // that may not do this here, so it is checked first and a rotation is not spent on it.
+      // Was also: the refusal was thrown as the library worded it ("Request to … failed with
+      // status code 403"), which the user saw.
+      const network = stubNetwork()
+      const refusal = httpError(403, path)
+      const execute = refusedAt(path, refusal)
+      const client = fakeClient(execute, [], menu())
+      const { manager, onIdentityChange, store } = await loggedIn(client)
+
+      const thrown = await write(manager).then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      expect(thrown).toEqual(
+        new Error('YouTube refused this — your account may not be able to do it here')
+      )
+
+      expect(client.accountMenu).toHaveBeenCalledTimes(1)
+      expect(execute.mock.calls.filter((call) => call[0] === path)).toHaveLength(1)
+      expect(network.urls).toEqual([])
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(manager.isLoggedIn).toBe(true)
+      expect(store.get('youtube')).toEqual({ cookie: COOKIE_A })
+      expect(onIdentityChange).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(writes)(
+    'recovers and replays %s refused with 403 once the account menu reports it signed out',
+    async (_label, write, path) => {
+      const network = stubNetwork()
+      const original = fakeClient(refusedAt(path, httpError(403, path)), [], signedOutMenu())
+      const { manager, onIdentityChange } = await loggedIn(original)
+      const retry = answered()
+      queueClient(fakeClient(retry))
+
+      await write(manager)
+
+      expect(original.accountMenu).toHaveBeenCalledTimes(1)
+      expect(network.rotations).toHaveLength(1)
+      expect(retry.mock.calls.filter((call) => call[0] === path)).toHaveLength(1)
+      expect(onIdentityChange).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(writes)(
+    'recovers and replays %s refused with 401 without asking the account menu',
+    async (_label, write, path) => {
+      const network = stubNetwork()
+      const original = fakeClient(refusedAt(path, httpError(401, path)))
+      const { manager } = await loggedIn(original)
+      const retry = answered()
+      queueClient(fakeClient(retry))
+
+      await write(manager)
+
+      expect(original.accountMenu).not.toHaveBeenCalled()
+      expect(network.rotations).toHaveLength(1)
+      expect(retry.mock.calls.filter((call) => call[0] === path)).toHaveLength(1)
+    }
+  )
 })
 
 describe('characterization: read recovery and its cooldown', () => {

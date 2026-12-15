@@ -12,6 +12,8 @@ const NOW = Date.parse('2026-12-13T20:00:00Z')
 const YT_A = 'UCaaaaaaaaaaaaaaaaaaaaaa'
 const YT_B = 'UCbbbbbbbbbbbbbbbbbbbbbb'
 const YT_C = 'UCcccccccccccccccccccccc'
+/** The stream every column is on: none of these tests moves a column to another stream. */
+const STREAM = { videoId: 'vvvvvvvvvvv', broadcaster: 'UCvvvvvvvvvvvvvvvvvvvvvv', revision: 1 }
 
 type TwitchAnswer = ReadonlyMap<string, TwitchUserAgeOutcome>
 
@@ -66,6 +68,7 @@ function setup(over: Partial<AccountAgeResolverDeps> = {}): {
       twitchLoggedIn: () => true,
       youtubePhase: () => 'logged-in',
       columnOpen: () => true,
+      youtubeTarget: () => STREAM,
       youtubeJoinedText,
       onUnrecognized,
       now: () => Date.now(),
@@ -311,7 +314,8 @@ describe('AccountAgeResolver — YouTube', () => {
     expect(youtubeJoinedText).toHaveBeenCalledWith(
       'youtube:@somecreator',
       YT_A,
-      expect.any(AbortSignal)
+      expect.any(AbortSignal),
+      STREAM
     )
     const result = await lookup
     expect(result.ok).toBe(true)
@@ -413,7 +417,12 @@ describe('AccountAgeResolver — YouTube', () => {
     await vi.advanceTimersByTimeAsync(8000)
     await expect(elsewhere).resolves.toMatchObject({ ok: true })
     await expect(sameAccount).resolves.toMatchObject({ ok: true })
-    expect(youtubeJoinedText).toHaveBeenLastCalledWith('youtube:d', YT_A, expect.any(AbortSignal))
+    expect(youtubeJoinedText).toHaveBeenLastCalledWith(
+      'youtube:d',
+      YT_A,
+      expect.any(AbortSignal),
+      STREAM
+    )
   })
 
   it('settles a read made as a login that changed as transient, remembering nothing', async () => {
@@ -1124,7 +1133,9 @@ describe('AccountAgeResolver — revoked work', () => {
     const kept = resolver.lookup('youtube', 'youtube:kept', YT_B)
     await vi.advanceTimersByTimeAsync(0)
     await expect(kept).resolves.toMatchObject({ ok: true })
-    expect(youtubeJoinedText.mock.calls).toEqual([['youtube:kept', YT_B, expect.any(AbortSignal)]])
+    expect(youtubeJoinedText.mock.calls).toEqual([
+      ['youtube:kept', YT_B, expect.any(AbortSignal), STREAM]
+    ])
   })
 
   it('sends nothing for a full Twitch batch revoked in the turn it filled in', async () => {

@@ -45,6 +45,17 @@ export interface ChatSourceEventMap {
  * surface lifecycle changes via {@link SourceStatus}. The Twitch source is
  * effectively always-on; the YouTube source wraps a lifecycle state machine.
  */
+/**
+ * The stream a column's moderator-panel requests are about (YouTube): taken when a request is
+ * queued, so a request asks about that stream or not at all.
+ */
+export interface StreamTarget {
+  videoId: string
+  broadcaster: string
+  /** Unique to this target across all sources: a new one is taken whenever the stream changes. */
+  revision: number
+}
+
 /** One broadcast, as identified by its platform. */
 export interface CurrentStream {
   /** Unique per broadcast within its channel: the YouTube video id, or Twitch start time + id. */
@@ -102,11 +113,14 @@ export interface ChatSource {
   refreshEmotes?(): Promise<void>
   /** A moderator's channel-activity for an author — moderation counts + message history (YouTube). */
   getUserModerationHistory?(userId: string): Promise<UserModerationActivity | undefined>
+  /** The stream this column's panel requests are about right now, once resolved (YouTube). */
+  streamTarget?(): StreamTarget | undefined
   /**
    * When an author joined the platform, as the moderator channel-activity panel words it
-   * ("Joined 15 years ago"); undefined when the panel isn't available here (YouTube).
+   * ("Joined 15 years ago"), asked about `target`, the {@link streamTarget} taken when the lookup
+   * was queued (YouTube).
    */
-  channelJoinedText?(userId: string): Promise<JoinedTextResult>
+  channelJoinedText?(userId: string, target: StreamTarget | undefined): Promise<JoinedTextResult>
   /** Normalised username identifying the streamer across platforms, once known. */
   streamerKey?(): string
   /** The YouTube creator channel (id + name) this source's chat belongs to, once resolved. */

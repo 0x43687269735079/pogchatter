@@ -897,9 +897,10 @@ void app
         // Until the auth manager exists its stored login hasn't been looked at yet.
         youtubePhase: () => youtubeAuth?.phase ?? 'restoring',
         columnOpen: (channelId) => sourceManager.has(channelId),
+        youtubeTarget: (channelId) => sourceManager.streamTargetOf(channelId),
         // The panel scheduler runs this inside its request signal, which the request follows.
-        youtubeJoinedText: (channelId, userId) =>
-          sourceManager.channelJoinedText(channelId, userId),
+        youtubeJoinedText: (channelId, userId, _signal, target) =>
+          sourceManager.channelJoinedText(channelId, userId, target),
         onUnrecognized: (shape) => {
           debugLog('accountAge', 'unrecognized join text', { shape })
         },

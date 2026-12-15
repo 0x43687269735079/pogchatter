@@ -5,6 +5,7 @@ import type { Fragment, SourceStatus } from '@shared/model'
 import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManager'
 import { YouTubeSource } from '@main/sources/youtube/YouTubeSource'
 import { PanelScheduler } from '@main/accountAge/PanelScheduler'
+import { AccountAgeResolver } from '@main/accountAge/AccountAgeResolver'
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
@@ -106,23 +107,26 @@ describe('YouTubeSource unattended ban', () => {
     const runUnattendedHide = vi.fn().mockResolvedValue('refused')
     const runMessageAction = vi.fn()
     const strictAuth = {
-      ...signedOut,
+      ...(auth as unknown as Record<string, unknown>),
       runUnattendedHide,
       runMessageAction
     } as unknown as YouTubeAuthManager
     const source = new YouTubeSource(
-      '@foo',
-      () => new Promise<never>(() => {}),
+      'aaaaaaaaaaa',
+      () => Promise.resolve(fakeClient('c1') as never),
       idleFetch,
       emotes,
       strictAuth
     )
+    // A ban goes out only through a connected chat.
+    await source.connect()
     const proceed = (): boolean => true
 
     await expect(source.runUnattendedBan('menu-token', proceed)).resolves.toBe('refused')
 
     expect(runUnattendedHide.mock.calls).toEqual([['menu-token', proceed]])
     expect(runMessageAction).not.toHaveBeenCalled()
+    await source.disconnect()
   })
 })
 
@@ -1144,6 +1148,126 @@ describe('YouTubeSource send gating', () => {
     }
   })
 
+  describe('while the chat is not connected', () => {
+    const NOT_CONNECTED = 'Not connected to this chat — wait for it to reconnect'
+
+    /** A live source whose second `getInfo` (the reconnect's) waits for `reopen`. */
+    function reconnecting() {
+      const reopen = deferred<unknown>()
+      const writes = {
+        sendMessage: vi.fn().mockResolvedValue(undefined),
+        runMessageAction: vi.fn().mockResolvedValue(undefined),
+        runUnattendedHide: vi.fn().mockResolvedValue('sent'),
+        runHeldAction: vi.fn().mockResolvedValue(undefined)
+      }
+      const yt = {
+        getInfo: vi.fn().mockResolvedValueOnce(liveInfo()).mockReturnValue(reopen.promise),
+        getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+        actions: { execute: vi.fn().mockResolvedValue(emptyChatResponse()) }
+      }
+      const source = new YouTubeSource(
+        'aaaaaaaaaaa',
+        () => Promise.resolve(yt as never),
+        idleFetch,
+        emotes,
+        {
+          ...(authWith(writes.sendMessage) as unknown as Record<string, unknown>),
+          ...writes
+        } as unknown as YouTubeAuthManager
+      )
+      return { source, writes, reopen }
+    }
+
+    it('refuses a send, a menu action and a pre-ban after a disconnect', async () => {
+      const { source, writes } = reconnecting()
+      await source.connect()
+      await source.disconnect()
+
+      await expect(source.send('hello')).rejects.toThrow(NOT_CONNECTED)
+      await expect(source.runMessageAction('menu-token', 'ban')).rejects.toThrow(NOT_CONNECTED)
+      await expect(source.runUnattendedBan('menu-token', () => true)).rejects.toThrow(NOT_CONNECTED)
+      expect(writes.sendMessage).not.toHaveBeenCalled()
+      expect(writes.runMessageAction).not.toHaveBeenCalled()
+      expect(writes.runUnattendedHide).not.toHaveBeenCalled()
+    })
+
+    it('refuses a held-message action after a disconnect', async () => {
+      const { source, writes } = reconnecting()
+      await source.connect()
+      await source.runHeldAction('held-token')
+      expect(writes.runHeldAction).toHaveBeenCalledTimes(1)
+      await source.disconnect()
+
+      await expect(source.runHeldAction('held-token')).rejects.toThrow(NOT_CONNECTED)
+      expect(writes.runHeldAction).toHaveBeenCalledTimes(1)
+    })
+
+    it('refuses writes while the chat reader is being restarted, until it has read the stream again', async () => {
+      vi.useFakeTimers()
+      try {
+        const reread = deferred<unknown>()
+        const writes = {
+          sendMessage: vi.fn().mockResolvedValue(undefined),
+          runMessageAction: vi.fn().mockResolvedValue(undefined)
+        }
+        const yt = {
+          getInfo: vi
+            .fn()
+            .mockResolvedValueOnce(liveInfo('c-poisoned'))
+            .mockReturnValue(reread.promise),
+          getBasicInfo: vi.fn().mockResolvedValue({ basic_info: { is_live: true } }),
+          actions: {
+            execute: vi.fn((_endpoint: string, payload: unknown) =>
+              (payload as { continuation: string }).continuation === 'c-fresh'
+                ? Promise.resolve(emptyChatResponse('c-fresh'))
+                : Promise.reject(new Error('400'))
+            )
+          }
+        }
+        const source = new YouTubeSource(
+          'aaaaaaaaaaa',
+          () => Promise.resolve(yt as never),
+          idleFetch,
+          emotes,
+          {
+            ...(authWith(writes.sendMessage) as unknown as Record<string, unknown>),
+            ...writes
+          } as unknown as YouTubeAuthManager
+        )
+        await source.connect()
+        await vi.advanceTimersByTimeAsync(500_000) // the reader gives its continuation up
+        expect(yt.getInfo).toHaveBeenCalledTimes(2)
+
+        await expect(source.runMessageAction('menu-token', 'ban')).rejects.toThrow(NOT_CONNECTED)
+        expect(writes.runMessageAction).not.toHaveBeenCalled()
+
+        reread.resolve(liveInfo('c-fresh'))
+        await vi.advanceTimersByTimeAsync(0)
+        await source.runMessageAction('menu-token', 'ban')
+        expect(writes.runMessageAction).toHaveBeenCalledTimes(1)
+        await source.disconnect()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('says it is reconnecting, not that the stream ended, until the reconnect has read the stream', async () => {
+      const { source, writes, reopen } = reconnecting()
+      await source.connect()
+      await source.disconnect()
+      const reconnect = source.connect()
+
+      await expect(source.send('hello')).rejects.toThrow(NOT_CONNECTED)
+      expect(writes.sendMessage).not.toHaveBeenCalled()
+
+      reopen.resolve(liveInfo())
+      await reconnect
+      await source.send('hello')
+      expect(writes.sendMessage).toHaveBeenCalledTimes(1)
+      await source.disconnect()
+    })
+  })
+
   it('rejects sends before any video has been resolved', async () => {
     const sendMessage = vi.fn()
     const source = new YouTubeSource(
@@ -1858,7 +1982,7 @@ describe('YouTubeSource channelJoinedText', () => {
         }
       ])
     })
-    await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual({
+    await expect(source.channelJoinedText(AUTHOR, source.streamTarget())).resolves.toEqual({
       kind: 'text',
       text: 'Joined 2 days ago'
     })
@@ -1893,7 +2017,9 @@ describe('YouTubeSource channelJoinedText', () => {
       ]
     ] as const) {
       const { source } = await liveWith(read)
-      await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual(expected)
+      await expect(source.channelJoinedText(AUTHOR, source.streamTarget())).resolves.toEqual(
+        expected
+      )
       await source.disconnect()
     }
   })
@@ -2231,27 +2357,43 @@ describe('YouTubeSource stream target across a video change', () => {
   /**
    * A handle source that resolves `FIRST_VIDEO` with its chat not yet open (so it re-resolves after
    * 60 s) and `NEXT_VIDEO` from then on; `nextInfo` answers the `getInfo` calls for `NEXT_VIDEO`.
-   * Sends and panel reads are recorded with the video and broadcaster they were made for.
+   * Sends and panel reads are recorded with the video and broadcaster they were made for; a panel
+   * read answers `answer()` (refused unless given), and panel requests take turns on `panels`.
    */
-  function rollingSource(nextInfo: () => Promise<unknown>): {
+  function rollingSource(
+    nextInfo: () => Promise<unknown>,
+    options: {
+      panels?: PanelScheduler
+      answer?: () => Promise<unknown>
+      firstInfo?: unknown
+    } = {}
+  ): {
     source: YouTubeSource
     sends: unknown[][]
+    actions: string[]
     panelReads: unknown[][]
     resolved: Array<{ videoId: string; current: string | undefined; scope: string | undefined }>
   } {
     const sends: unknown[][] = []
+    const actions: string[] = []
     const panelReads: unknown[][] = []
+    const answer = options.answer ?? (() => Promise.resolve({ kind: 'refused' }))
     const recording = {
       ...(auth as unknown as Record<string, unknown>),
       sendMessage: vi.fn(async (videoId: string, broadcaster: string | undefined) => {
         sends.push([videoId, broadcaster])
       }),
+      runMessageAction: vi.fn(async (menuToken: string) => {
+        actions.push(menuToken)
+      }),
       readChannelActivity: vi.fn(async (...args: unknown[]) => {
         panelReads.push(args)
-        return { kind: 'refused' }
+        return answer()
       })
     } as unknown as YouTubeAuthManager
-    const firstInfo = { basic_info: { is_live: true, channel_id: FIRST_BROADCASTER } }
+    const firstInfo = options.firstInfo ?? {
+      basic_info: { is_live: true, channel_id: FIRST_BROADCASTER }
+    }
     const yt = {
       getInfo: vi.fn((videoId: string) =>
         videoId === FIRST_VIDEO ? Promise.resolve(firstInfo) : nextInfo()
@@ -2277,7 +2419,8 @@ describe('YouTubeSource stream target across a video change', () => {
       () => Promise.resolve(yt as never),
       pageFetch as unknown as typeof fetch,
       emotes,
-      recording
+      recording,
+      options.panels === undefined ? undefined : { panels: options.panels }
     )
     const resolved: Array<{
       videoId: string
@@ -2291,7 +2434,7 @@ describe('YouTubeSource stream target across a video change', () => {
         scope: source.emoteScope()?.channelId
       })
     })
-    return { source, sends, panelReads, resolved }
+    return { source, sends, actions, panelReads, resolved }
   }
 
   const nextLiveInfo = {
@@ -2307,14 +2450,17 @@ describe('YouTubeSource stream target across a video change', () => {
       await source.connect()
       await vi.advanceTimersByTimeAsync(0)
       await source.send('hello')
-      await source.channelJoinedText(AUTHOR)
+      await source.channelJoinedText(AUTHOR, source.streamTarget())
       expect(sends).toEqual([[FIRST_VIDEO, FIRST_BROADCASTER]])
       expect(panelReads).toEqual([[FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR]])
 
       // The re-resolve found the next video; its getInfo answer is still out.
       await vi.advanceTimersByTimeAsync(60_000)
       await expect(source.send('hello')).rejects.toThrow('No live video to send to')
-      await expect(source.channelJoinedText(AUTHOR)).resolves.toEqual({ kind: 'transient' })
+      expect(source.streamTarget()).toBeUndefined()
+      await expect(source.channelJoinedText(AUTHOR, source.streamTarget())).resolves.toEqual({
+        kind: 'transient'
+      })
       await expect(source.getUserModerationHistory(AUTHOR)).resolves.toBeUndefined()
       expect(source.resolvedVideoId()).toBeUndefined()
       expect(source.currentStream()).toBeUndefined()
@@ -2325,7 +2471,7 @@ describe('YouTubeSource stream target across a video change', () => {
       reading.resolve(nextLiveInfo)
       await vi.advanceTimersByTimeAsync(0)
       await source.send('hello')
-      await source.channelJoinedText(AUTHOR)
+      await source.channelJoinedText(AUTHOR, source.streamTarget())
       expect(sends).toEqual([
         [FIRST_VIDEO, FIRST_BROADCASTER],
         [NEXT_VIDEO, NEXT_BROADCASTER]
@@ -2339,6 +2485,247 @@ describe('YouTubeSource stream target across a video change', () => {
         { videoId: FIRST_VIDEO, current: FIRST_VIDEO, scope: FIRST_BROADCASTER },
         { videoId: NEXT_VIDEO, current: NEXT_VIDEO, scope: NEXT_BROADCASTER }
       ])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  /** An age-lookup resolver wired to `manager` as the app wires it. */
+  function resolverOn(manager: SourceManager, panels: PanelScheduler): AccountAgeResolver {
+    return new AccountAgeResolver(
+      {
+        twitchUsers: async () => new Map(),
+        twitchLoggedIn: () => false,
+        youtubePhase: () => 'logged-in',
+        columnOpen: (channelId) => manager.has(channelId),
+        youtubeTarget: (channelId) => manager.streamTargetOf(channelId),
+        youtubeJoinedText: (channelId, userId, _signal, target) =>
+          manager.channelJoinedText(channelId, userId, target)
+      },
+      panels
+    )
+  }
+
+  /** A panel request that holds the scheduler's one slot, ignoring its abort, until released. */
+  function holdPanels(panels: PanelScheduler): () => void {
+    const held = deferred<undefined>()
+    void panels.request(
+      { channelId: 'youtube:@someoneelse', columnEpoch: 1 },
+      () => held.promise,
+      'background'
+    )
+    return () => held.resolve(undefined)
+  }
+
+  it('skips a user card queued before the column moved to the next video', async () => {
+    vi.useFakeTimers()
+    try {
+      const panels = new PanelScheduler()
+      const { source, panelReads } = rollingSource(() => Promise.resolve(nextLiveInfo), {
+        panels
+      })
+      await source.connect()
+      await vi.advanceTimersByTimeAsync(44_000)
+      const release = holdPanels(panels)
+      await vi.advanceTimersByTimeAsync(1000)
+      const card = source.getUserModerationHistory(AUTHOR)
+
+      await vi.advanceTimersByTimeAsync(15_000) // the column moves to NEXT_VIDEO
+      expect(source.resolvedVideoId()).toBe(NEXT_VIDEO)
+      release()
+      await vi.advanceTimersByTimeAsync(0)
+
+      await expect(card).resolves.toBeUndefined()
+      expect(panelReads).toEqual([])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('skips an age lookup queued before the column moved to the next video', async () => {
+    vi.useFakeTimers()
+    try {
+      const panels = new PanelScheduler()
+      const { source, panelReads } = rollingSource(() => Promise.resolve(nextLiveInfo), {
+        panels
+      })
+      const manager = new SourceManager(() => {})
+      const resolver = resolverOn(manager, panels)
+      await manager.add(source, source.id)
+      await vi.advanceTimersByTimeAsync(0)
+      const release = holdPanels(panels)
+      const lookup = resolver.lookup('youtube', source.id, AUTHOR)
+
+      await vi.advanceTimersByTimeAsync(60_000) // the column moves to NEXT_VIDEO
+      expect(source.resolvedVideoId()).toBe(NEXT_VIDEO)
+      const after = resolver.lookup('youtube', source.id, AUTHOR)
+      release()
+      await vi.advanceTimersByTimeAsync(0)
+
+      await expect(lookup).resolves.toEqual({ ok: false, reason: 'transient' })
+      // A lookup made after the move asks about the new video, unaffected by the skipped one.
+      expect(panelReads).toEqual([[NEXT_BROADCASTER, NEXT_VIDEO, AUTHOR]])
+      await expect(after).resolves.toEqual({ ok: false, reason: 'unavailable' })
+      resolver.dispose()
+      await manager.disposeAll()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not back the column off for a refusal about the video it has moved away from', async () => {
+    vi.useFakeTimers()
+    try {
+      const OTHER_AUTHOR = 'UCbbbbbbbbbbbbbbbbbbbbbb'
+      const panels = new PanelScheduler()
+      const firstAnswer = deferred<unknown>()
+      let reads = 0
+      const { source, panelReads } = rollingSource(() => Promise.resolve(nextLiveInfo), {
+        panels,
+        answer: () => {
+          reads += 1
+          return reads === 1 ? firstAnswer.promise : Promise.resolve({ kind: 'refused' })
+        }
+      })
+      const manager = new SourceManager(() => {})
+      const resolver = resolverOn(manager, panels)
+      await manager.add(source, source.id)
+      await vi.advanceTimersByTimeAsync(0)
+      const first = resolver.lookup('youtube', source.id, AUTHOR)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(panelReads).toEqual([[FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR]])
+
+      await manager.reconnectAll() // reopens on NEXT_VIDEO while the read is out
+      expect(source.resolvedVideoId()).toBe(NEXT_VIDEO)
+      firstAnswer.resolve({ kind: 'refused' })
+      await expect(first).resolves.toEqual({ ok: false, reason: 'transient' })
+
+      const next = resolver.lookup('youtube', source.id, OTHER_AUTHOR)
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(panelReads).toEqual([
+        [FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR],
+        [NEXT_BROADCASTER, NEXT_VIDEO, OTHER_AUTHOR]
+      ])
+      await expect(next).resolves.toEqual({ ok: false, reason: 'unavailable' })
+      resolver.dispose()
+      await manager.disposeAll()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refuses a menu action while the next video is being read, then takes it on the next video', async () => {
+    vi.useFakeTimers()
+    try {
+      const reading = deferred<unknown>()
+      const { source, actions } = rollingSource(() => reading.promise)
+      await source.connect()
+      await source.runMessageAction('first-token', 'ban')
+
+      await vi.advanceTimersByTimeAsync(60_000) // the next video's getInfo answer is still out
+      await expect(source.runMessageAction('stale-token', 'ban')).rejects.toThrow(
+        'Not connected to this chat — wait for it to reconnect'
+      )
+
+      reading.resolve(nextLiveInfo)
+      await vi.advanceTimersByTimeAsync(0)
+      await source.runMessageAction('next-token', 'ban')
+      expect(actions).toEqual(['first-token', 'next-token'])
+      await source.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a panel refusal to the video it was refused on, not the column’s next video', async () => {
+    vi.useFakeTimers()
+    try {
+      const OTHER_AUTHOR = 'UCbbbbbbbbbbbbbbbbbbbbbb'
+      const panels = new PanelScheduler()
+      const { source, panelReads } = rollingSource(() => Promise.resolve(nextLiveInfo), {
+        panels
+      })
+      const manager = new SourceManager(() => {})
+      const resolver = resolverOn(manager, panels)
+      await manager.add(source, source.id)
+      await vi.advanceTimersByTimeAsync(0)
+      await expect(resolver.lookup('youtube', source.id, AUTHOR)).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable'
+      })
+
+      await manager.reconnectAll() // the creator starts a new stream within the backoff
+      expect(source.resolvedVideoId()).toBe(NEXT_VIDEO)
+      const next = resolver.lookup('youtube', source.id, OTHER_AUTHOR)
+      await vi.advanceTimersByTimeAsync(4000)
+
+      expect(panelReads).toEqual([
+        [FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR],
+        [NEXT_BROADCASTER, NEXT_VIDEO, OTHER_AUTHOR]
+      ])
+      await expect(next).resolves.toEqual({ ok: false, reason: 'unavailable' })
+      resolver.dispose()
+      await manager.disposeAll()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('remembers nothing from a failed read that ends after the column moved on', async () => {
+    vi.useFakeTimers()
+    try {
+      const panels = new PanelScheduler()
+      const firstAnswer = deferred<unknown>()
+      let reads = 0
+      const { source, panelReads } = rollingSource(() => Promise.resolve(nextLiveInfo), {
+        panels,
+        answer: () => {
+          reads += 1
+          return reads === 1 ? firstAnswer.promise : Promise.resolve({ kind: 'refused' })
+        }
+      })
+      const manager = new SourceManager(() => {})
+      const resolver = resolverOn(manager, panels)
+      await manager.add(source, source.id)
+      await vi.advanceTimersByTimeAsync(0)
+      const first = resolver.lookup('youtube', source.id, AUTHOR)
+      await vi.advanceTimersByTimeAsync(0)
+
+      await manager.reconnectAll() // reopens on NEXT_VIDEO while the read is out
+      firstAnswer.resolve({ kind: 'failed' })
+      await expect(first).resolves.toEqual({ ok: false, reason: 'transient' })
+
+      // The same author, asked on the new video, is asked about it.
+      const again = resolver.lookup('youtube', source.id, AUTHOR)
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(panelReads).toEqual([
+        [FIRST_BROADCASTER, FIRST_VIDEO, AUTHOR],
+        [NEXT_BROADCASTER, NEXT_VIDEO, AUTHOR]
+      ])
+      await expect(again).resolves.toEqual({ ok: false, reason: 'unavailable' })
+      resolver.dispose()
+      await manager.disposeAll()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('forgets the creator when the next video has another broadcaster and names nobody', async () => {
+    vi.useFakeTimers()
+    try {
+      const { source } = rollingSource(() => Promise.resolve(nextLiveInfo), {
+        firstInfo: {
+          basic_info: { is_live: true, channel_id: FIRST_BROADCASTER, author: 'Pixel Gardener' }
+        }
+      })
+      await source.connect()
+      expect(source.creator()?.channelId).toBe(FIRST_BROADCASTER)
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(source.resolvedVideoId()).toBe(NEXT_VIDEO)
+      expect(source.creator()).toBeUndefined()
       await source.disconnect()
     } finally {
       vi.useRealTimers()

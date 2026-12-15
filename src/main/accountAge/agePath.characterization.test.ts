@@ -140,6 +140,12 @@ function path(): Path {
       twitchLoggedIn: () => login.twitch,
       youtubePhase: () => (login.youtube ? 'logged-in' : 'logged-out'),
       columnOpen: (channelId) => open.has(channelId),
+      // Every column is on one stream that never changes.
+      youtubeTarget: () => ({
+        videoId: 'vvvvvvvvvvv',
+        broadcaster: 'UCvvvvvvvvvvvvvvvvvvvvvv',
+        revision: 1
+      }),
       youtubeJoinedText: (channelId, userId) => panel(channelId, userId),
       onUnrecognized: unrecognized
     },

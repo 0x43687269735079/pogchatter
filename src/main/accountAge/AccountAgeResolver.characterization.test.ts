@@ -91,6 +91,12 @@ function setup(over: Partial<AccountAgeResolverDeps> = {}): {
       twitchLoggedIn: () => true,
       youtubePhase: () => 'logged-in',
       columnOpen: () => true,
+      // Every column is on one stream that never changes.
+      youtubeTarget: () => ({
+        videoId: 'vvvvvvvvvvv',
+        broadcaster: 'UCvvvvvvvvvvvvvvvvvvvvvv',
+        revision: 1
+      }),
       youtubeJoinedText,
       now: () => Date.now(),
       ...over

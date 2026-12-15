@@ -16,6 +16,7 @@ import {
 } from '@main/accountAge/PanelScheduler'
 import type { TwitchUserAgeOutcome } from '@main/accountAge/twitchUsers'
 import type { YouTubeAuthPhase } from '@main/sources/youtube/YouTubeAuthManager'
+import type { StreamTarget } from '@main/sources/ChatSource'
 
 /** Why an account's age is unknown; every one of them means "no flag". */
 export type AgeUnknownReason =
@@ -51,14 +52,19 @@ export interface AccountAgeResolverDeps {
   youtubePhase(): YouTubeAuthPhase
   /** Whether a column is still open; a closed column's lookups are answered without asking. */
   columnOpen(channelId: string): boolean
+  /** The stream a YouTube column's panel requests are about right now; read when a lookup queues. */
+  youtubeTarget(channelId: string): StreamTarget | undefined
   /**
-   * The moderator channel-activity panel's join text for a YouTube author, read through a column.
-   * Called inside the panel scheduler's request signal; `signal` is that same signal.
+   * The moderator channel-activity panel's join text for a YouTube author, read through a column
+   * about `target` (its {@link youtubeTarget} when the lookup queued). Called inside the panel
+   * scheduler's request signal; `signal` is that same signal. Throws {@link PanelRequestSkipped}
+   * when the column has moved to another stream since.
    */
   youtubeJoinedText(
     channelId: string,
     userId: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    target: StreamTarget | undefined
   ): Promise<JoinedTextResult>
   /** Told once per distinct shape of join text that couldn't be read (letters and digits masked). */
   onUnrecognized?: (shape: string) => void
@@ -103,6 +109,8 @@ interface Job {
   userId: string
   /** The column and which opening of it; this very object names the job to the panel scheduler. */
   owner: PanelOwner
+  /** YouTube: the stream the column was on when the lookup queued; the request asks about it. */
+  target: StreamTarget | undefined
   queuedAt: number
   /** Its request has been started (YouTube) or its batch sent (Twitch). */
   started: boolean
@@ -187,7 +195,8 @@ export class AccountAgeResolver {
   }
   /** YouTube failures per account and column, since their cause is per column. */
   readonly #columnUnknown = new Map<string, Remembered>()
-  readonly #channelBackoff = new Map<string, number>()
+  /** Per column, until when its panel is not asked, and the stream it was refused on. */
+  readonly #channelBackoff = new Map<string, { until: number; revision: number | undefined }>()
   /** Live jobs by wait key, oldest first. */
   readonly #jobs: Record<Platform, Map<string, Job>> = { twitch: new Map(), youtube: new Map() }
   /** Which opening of a column this is: a number no other opening of any column has. */
@@ -238,7 +247,8 @@ export class AccountAgeResolver {
     if (known !== undefined) {
       return Promise.resolve(known)
     }
-    const waitKey = this.#waitKey(platform, channelId, userId)
+    const target = platform === 'youtube' ? this.#deps.youtubeTarget(channelId) : undefined
+    const waitKey = this.#waitKey(platform, channelId, userId, target)
     const jobs = this.#jobs[platform]
     const existing = jobs.get(waitKey)
     if (existing !== undefined) {
@@ -254,6 +264,7 @@ export class AccountAgeResolver {
         channelId,
         userId,
         owner: { channelId, columnEpoch: this.#columnEpoch(channelId) },
+        target,
         queuedAt: this.#now(),
         started: false,
         parked: false,
@@ -381,9 +392,19 @@ export class AccountAgeResolver {
       : this.#deps.youtubePhase() === 'logged-out'
   }
 
+  /** Backed off for the stream the column is on now; a refusal of an earlier stream doesn't count. */
   #backedOff(channelId: string): boolean {
-    const until = this.#channelBackoff.get(channelId)
-    return until !== undefined && until > this.#now()
+    const backoff = this.#channelBackoff.get(channelId)
+    return (
+      backoff !== undefined &&
+      backoff.until > this.#now() &&
+      this.#streamIsCurrent(channelId, backoff.revision)
+    )
+  }
+
+  /** Whether the column is still on the stream `revision` names (or still on none). */
+  #streamIsCurrent(channelId: string, revision: number | undefined): boolean {
+    return this.#deps.youtubeTarget(channelId)?.revision === revision
   }
 
   #rememberedReason(
@@ -413,14 +434,20 @@ export class AccountAgeResolver {
   }
 
   /** What lookups must share to share a request; an array, so no part runs into the next. */
-  #waitKey(platform: Platform, channelId: string, userId: string): string {
+  #waitKey(
+    platform: Platform,
+    channelId: string,
+    userId: string,
+    target: StreamTarget | undefined
+  ): string {
     return JSON.stringify([
       platform,
       userId,
       channelId,
       this.#columnEpoch(channelId),
       this.#authGen[platform],
-      this.#flagEpoch
+      this.#flagEpoch,
+      target?.revision ?? null
     ])
   }
 
@@ -689,7 +716,7 @@ export class AccountAgeResolver {
       this.#answer(job, known)
       throw new PanelRequestSkipped()
     }
-    return this.#deps.youtubeJoinedText(job.channelId, job.userId, signal)
+    return this.#deps.youtubeJoinedText(job.channelId, job.userId, signal, job.target)
   }
 
   #onPanelOutcome(job: Job, outcome: SlotOutcome<JoinedTextResult>): void {
@@ -700,6 +727,10 @@ export class AccountAgeResolver {
       this.#settleYouTube(job, outcome.value)
     } else if (outcome.error instanceof PanelQueueFullError) {
       this.#answer(job, unknown('overloaded'))
+    } else if (outcome.error instanceof PanelRequestSkipped) {
+      // The column moved to another stream before the turn came: nothing was asked, so nothing
+      // is remembered, and a lookup made since asks about the new stream.
+      this.#answer(job, unknown('transient'))
     } else if (outcome.reason === 'aborted') {
       this.#answer(job, unknown('transient'))
     } else {
@@ -714,8 +745,12 @@ export class AccountAgeResolver {
       case 'transient':
       case 'unexpected-shape': {
         // Inconclusive, for this account in this column: never "not found", never a column backoff.
-        const key = JSON.stringify([job.userId, job.channelId])
-        this.#remember(this.#columnUnknown, key, 'transient', TRANSIENT_TTL_MS)
+        // Remembered only while the column is on the stream it was asked about: after a move, the
+        // next lookup asks about the new stream.
+        if (this.#streamIsCurrent(job.channelId, job.target?.revision)) {
+          const key = JSON.stringify([job.userId, job.channelId])
+          this.#remember(this.#columnUnknown, key, 'transient', TRANSIENT_TTL_MS)
+        }
         this.#answer(job, unknown('transient'))
         return
       }
@@ -741,11 +776,15 @@ export class AccountAgeResolver {
 
   /**
    * The column's panel was refused: back the column off and answer everything waiting on it now,
-   * so its queued jobs take no turn. Per column, so not remembered for the account: another column
-   * may well have the panel.
+   * so its queued jobs take no turn. Per column and the stream it was refused on, so not
+   * remembered for the account (another column may well have the panel) nor for the column's next
+   * stream.
    */
   #backOff(job: Job): void {
-    setBounded(this.#channelBackoff, job.channelId, this.#now() + YOUTUBE_CHANNEL_BACKOFF_MS)
+    setBounded(this.#channelBackoff, job.channelId, {
+      until: this.#now() + YOUTUBE_CHANNEL_BACKOFF_MS,
+      revision: job.target?.revision
+    })
     this.#answer(job, unknown('unavailable'))
     const sameColumn = (other: Job): boolean => other.channelId === job.channelId
     this.#revoke('youtube', sameColumn, unknown('unavailable'), 'background')

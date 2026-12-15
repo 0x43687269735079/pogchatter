@@ -12,6 +12,7 @@ import { streamerKeyOf } from '@shared/streamerKey'
 import {
   BaseChatSource,
   type CurrentStream,
+  type StreamTarget,
   type UnattendedBanResult
 } from '@main/sources/ChatSource'
 import { channelId, normalizeTarget } from '@main/sources/channelId'
@@ -68,6 +69,9 @@ const METADATA_ABORT_GRACE_MS = 2_000
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
 /** Longest description kept on a user-card profile; channel descriptions can run to pages. */
 const PROFILE_DESCRIPTION_MAX = 300
+const NOT_CONNECTED = 'Not connected to this chat — wait for it to reconnect'
+/** The last {@link StreamTarget.revision} taken, by any source. */
+let lastTargetRevision = 0
 
 /** What `/updated_metadata` said about one live video. */
 interface LiveMeta {
@@ -134,6 +138,15 @@ export class YouTubeSource extends BaseChatSource {
    */
   #videoId: string | undefined
   #channelId: string | undefined
+  /** The same stream for panel requests, set and withdrawn with them; a new one per change. */
+  #streamTarget: StreamTarget | undefined
+  /**
+   * An open of this connection has set the stream it acts on; cleared by `disconnect()`, by a
+   * restart of the chat reader and while the next video is being read. The target itself is kept
+   * across a disconnect (the emote scope and duplicate checks read it), so this is what keeps a
+   * write from going out while the chat is not connected.
+   */
+  #connected = false
   /** The creator channel this chat belongs to, once `basic_info` resolves both id and name. */
   #creator: { channelId: string; name: string; handle?: string } | undefined
   /** The video last announced with `emitResolved`, so a video is announced once per change. */
@@ -229,6 +242,7 @@ export class YouTubeSource extends BaseChatSource {
     // The next connect decides afresh who it reads as — a reconnect on YouTube login/logout must
     // switch the poll between the authenticated and anonymous sessions.
     this.#reading = undefined
+    this.#connected = false
     this.setStatus({ state: 'offline' })
   }
 
@@ -287,6 +301,10 @@ export class YouTubeSource extends BaseChatSource {
     return this.#videoId
   }
 
+  streamTarget(): StreamTarget | undefined {
+    return this.#streamTarget
+  }
+
   /** The video being read, identified by its id. */
   currentStream(): CurrentStream | undefined {
     if (this.#videoId === undefined) {
@@ -310,6 +328,10 @@ export class YouTubeSource extends BaseChatSource {
     if (state !== 'live' && state !== 'waiting') {
       throw new Error('The stream has ended — no live chat to send to')
     }
+    // The stream state is kept across a disconnect too: a reconnect of a live stream is not an end.
+    if (!this.#connected) {
+      throw new Error(NOT_CONNECTED)
+    }
     await this.#auth.sendMessage(this.#videoId, this.#channelId, text, this.#emojiSendMap)
   }
 
@@ -317,15 +339,28 @@ export class YouTubeSource extends BaseChatSource {
     return this.#auth.getMessageActions(menuToken)
   }
 
-  runMessageAction(menuToken: string, actionId: string, timeoutSeconds?: number): Promise<void> {
+  async runMessageAction(
+    menuToken: string,
+    actionId: string,
+    timeoutSeconds?: number
+  ): Promise<void> {
+    if (!this.#connected) {
+      throw new Error(NOT_CONNECTED)
+    }
     return this.#auth.runMessageAction(menuToken, actionId, timeoutSeconds)
   }
 
-  runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
+  async runUnattendedBan(menuToken: string, proceed: () => boolean): Promise<UnattendedBanResult> {
+    if (!this.#connected) {
+      throw new Error(NOT_CONNECTED)
+    }
     return this.#auth.runUnattendedHide(menuToken, proceed)
   }
 
-  runHeldAction(token: string): Promise<void> {
+  async runHeldAction(token: string): Promise<void> {
+    if (!this.#connected) {
+      throw new Error(NOT_CONNECTED)
+    }
     return this.#auth.runHeldAction(token)
   }
 
@@ -377,21 +412,20 @@ export class YouTubeSource extends BaseChatSource {
    *
    * The request takes its turn in the panel scheduler shared with the account-age lookups (one
    * panel request at a time, spaced), ahead of every lookup still waiting, and asks about the
-   * stream the column is on when that turn comes.
+   * stream the column was on when the card asked; it is skipped if the column has moved on since.
    */
   async getUserModerationHistory(userId: string): Promise<UserModerationActivity | undefined> {
-    if (this.#videoId === undefined || this.#channelId === undefined) {
+    const target = this.#streamTarget
+    if (target === undefined) {
       return undefined
     }
     const outcome = await this.#panels.request(
       { channelId: this.id, columnEpoch: this.#generation },
       () => {
-        const videoId = this.#videoId
-        const broadcaster = this.#channelId
-        if (videoId === undefined || broadcaster === undefined) {
+        if (this.#streamTarget !== target) {
           throw new PanelRequestSkipped()
         }
-        return this.#auth.readChannelActivity(broadcaster, videoId, userId)
+        return this.#auth.readChannelActivity(target.broadcaster, target.videoId, userId)
       },
       'interactive'
     )
@@ -425,19 +459,27 @@ export class YouTubeSource extends BaseChatSource {
    * the answer isn't the moderator panel or holds two join texts; `no-text` when the panel has no
    * join text for this author. The caller (the account-age resolver) runs it as one turn of the
    * panel scheduler, whose request signal it follows.
+   *
+   * `target` is the {@link streamTarget} taken when the lookup was queued: once the column has
+   * moved to another stream nothing is asked ({@link PanelRequestSkipped}), and a refusal that
+   * arrives after the move is `transient`, since it says nothing about the column's new stream.
    */
-  async channelJoinedText(userId: string): Promise<JoinedTextResult> {
-    const videoId = this.#videoId
-    const broadcaster = this.#channelId
-    if (videoId === undefined || broadcaster === undefined) {
+  async channelJoinedText(
+    userId: string,
+    target: StreamTarget | undefined
+  ): Promise<JoinedTextResult> {
+    if (target === undefined) {
       return { kind: 'transient' }
     }
-    const read = await this.#auth.readChannelActivity(broadcaster, videoId, userId)
+    if (this.#streamTarget !== target) {
+      throw new PanelRequestSkipped()
+    }
+    const read = await this.#auth.readChannelActivity(target.broadcaster, target.videoId, userId)
     switch (read.kind) {
       case 'logged-out':
         return { kind: 'logged-out' }
       case 'refused':
-        return { kind: 'unavailable' }
+        return this.#streamTarget === target ? { kind: 'unavailable' } : { kind: 'transient' }
       case 'failed':
         return { kind: 'transient' }
       case 'identity-changed':
@@ -636,19 +678,30 @@ export class YouTubeSource extends BaseChatSource {
   #withdrawTarget(): void {
     this.#videoId = undefined
     this.#channelId = undefined
+    this.#streamTarget = undefined
+    this.#connected = false
     this.#stopMetadata()
   }
 
   /**
    * Take `videoId` and what its `getInfo` answer says about the broadcaster as the stream this
    * column acts on, in one step, then tell the manager which video the column now follows (first
-   * resolve or a roll to the next stream) so a standalone column for it can be removed.
+   * resolve or a roll to the next stream) so a standalone column for it can be removed. The
+   * connection now has a stream to act on.
    */
   #commitTarget(videoId: string, info: YT.VideoInfo): void {
     const basic = info.basic_info
     const broadcaster = basic.channel_id ?? undefined
+    if (this.#videoId !== videoId || this.#channelId !== broadcaster) {
+      lastTargetRevision += 1
+      this.#streamTarget =
+        broadcaster === undefined
+          ? undefined
+          : { videoId, broadcaster, revision: lastTargetRevision }
+    }
     this.#videoId = videoId
     this.#channelId = broadcaster
+    this.#connected = true
     if (broadcaster !== undefined && basic.author !== undefined && basic.author !== '') {
       // The owner link on the watch page carries the channel's canonical URL, which for a channel
       // with a handle is `/@handle` — the username itself, without a second request.
@@ -658,6 +711,9 @@ export class YouTubeSource extends BaseChatSource {
         name: basic.author,
         ...(handle !== undefined ? { handle } : {})
       }
+    } else if (broadcaster !== undefined && broadcaster !== this.#creator?.channelId) {
+      // Another channel's stream that names nobody: the previous creator is not its creator.
+      this.#creator = undefined
     }
     if (this.#announcedVideoId !== videoId) {
       this.#announcedVideoId = videoId
@@ -1007,6 +1063,8 @@ export class YouTubeSource extends BaseChatSource {
     // #open decides afresh who to read as: the login may have changed since this reader was
     // opened, and an anonymous client that kept failing is built again.
     this.#reading = undefined
+    // No writes until the open has read the stream again (it may have moved on meanwhile).
+    this.#connected = false
     await this.#open(generation)
   }
 

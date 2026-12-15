@@ -12,7 +12,12 @@ import type {
 } from '@shared/model'
 import { isAccountId } from '@shared/accountId'
 import { legacyStreamerKey } from '@shared/streamerKey'
-import type { ChatSource, CurrentStream, UnattendedBanResult } from '@main/sources/ChatSource'
+import type {
+  ChatSource,
+  CurrentStream,
+  StreamTarget,
+  UnattendedBanResult
+} from '@main/sources/ChatSource'
 import { channelId } from '@main/sources/channelId'
 import type { JoinedTextResult } from '@main/accountAge/ageEvidence'
 
@@ -606,14 +611,26 @@ export class SourceManager {
     return await source.getUserModerationHistory?.(userId)
   }
 
-  /** An author's join text from a column's moderator panel (YouTube); see {@link JoinedTextResult}. */
-  async channelJoinedText(channelId: string, userId: string): Promise<JoinedTextResult> {
+  /** The stream a column's panel requests are about right now; see {@link ChatSource.streamTarget}. */
+  streamTargetOf(channelId: string): StreamTarget | undefined {
+    return this.#sources.get(channelId)?.streamTarget?.()
+  }
+
+  /**
+   * An author's join text from a column's moderator panel (YouTube), asked about `target`, the
+   * column's {@link streamTargetOf} when the lookup was queued; see {@link JoinedTextResult}.
+   */
+  async channelJoinedText(
+    channelId: string,
+    userId: string,
+    target: StreamTarget | undefined
+  ): Promise<JoinedTextResult> {
     const source = this.#sources.get(channelId)
     if (source?.channelJoinedText === undefined) {
       // No such column (closed meanwhile), or a platform without the panel.
       return source === undefined ? { kind: 'transient' } : { kind: 'unavailable' }
     }
-    return await source.channelJoinedText(userId)
+    return await source.channelJoinedText(userId, target)
   }
 
   /** Re-fetch every source's native emotes (Twitch channel emotes, YouTube emoji catalogs). */

@@ -611,7 +611,8 @@ function debugLogChatEvent(event: ChatEvent): void {
     event.kind === 'donationsRead' ||
     event.kind === 'donationsRemoved' ||
     event.kind === 'rates' ||
-    event.kind === 'baseCurrency'
+    event.kind === 'baseCurrency' ||
+    event.kind === 'replay'
   ) {
     // Local bookkeeping; nothing diagnostic to record.
     return
@@ -940,7 +941,12 @@ void app
       getMainWindow,
       authState,
       broadcastAuth,
-      backlogSnapshot: () => backlog.snapshot(),
+      // Through the batcher, after every event it holds: the ring records an event before it is
+      // sent, so the renderer finds each replayed line it received live ahead of the replay.
+      sendBacklog: () => {
+        batcher?.push({ kind: 'replay', events: backlog.snapshot() })
+        batcher?.flushNow()
+      },
       chatterStats: chatterStatsFor,
       userNotes: async () => {
         // An empty list before the store opens would read as "no notes": fail, so the renderer

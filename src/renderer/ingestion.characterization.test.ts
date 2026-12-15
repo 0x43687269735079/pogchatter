@@ -1,6 +1,6 @@
 /**
  * Characterization of the renderer's ingestion and alert path. The harness below does what
- * App.tsx does with a batch (live batches in `applyLive`, the `getBacklog` replay): filter re-sent
+ * App.tsx does with a batch (live batches in `applyLive`, main's backlog replay): filter re-sent
  * ids, fold the batch once with `ingestChatBatch`, commit the result, and record each side effect
  * App would fire: sound, column flash, OS notification, the msg/s counter, tab-bar unread levels
  * and the flagged-view latch.
@@ -133,10 +133,26 @@ function deliverLive(shell: Shell, events: ChatEvent[], view: View): void {
   render(shell, view.settings)
 }
 
-/** App's `getBacklog` fold: filtered, tagged and buffered, with no alert side effects. */
+/** App's backlog fold: filtered, tagged and buffered, with no alert side effects. */
 function replay(shell: Shell, events: ChatEvent[], settings: AppSettings): void {
   ingest(shell, events, { settings, activeId: undefined }, true)
   render(shell, settings)
+}
+
+/** App's event subscription: each delivered batch goes through the gate, as `onEvents` does. */
+function gateInto(shell: Shell, gate: BacklogGate, view: View): (events: ChatEvent[]) => void {
+  return (events) => {
+    gate.deliver(
+      events,
+      (batch) => deliverLive(shell, batch, view),
+      (replayed) => replay(shell, replayed, view.settings)
+    )
+  }
+}
+
+/** Main's replay ring as it arrives in the event stream. */
+function replayOf(...events: ChatEvent[]): ChatEvent {
+  return { kind: 'replay', events }
 }
 
 function msg(id: string, over: Partial<ChatMessage> = {}): ChatMessage {
@@ -565,7 +581,7 @@ describe('non-message events', () => {
   })
 })
 
-describe('getBacklog replay', () => {
+describe('backlog replay', () => {
   it('tags and buffers without any alert; a replayed held row latches on render', () => {
     const settings: AppSettings = { ...HERON_HIGHLIGHT, moderation: NOTIFY_FLAGS.moderation }
     const shell = newShell(settings)
@@ -608,21 +624,65 @@ describe('getBacklog replay', () => {
     // the backlog arrived, with the default settings if the stored ones were still loading, so an
     // early line missed its highlight and its alert. App now starts both only once the settings
     // load has settled; this mirrors that order (App.tsx itself is not exercised here).
+    // Changed again: main now answers the backlog request by sending its replay through the event
+    // stream, so the replay (here empty) ends the hold instead of a separate release.
     const stored = HERON_HIGHLIGHT
     const live: View = { settings: DEFAULT_SETTINGS, activeId: YT_B }
     const shell = newShell(live.settings)
     const gate = new BacklogGate()
+    const deliver = gateInto(shell, gate, live)
     const early = msg('m1')
-    gate.deliver([added(early)], (events) => deliverLive(shell, events, live))
+    deliver([added(early)])
     expect(shell.added).toBe(0)
     expect(early.ping).toBeUndefined()
     live.settings = stored
-    replay(shell, [], live.settings)
-    gate.release((events) => deliverLive(shell, events, live))
+    deliver([replayOf()])
     expect(shell.added).toBe(1)
     expect(early.ping).toEqual({ color: '#e8b339' })
     expect(shell.sounds).toBe(1)
-    gate.deliver([added(msg('m2'))], (events) => deliverLive(shell, events, live))
+    deliver([added(msg('m2'))])
     expect(shell.sounds).toBe(2)
+  })
+
+  it('alerts once for a line received while the settings load, though the replay holds it', () => {
+    const live: View = { settings: HERON_HIGHLIGHT, activeId: YT_B }
+    const shell = newShell(live.settings)
+    const deliver = gateInto(shell, new BacklogGate(), live)
+    deliver([added(msg('m1'))])
+    deliver([replayOf(added(msg('m0', { timestamp: 500 })), added(msg('m1')))])
+    expect(shell.messages[YT_A]?.map((row) => row.id)).toEqual(['m0', 'm1'])
+    expect(shell.added).toBe(1)
+    expect(shell.sounds).toBe(1)
+    expect(shell.unread.get(YT_A)).toBe('alert')
+  })
+
+  it('alerts once for a line still in main’s batcher when the replay was taken', () => {
+    // Main flushes the replay behind every event it already recorded, so such a line arrives in
+    // the replay's own batch, ahead of it.
+    const live: View = { settings: HERON_HIGHLIGHT, activeId: YT_B }
+    const shell = newShell(live.settings)
+    const deliver = gateInto(shell, new BacklogGate(), live)
+    deliver([added(msg('m1')), replayOf(added(msg('m1')))])
+    expect(shell.messages[YT_A]?.map((row) => row.id)).toEqual(['m1'])
+    expect(shell.added).toBe(1)
+    expect(shell.sounds).toBe(1)
+  })
+
+  it('keeps chat order: history first, then the held lines as they arrived, then later ones', () => {
+    const live: View = { settings: DEFAULT_SETTINGS, activeId: YT_B }
+    const shell = newShell(live.settings)
+    const deliver = gateInto(shell, new BacklogGate(), live)
+    deliver([added(msg('m1', { timestamp: 1_001 }))])
+    deliver([added(msg('m2', { timestamp: 1_002 }))])
+    deliver([
+      replayOf(
+        added(msg('m0', { timestamp: 1_000 })),
+        added(msg('m1', { timestamp: 1_001 })),
+        added(msg('m2', { timestamp: 1_002 }))
+      ),
+      added(msg('m3', { timestamp: 1_003 }))
+    ])
+    expect(shell.messages[YT_A]?.map((row) => row.id)).toEqual(['m0', 'm1', 'm2', 'm3'])
+    expect(shell.added).toBe(3)
   })
 })

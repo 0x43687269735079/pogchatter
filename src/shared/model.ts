@@ -896,16 +896,22 @@ export type ChatEvent =
    * which is not the same thing).
    */
   | { kind: 'baseCurrency'; base: string }
+  /**
+   * Main's retained chat history as message events, answering `requestBacklog`. Sent through the
+   * event stream behind every event it contains, so the renderer can tell which of its rows it
+   * already received live.
+   */
+  | { kind: 'replay'; events: ChatEvent[] }
 
 /** Surface exposed to the renderer through the preload context bridge. */
 export interface ChatApi {
   /** Subscribe to batched chat events. Returns an unsubscribe function. */
   onEvents(callback: (events: ChatEvent[]) => void): () => void
   /**
-   * Main's retained chat history as message events, replayed so a fresh renderer (startup race,
-   * crash-reload) can refill its buffers instead of opening empty.
+   * Ask main for its retained chat history, so a fresh renderer (startup race, crash-reload) can
+   * refill its buffers instead of opening empty. It arrives as a `replay` event in the stream.
    */
-  getBacklog(): Promise<ChatEvent[]>
+  requestBacklog(): Promise<void>
   /** The donations panel's opening state: stored donations, rates, and the session start. */
   getDonations(): Promise<DonationsSnapshot>
   /** Chatter statistics for the YouTube creator a column belongs to (see `ChatterStats`). */

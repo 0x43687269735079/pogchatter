@@ -5,7 +5,7 @@ import { markDeleted, mergeReplacement, trimToCapacity } from '@shared/retainedR
 
 /**
  * Bounded per-channel ring of the chat already sent to the renderer, replayed via
- * `chat:getBacklog` so a fresh renderer (startup race, crash-reload) refills its buffers instead
+ * `chat:requestBacklog` so a fresh renderer (startup race, crash-reload) refills its buffers instead
  * of opening empty. Clears are applied in place — deletions marked, whole-chat wipes emptied — so
  * the snapshot is plain message events the renderer folds through its normal path; channel
  * removals prune the ring via the same `channels` events the renderer sees. Deletion, replacement

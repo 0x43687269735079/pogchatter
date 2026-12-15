@@ -42,8 +42,8 @@ const api: ChatApi = {
   onEvents(callback: (events: ChatEvent[]) => void): () => void {
     return eventBuffer.subscribe(callback)
   },
-  getBacklog(): Promise<ChatEvent[]> {
-    return ipcRenderer.invoke('chat:getBacklog') as Promise<ChatEvent[]>
+  requestBacklog(): Promise<void> {
+    return ipcRenderer.invoke('chat:requestBacklog') as Promise<void>
   },
   getDonations(): Promise<DonationsSnapshot> {
     return ipcRenderer.invoke('chat:getDonations') as Promise<DonationsSnapshot>

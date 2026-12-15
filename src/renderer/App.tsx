@@ -349,12 +349,17 @@ export function App(): ReactElement {
       }
     )
 
-    // Hold live batches until the settings have loaded and main's backlog has been folded (the
-    // effect below), so replayed history fills the buffers first and live messages append after
-    // it; the seen-id filter absorbs any overlap.
+    // Hold live batches until main's replay arrives (requested by the effect below once the
+    // settings have loaded), so replayed history fills the buffers first and live messages append
+    // after it. The replay restores rows without firing alert side effects: these lines were
+    // alerted on first delivery, or predate this renderer. Tagging still runs so highlights and
+    // the flagged review view survive a reload.
     const gate = backlogGateRef.current
+    const foldReplay = (events: ChatEvent[]): void => {
+      ingest(events, true)
+    }
     const unsubscribe = window.chat.onEvents((events) => {
-      gate.deliver(events, applyLive)
+      gate.deliver(events, applyLive, foldReplay)
     })
 
     // The donations panel opens from main's durable store, not from the chat buffers.
@@ -374,7 +379,7 @@ export function App(): ReactElement {
       active = false
       unsubscribe()
     }
-  }, [notesLoader, applyLive])
+  }, [notesLoader, applyLive, ingest])
 
   // First processing waits for the settings load to settle and for the render that adopts it
   // (`settingsRef` is current by the time this effect runs), so the backlog and the batches held
@@ -385,30 +390,19 @@ export function App(): ReactElement {
     }
     let active = true
     const gate = backlogGateRef.current
-    // Refill the buffers from main's replay ring (startup backlog, crash-reload history) without
-    // firing alert side effects — these lines were alerted on first delivery, or predate this
-    // renderer. Tagging still runs so highlights and the flagged review view survive a reload.
-    void window.chat
-      .getBacklog()
-      .then((events) => {
-        if (active) {
-          ingest(events, true)
-        }
-      })
-      .catch(() => {
-        // No replay available; live events still flow once released below.
-      })
-      .finally(() => {
-        // After cleanup the gate stays armed, so a remount releases the held batches.
-        if (active) {
-          gate.release(applyLive)
-        }
-      })
+    // Main answers by sending its replay ring (startup backlog, crash-reload history) through the
+    // event stream, where the gate folds it. If the request fails no replay will come, so the held
+    // batches go out as live. After cleanup the gate stays armed for the remount's request.
+    void window.chat.requestBacklog().catch(() => {
+      if (active) {
+        gate.release(applyLive)
+      }
+    })
     return () => {
       active = false
       gate.rearm()
     }
-  }, [settingsSettled, ingest, applyLive])
+  }, [settingsSettled, applyLive])
 
   // Turning account-age flagging off forgets who was alerted, so flags raised after it is turned
   // back on alert again. (While it is off, ingestion records nobody.)

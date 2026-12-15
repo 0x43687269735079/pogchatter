@@ -9,7 +9,6 @@ import {
   type AuthState,
   type BanRule,
   type ChannelEmote,
-  type ChatEvent,
   type ChatLogSettings,
   DEFAULT_SETTINGS,
   MAX_USER_NOTE_LENGTH,
@@ -98,8 +97,11 @@ export interface IpcDeps {
   broadcastBaseCurrency(): void
   /** Push an auth snapshot to the renderer through the event batcher. */
   broadcastAuth(): void
-  /** The retained chat history, replayed into a fresh renderer (startup race, crash-reload). */
-  backlogSnapshot(): ChatEvent[]
+  /**
+   * Send the retained chat history to the renderer as a `replay` event, behind every event already
+   * queued for it (startup race, crash-reload).
+   */
+  sendBacklog(): void
   /** Start the Twitch device-code login and resolve with the code prompt (or an error). */
   startTwitchLogin(): Promise<TwitchLoginPrompt>
   /** Resolve when the pending device-code login finishes: ok on success, the failure otherwise. */
@@ -146,7 +148,9 @@ export function registerIpc(deps: IpcDeps): void {
   }
 
   handle('chat:listChannels', () => activeManager.list())
-  handle('chat:getBacklog', () => deps.backlogSnapshot())
+  handle('chat:requestBacklog', () => {
+    deps.sendBacklog()
+  })
   handle('chat:getDonations', () => deps.donationsSnapshot())
   handle('chat:getUserNotes', () => deps.userNotes())
   handle(

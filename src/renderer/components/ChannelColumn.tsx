@@ -37,6 +37,8 @@ interface ChannelColumnProps {
   canMoveRight: boolean
   onActivate: (channelId: string) => void
   onRemove: (channelId: string) => void
+  /** Show a warning that columns opened here couldn't be saved (kept until dismissed). */
+  onSaveWarning: (warning: string) => void
   onMove: (channelId: string, direction: -1 | 1) => void
   onResize: (channelId: string, width: number) => void
   /** Open the "User activity" view for a message's author. */
@@ -89,6 +91,7 @@ export function ChannelColumn({
   canMoveRight,
   onActivate,
   onRemove,
+  onSaveWarning,
   onMove,
   onResize,
   onUserActivity,
@@ -139,6 +142,9 @@ export function ChannelColumn({
     const result = await window.chat.addYouTubeStreams(target, channel.id)
     setStreamsBusy(false)
     setStreamsNote(result.ok ? `added ${result.added}/${result.total} streams` : result.error)
+    if (result.ok && result.warning !== undefined) {
+      onSaveWarning(result.warning)
+    }
   }
 
   // Clear the transient streams-result note a few seconds after it appears.

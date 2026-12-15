@@ -71,7 +71,8 @@ import {
 import {
   type DiscoveredStream,
   discoverChannelStreams,
-  sortForOpening
+  sortForOpening,
+  unsavedStreamsWarning
 } from '@main/sources/youtube/discoverStreams'
 import { TwitchSource } from '@main/sources/twitch/TwitchSource'
 import { TwitchAuthManager } from '@main/sources/twitch/TwitchAuthManager'
@@ -840,7 +841,8 @@ void app
         }
       },
       // A following column (e.g. a @handle) rolled onto a video that's also open as a standalone
-      // column; drop the standalone one (view + persisted config) so the chat isn't duplicated.
+      // column; drop the standalone one (view + persisted config) so the chat isn't duplicated. A
+      // failed save is only logged: nobody asked for this removal, so there is no one to warn.
       (duplicateChannelId) => {
         void channelService?.remove(duplicateChannelId)
       },
@@ -1295,11 +1297,10 @@ void app
           return { ok: false, error: "That video's chat is already open in another column" }
         }
         try {
-          await sourceManager.add(
-            makeSource(platform, trimmed, streamerKey),
-            label ?? channelLabel(platform, trimmed)
-          )
-          writeOrLog(`add channel ${id}`, () => {
+          const shown = label ?? channelLabel(platform, trimmed)
+          await sourceManager.add(makeSource(platform, trimmed, streamerKey), shown)
+          // The column is open whatever happens to the save; a failed one is said, not undone.
+          const failed = writeOrLog(`add channel ${id}`, () => {
             config.addChannel({
               platform,
               target: trimmed,
@@ -1312,7 +1313,9 @@ void app
               config.updateChannel(id, { streamerKey })
             })
           }
-          return { ok: true }
+          return failed === undefined
+            ? { ok: true }
+            : { ok: true, warning: `${failed}: ${shown} won't be open after a restart.` }
         } catch (error) {
           return {
             ok: false,
@@ -1354,6 +1357,7 @@ void app
         const open = sourceManager.youtubeVideoIds()
         let added = 0
         const channelIds: string[] = []
+        const unsaved: string[] = []
         const ordered = sortForOpening(streams)
         for (const stream of ordered) {
           if (open.has(stream.videoId)) {
@@ -1369,15 +1373,25 @@ void app
             added += 1
             open.add(stream.videoId)
             channelIds.push(channelId('youtube', stream.videoId))
+            if (result.warning !== undefined) {
+              unsaved.push(result.warning)
+            }
           }
         }
-        return { ok: true, added, total: streams.length, channelIds }
+        const warning = unsavedStreamsWarning(unsaved)
+        const counts = { added, total: streams.length, channelIds }
+        return warning === undefined ? { ok: true, ...counts } : { ok: true, ...counts, warning }
       },
       async remove(channelId) {
+        const shown = sourceManager.list().find((channel) => channel.id === channelId)?.label
+        // The column closes whatever happens to the save; a failed one is said, not undone.
         await sourceManager.remove(channelId)
-        writeOrLog(`remove channel ${channelId}`, () => {
+        const failed = writeOrLog(`remove channel ${channelId}`, () => {
           config.removeChannel(channelId)
         })
+        return failed === undefined
+          ? { ok: true }
+          : { ok: true, warning: `${failed}: ${shown ?? channelId} will be back after a restart.` }
       }
     }
 

@@ -191,7 +191,7 @@ export function saveErrorAfter(
   return outcome.ok ? undefined : outcome.error
 }
 
-/** A failed save's reason, shown until dismissed or until a later save succeeds. */
+/** A failed save's reason, as a dismissible alert; the caller decides how long it stays. */
 export function SettingsSaveError({
   error,
   onDismiss

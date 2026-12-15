@@ -2,6 +2,7 @@ import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppSettings, SettingsSaveResult } from '@shared/model'
+import type { ChannelService } from '@main/ipc'
 
 // The settings handler runs against a real ConfigStore in a temp folder; only Electron is mocked
 // (its `ipcMain` records the handlers so a test can invoke them as the renderer would).
@@ -174,5 +175,98 @@ describe('chat:getMessageActions', () => {
     const actions = [{ id: 'ban', label: 'Ban user', destructive: true }]
     registerWithMenu(actions)
     await expect(getMessageActions()).resolves.toEqual(actions)
+  })
+})
+
+// Opening or closing a column takes effect at once; a channel list that couldn't be saved comes
+// back as a warning on the result, which the renderer shows until dismissed.
+describe('channel handlers', () => {
+  const WARNING =
+    "Couldn't write the settings file (ENOSPC): somechannel will be back after a restart."
+
+  function registerWith(service: ChannelService | undefined): void {
+    handlers.clear()
+    const deps = {
+      ...hooks(),
+      manager: {},
+      rendererUrl: RENDERER,
+      appFilePath: '/nonexistent/index.html',
+      sendDebug: false,
+      getConfigStore: () => undefined,
+      getAuthStore: () => ({ refreshPersistence: vi.fn() }),
+      getEmoteEngine: () => ({ applyProviderSettings: vi.fn() }),
+      getChannelService: () => service
+    } as unknown as IpcDeps
+    registerIpc(deps)
+  }
+
+  function invoke(channel: string, ...args: unknown[]): unknown {
+    const handler = handlers.get(channel)
+    if (handler === undefined) {
+      throw new Error(`${channel} was not registered`)
+    }
+    return handler({ senderFrame: { url: `${RENDERER}/` } }, ...args)
+  }
+
+  function service(results: Partial<ChannelService>): ChannelService {
+    return {
+      add: vi.fn(() => Promise.resolve({ ok: true as const })),
+      addYouTubeStreams: vi.fn(() =>
+        Promise.resolve({ ok: true as const, added: 0, total: 0, channelIds: [] })
+      ),
+      remove: vi.fn(() => Promise.resolve({ ok: true as const })),
+      ...results
+    }
+  }
+
+  it('answers a removal with its result, the warning included', async () => {
+    const remove = vi.fn(() => Promise.resolve({ ok: true as const, warning: WARNING }))
+    registerWith(service({ remove }))
+    await expect(invoke('chat:removeChannel', 'twitch:somechannel')).resolves.toEqual({
+      ok: true,
+      warning: WARNING
+    })
+    expect(remove).toHaveBeenCalledWith('twitch:somechannel')
+  })
+
+  it('answers a removal that was saved with a plain success', async () => {
+    registerWith(service({}))
+    await expect(invoke('chat:removeChannel', 'twitch:somechannel')).resolves.toEqual({
+      ok: true
+    })
+  })
+
+  it('refuses a removal with no channel id, or before the app is ready', async () => {
+    const remove = vi.fn(() => Promise.resolve({ ok: true as const }))
+    registerWith(service({ remove }))
+    await expect(invoke('chat:removeChannel', 42)).resolves.toEqual({
+      ok: false,
+      error: 'Invalid channel request'
+    })
+    expect(remove).not.toHaveBeenCalled()
+    registerWith(undefined)
+    await expect(invoke('chat:removeChannel', 'twitch:somechannel')).resolves.toEqual({
+      ok: false,
+      error: 'Not ready yet'
+    })
+  })
+
+  it('passes an add warning, and the streams warning with its counts, to the renderer', async () => {
+    const added = { ok: true as const, warning: WARNING }
+    const streams = {
+      ok: true as const,
+      added: 2,
+      total: 3,
+      channelIds: ['youtube:AbCdEfGhIjK', 'youtube:LmNoPqRsTuV'],
+      warning: WARNING
+    }
+    registerWith(
+      service({
+        add: vi.fn(() => Promise.resolve(added)),
+        addYouTubeStreams: vi.fn(() => Promise.resolve(streams))
+      })
+    )
+    await expect(invoke('chat:addChannel', 'twitch', 'somechannel')).resolves.toEqual(added)
+    await expect(invoke('chat:addYouTubeStreams', '@somechannel')).resolves.toEqual(streams)
   })
 })

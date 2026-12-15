@@ -153,6 +153,9 @@ export function App(): ReactElement {
   const settingsEditSeqRef = useRef(new Map<keyof AppSettings, number>())
   // Why the last failed settings save failed; shown until dismissed or a later save succeeds.
   const [settingsSaveError, setSettingsSaveError] = useState<string | undefined>(undefined)
+  // Columns opened or closed whose channel list couldn't be saved. No later save writes them, so
+  // this stays until dismissed.
+  const [channelWarning, setChannelWarning] = useState<string | undefined>(undefined)
   // Per-channel timestamp of the last highlight, so a column can flash when one of its users pings.
   const [pingedAt, setPingedAt] = useState<Record<string, number>>({})
   const autoPromptedRef = useRef(false)
@@ -603,6 +606,7 @@ export function App(): ReactElement {
       if (result.ok) {
         commitOrder(insertAfter(orderRef.current, originColumnId, result.channelIds))
         showColumnNote(originColumnId, `added ${result.added}/${result.total} streams`)
+        showChannelWarning(result.warning)
       } else {
         showColumnNote(originColumnId, result.error)
       }
@@ -709,8 +713,28 @@ export function App(): ReactElement {
     if (column?.kind === 'monitor') {
       removeMonitor(id)
     } else if (column?.kind === 'channel') {
-      void window.chat.removeChannel(id)
+      closeChannel(id)
     }
+  }
+
+  function closeChannel(id: string): void {
+    void window.chat.removeChannel(id).then((result) => {
+      showChannelWarning(result.ok ? result.warning : result.error)
+    })
+  }
+
+  // A channel change whose save failed still took effect; say so until the user dismisses it,
+  // keeping each distinct warning.
+  function showChannelWarning(warning: string | undefined): void {
+    if (warning === undefined) {
+      return
+    }
+    setChannelWarning((shown) => {
+      if (shown === undefined) {
+        return warning
+      }
+      return shown.includes(warning) ? shown : `${shown} ${warning}`
+    })
   }
 
   // Whether any overlay is open — the global shortcuts below stand down so keystrokes can't
@@ -1076,9 +1100,8 @@ export function App(): ReactElement {
           canMoveRight={canMoveRight}
           inTab={inTab}
           onActivate={setActiveId}
-          onRemove={(channelId) => {
-            void window.chat.removeChannel(channelId)
-          }}
+          onRemove={closeChannel}
+          onSaveWarning={showChannelWarning}
           onMove={moveColumn}
           onResize={(channelId, value) => {
             setWidths((prev) => ({ ...prev, [channelId]: value }))
@@ -1262,6 +1285,16 @@ export function App(): ReactElement {
             />
           </div>
         ) : null}
+        {channelWarning !== undefined ? (
+          <div className="pc-savebanner">
+            <SettingsSaveError
+              error={channelWarning}
+              onDismiss={() => {
+                setChannelWarning(undefined)
+              }}
+            />
+          </div>
+        ) : null}
         <div className="pc-screen">
           {settings.layout === 'tabs' ? (
             <>
@@ -1341,8 +1374,20 @@ export function App(): ReactElement {
             onClose={() => {
               setAddOpen(false)
             }}
-            onAdd={(platform, target) => window.chat.addChannel(platform, target)}
-            onAddStreams={(target) => window.chat.addYouTubeStreams(target)}
+            onAdd={async (platform, target) => {
+              const result = await window.chat.addChannel(platform, target)
+              if (result.ok) {
+                showChannelWarning(result.warning)
+              }
+              return result
+            }}
+            onAddStreams={async (target) => {
+              const result = await window.chat.addYouTubeStreams(target)
+              if (result.ok) {
+                showChannelWarning(result.warning)
+              }
+              return result
+            }}
             onCompose={() => {
               setAddOpen(false)
               setComposerOpen(true)

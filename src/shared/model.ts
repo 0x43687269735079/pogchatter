@@ -833,9 +833,19 @@ export interface SendReply {
   threadAuthor?: string
 }
 
-/** Result of bulk-adding a YouTube channel's live + waiting-room streams as columns. */
+/**
+ * Result of opening or closing a column. The change takes effect even when the channel list can't
+ * be saved; `warning` then says what a restart will show instead.
+ */
+export type ChannelChangeResult = { ok: true; warning?: string } | { ok: false; error: string }
+
+/**
+ * Result of bulk-adding a YouTube channel's live + waiting-room streams as columns; `warning` says
+ * which opened streams' columns couldn't be saved (the first by name, the rest by count). They
+ * still count as added.
+ */
 export type AddStreamsResult =
-  | { ok: true; added: number; total: number; channelIds: string[] }
+  | { ok: true; added: number; total: number; channelIds: string[]; warning?: string }
   | { ok: false; error: string }
 
 /** Result of starting a Twitch device-code login: a code to enter, or an error. */
@@ -999,10 +1009,11 @@ export interface ChatApi {
   /** Import pre-ban rules from a JSON file the user picks; returns the parsed rules. */
   importPrebanRules(): Promise<PrebanImport>
   /** Open a channel (persisted across restarts). The new column arrives via a `channels` event. */
-  addChannel(platform: Platform, target: string): Promise<SendResult>
+  addChannel(platform: Platform, target: string): Promise<ChannelChangeResult>
   /** Discover a YouTube channel's live + waiting-room streams and open each as its own column. */
   addYouTubeStreams(target: string, originChannelId?: string): Promise<AddStreamsResult>
-  removeChannel(channelId: string): Promise<void>
+  /** Close a channel's column (and drop it from the persisted list). */
+  removeChannel(channelId: string): Promise<ChannelChangeResult>
   /** The default chat-log directory, shown when none is set. */
   defaultLogDirectory(): Promise<string>
   /** Open a native folder picker for the chat-log directory; resolves to the chosen path or undefined. */

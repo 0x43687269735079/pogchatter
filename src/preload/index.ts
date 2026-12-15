@@ -4,6 +4,7 @@ import type {
   AppSettings,
   AuthState,
   BanRule,
+  ChannelChangeResult,
   ChannelEmote,
   ChannelInfo,
   ChatAction,
@@ -184,8 +185,8 @@ const api: ChatApi = {
       UserModerationActivity | undefined
     >
   },
-  addChannel(platform: Platform, target: string): Promise<SendResult> {
-    return ipcRenderer.invoke('chat:addChannel', platform, target) as Promise<SendResult>
+  addChannel(platform: Platform, target: string): Promise<ChannelChangeResult> {
+    return ipcRenderer.invoke('chat:addChannel', platform, target) as Promise<ChannelChangeResult>
   },
   addYouTubeStreams(target: string, originChannelId?: string): Promise<AddStreamsResult> {
     return ipcRenderer.invoke(
@@ -194,8 +195,8 @@ const api: ChatApi = {
       originChannelId
     ) as Promise<AddStreamsResult>
   },
-  removeChannel(channelId: string): Promise<void> {
-    return ipcRenderer.invoke('chat:removeChannel', channelId) as Promise<void>
+  removeChannel(channelId: string): Promise<ChannelChangeResult> {
+    return ipcRenderer.invoke('chat:removeChannel', channelId) as Promise<ChannelChangeResult>
   },
   defaultLogDirectory(): Promise<string> {
     return ipcRenderer.invoke('chat:defaultLogDir') as Promise<string>

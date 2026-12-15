@@ -810,6 +810,24 @@ describe('writeOrLog', () => {
     expect(errors.mock.calls.flat().map(String).join(' ')).not.toContain(userData)
   })
 
+  it('answers the reason it logged for a failed write, and nothing for a write that worked', () => {
+    silenceErrors()
+    const store = new ConfigStore()
+    store.addChannel(CHANNEL)
+    expect(
+      writeOrLog(`add channel ${OTHER.id}`, () => {
+        store.addChannel(OTHER)
+      })
+    ).toBeUndefined()
+    breakWrites()
+    const reason = writeOrLog(`remove channel ${CHANNEL.id}`, () => {
+      store.removeChannel(CHANNEL.id)
+    })
+    expect(reason).toMatch(/^Couldn't write the settings file \([A-Z0-9_]+\)$/u)
+    expect(reason).not.toContain(userData)
+    expect(store.channels()).toEqual([CHANNEL, OTHER])
+  })
+
   it('writes and logs nothing when the write succeeds', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     const store = new ConfigStore()

@@ -455,14 +455,17 @@ function saveFailure(error: unknown): Error {
 /**
  * Run a config write for a caller that carries on whatever happens: a failed write is logged with
  * `operation` (what was being saved, and for which channel) and the error's code-only message,
- * never the settings, and goes no further. The store still holds what the file holds.
+ * never the settings, and answered (the same path-free text) for a caller that tells the user. The
+ * store still holds what the file holds.
  */
-export function writeOrLog(operation: string, write: () => void): void {
+export function writeOrLog(operation: string, write: () => void): string | undefined {
   try {
     write()
+    return undefined
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'unknown error'
     console.error(`Config not saved (${operation}): ${reason}`)
+    return reason
   }
 }
 

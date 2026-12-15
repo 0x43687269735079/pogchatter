@@ -8,6 +8,7 @@ import {
   type AppSettings,
   type AuthState,
   type BanRule,
+  type ChannelChangeResult,
   type ChannelEmote,
   type ChatLogSettings,
   DEFAULT_SETTINGS,
@@ -39,10 +40,16 @@ import type { YouTubeAuthManager } from '@main/sources/youtube/YouTubeAuthManage
 /** Adds/removes chat columns and persists the channel list (implemented by the composition root). */
 export interface ChannelService {
   /** `streamerKey`, when given, files the column under that streamer from its first message. */
-  add(platform: Platform, target: string, label?: string, streamerKey?: string): Promise<SendResult>
+  add(
+    platform: Platform,
+    target: string,
+    label?: string,
+    streamerKey?: string
+  ): Promise<ChannelChangeResult>
   /** `originChannelId` is the tab whose menu asked, whose streamer the new columns then belong to. */
   addYouTubeStreams(target: string, originChannelId?: string): Promise<AddStreamsResult>
-  remove(channelId: string): Promise<void>
+  /** Closes the column; a warning says when the channel list couldn't be saved. */
+  remove(channelId: string): Promise<ChannelChangeResult>
 }
 
 /**
@@ -423,7 +430,7 @@ export function registerIpc(deps: IpcDeps): void {
       return undefined
     }
   })
-  handle('chat:addChannel', (_event, platform, target): Promise<SendResult> => {
+  handle('chat:addChannel', (_event, platform, target): Promise<ChannelChangeResult> => {
     if (!isPlatform(platform) || typeof target !== 'string') {
       return Promise.resolve({ ok: false, error: 'Invalid channel request' })
     }
@@ -441,10 +448,14 @@ export function registerIpc(deps: IpcDeps): void {
       Promise.resolve({ ok: false, error: 'Not ready yet' })
     )
   })
-  handle('chat:removeChannel', async (_event, channelId) => {
-    if (typeof channelId === 'string') {
-      await deps.getChannelService()?.remove(channelId)
+  handle('chat:removeChannel', (_event, channelId): Promise<ChannelChangeResult> => {
+    if (typeof channelId !== 'string') {
+      return Promise.resolve({ ok: false, error: 'Invalid channel request' })
     }
+    return (
+      deps.getChannelService()?.remove(channelId) ??
+      Promise.resolve({ ok: false, error: 'Not ready yet' })
+    )
   })
   handle(
     'chat:getSettings',

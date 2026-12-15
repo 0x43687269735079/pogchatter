@@ -4,7 +4,8 @@ import type { DiscoveredStream } from '@main/sources/youtube/discoverStreams'
 import {
   collectLiveAndUpcoming,
   discoverChannelStreams,
-  sortForOpening
+  sortForOpening,
+  unsavedStreamsWarning
 } from '@main/sources/youtube/discoverStreams'
 
 /** A streams-tab video lockup with the given thumbnail badge. */
@@ -253,5 +254,29 @@ describe('discoverChannelStreams under a stalled scheduled-start lookup', () => 
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+// Each opened stream whose column couldn't be saved warns on its own; adding a channel's streams
+// passes on one warning that still counts them all.
+describe('unsavedStreamsWarning', () => {
+  const warning = (title: string): string =>
+    `Couldn't write the settings file (ENOSPC): ${title} won't be open after a restart.`
+
+  it('is nothing when every opened stream was saved', () => {
+    expect(unsavedStreamsWarning([])).toBeUndefined()
+  })
+
+  it('is the one warning when one stream was not saved', () => {
+    expect(unsavedStreamsWarning([warning('Morning stream')])).toBe(warning('Morning stream'))
+  })
+
+  it('counts every other stream that was not saved', () => {
+    expect(unsavedStreamsWarning([warning('Morning stream'), warning('Evening stream')])).toBe(
+      `${warning('Morning stream')} 1 more of the streams just opened won't be either.`
+    )
+    expect(
+      unsavedStreamsWarning([warning('Morning stream'), warning('Evening stream'), warning('Q&A')])
+    ).toBe(`${warning('Morning stream')} 2 more of the streams just opened won't be either.`)
   })
 })

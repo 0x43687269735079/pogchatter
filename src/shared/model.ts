@@ -346,17 +346,43 @@ export interface ChannelInfo {
   sendRestriction?: string
 }
 
-/** A custom (7TV/BTTV/FFZ) emote usable in a channel, surfaced to the input autocomplete/picker. */
+/**
+ * Where a column gets an emote from, in precedence order: the column's own channel, the same
+ * streamer's other open channels, the signed-in account's own emotes, the global sets.
+ */
+export type EmoteOrigin = 'channel' | 'linked' | 'user' | 'global'
+
+/** An emote usable in a column, surfaced to the input autocomplete/picker. */
 export interface ChannelEmote {
   code: string
   url: string
   provider: EmoteProvider
   animated: boolean
-  /**
-   * `channel` for the current channel's set, `global` for the provider's site-wide set,
-   * `library` for your own emotes + the other added channels' sets (usable in every column).
-   */
-  scope: 'global' | 'channel' | 'library'
+  origin: EmoteOrigin
+  /** The {@link EmoteSourceInfo.key} of the source it comes from. */
+  source: string
+}
+
+/** One source of a column's emotes, for the picker's section headers. */
+export interface EmoteSourceInfo {
+  /** `'user'`, `'global'`, or the scope key (`platform:channelId`) of a channel. */
+  key: string
+  origin: EmoteOrigin
+  /** Who the emotes belong to, e.g. "This channel" or "<name> (YouTube)". */
+  label: string
+  /** Whether this source's 7TV set is hidden in the column's channel. */
+  sevenTvHidden: boolean
+  /** Whether this source's 7TV set can be hidden in the column's channel. */
+  hideable: boolean
+}
+
+/** A column's emotes and the sources they come from, ordered by precedence. */
+export interface ColumnEmotes {
+  /** The column's channel scope key; absent until the column's scope resolves. */
+  channel?: string
+  sources: EmoteSourceInfo[]
+  /** Each code once, from the first source in `sources` order that has it. */
+  emotes: ChannelEmote[]
 }
 
 /**
@@ -1038,8 +1064,8 @@ export interface ChatApi {
   ): Promise<SendResult>
   /** Run a held-for-review message's inline action ({@link HeldAction.token}); approve/remove. */
   runHeldAction(channelId: string, token: string): Promise<SendResult>
-  /** Custom emotes (7TV/BTTV/FFZ global + this channel's) for input autocomplete and the picker. */
-  getEmotes(channelId: string): Promise<ChannelEmote[]>
+  /** A column's emotes, tagged with their sources, for input autocomplete and the picker. */
+  getEmotes(channelId: string): Promise<ColumnEmotes>
   /** Reload emotes from every source (7TV/BTTV/FFZ, Twitch, YouTube) — the manual "refresh emotes". */
   refreshEmotes(): Promise<void>
   /** A Super Chat's reply thread (the donation first, then its replies) for the reply-thread view. */

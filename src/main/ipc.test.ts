@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AppSettings, SettingsSaveResult } from '@shared/model'
+import type { AppSettings, ColumnEmotes, SettingsSaveResult } from '@shared/model'
 import type { ChannelService } from '@main/ipc'
 
 // The settings handler runs against a real ConfigStore in a temp folder; only Electron is mocked
@@ -24,9 +24,36 @@ vi.mock('electron', () => ({
   shell: {}
 }))
 
+// The emote fetchers are faked so a real EmoteEngine can answer `chat:getEmotes`: every channel
+// (and the account) serves one BTTV emote whose code and url name its scope; nothing else serves.
+vi.mock('@main/emotes/providers/bttv', () => ({
+  fetchBttvGlobal: vi.fn(() => Promise.resolve([])),
+  fetchBttvChannel: vi.fn((platform: string, channelId: string) =>
+    Promise.resolve([
+      {
+        code: `jam_${channelId}`,
+        provider: 'bttv',
+        url: `https://cdn.betterttv.net/emote/${platform}-${channelId}/2x`,
+        zeroWidth: false,
+        animated: false
+      }
+    ])
+  )
+}))
+vi.mock('@main/emotes/providers/ffz', () => ({
+  fetchFfzGlobal: vi.fn(() => Promise.resolve([])),
+  fetchFfzChannel: vi.fn(() => Promise.resolve([]))
+}))
+vi.mock('@main/emotes/providers/sevenTv', () => ({
+  fetchSevenTvGlobal: vi.fn(() => Promise.resolve({ setId: undefined, emotes: [] })),
+  fetchSevenTvChannel: vi.fn(() => Promise.resolve({ setId: undefined, emotes: [] }))
+}))
+
 const { ConfigStore } = await import('@main/ConfigStore')
 const { registerIpc } = await import('@main/ipc')
+const { EmoteEngine } = await import('@main/emotes/EmoteEngine')
 type IpcDeps = Parameters<typeof registerIpc>[0]
+type EmoteScope = import('@main/emotes/EmoteEngine').EmoteScope
 
 const RENDERER = 'http://localhost:5173'
 const TEMP = join(userData, 'config.json.tmp')
@@ -139,6 +166,213 @@ describe('chat:setSettings', () => {
     handlers.clear()
     register(undefined)
     expect(setSettings({ devMode: true })).toMatchObject({ ok: false })
+  })
+})
+
+// A real engine behind the handler; the manager is a fake answering SourceManager's two emote
+// questions from fixed tables: which scope a column is on, and whose a scope's emotes are.
+describe('chat:getEmotes', () => {
+  const TWITCH_MOSS: EmoteScope = { platform: 'twitch', channelId: '41000001' }
+  const YOUTUBE_MOSS: EmoteScope = { platform: 'youtube', channelId: 'UCmossflowerAAAAAAAAAAAA' }
+  const TWITCH_FERN: EmoteScope = { platform: 'twitch', channelId: '41000002' }
+  const ACCOUNT: EmoteScope = { platform: 'twitch', channelId: '41000009' }
+  const COLUMNS = new Map<string, EmoteScope>([
+    ['twitch:mossflower', TWITCH_MOSS],
+    ['youtube:@mossflower', YOUTUBE_MOSS],
+    ['twitch:tidalfern', TWITCH_FERN]
+  ])
+  const engines: Array<InstanceType<typeof EmoteEngine>> = []
+
+  function keyOf(scope: EmoteScope): string {
+    return `${scope.platform}:${scope.channelId}`
+  }
+
+  /** The emote the faked BTTV serves for a scope, as the handler answers it. */
+  function jam(scope: EmoteScope, origin: string, source: string): unknown {
+    return {
+      code: `jam_${scope.channelId}`,
+      url: `https://cdn.betterttv.net/emote/${scope.platform}-${scope.channelId}/2x`,
+      provider: 'bttv',
+      animated: false,
+      origin,
+      source
+    }
+  }
+
+  /** An engine with the Moss columns linked to each other, every column's scope loaded. */
+  async function loadedEngine(): Promise<InstanceType<typeof EmoteEngine>> {
+    const links = new Map([
+      [keyOf(TWITCH_MOSS), [YOUTUBE_MOSS]],
+      [keyOf(YOUTUBE_MOSS), [TWITCH_MOSS]]
+    ])
+    const engine = new EmoteEngine(undefined, undefined, undefined, {
+      linkedScopes: (scope) => links.get(keyOf(scope)) ?? []
+    })
+    engines.push(engine)
+    for (const scope of COLUMNS.values()) {
+      engine.ensureChannel(scope.platform, scope.channelId)
+      await engine.whenChannelLoaded(scope)
+    }
+    return engine
+  }
+
+  function getEmotes(
+    engine: InstanceType<typeof EmoteEngine>,
+    names: Map<string, string | undefined>,
+    columnId: unknown
+  ): unknown {
+    handlers.clear()
+    const deps = {
+      ...hooks(),
+      manager: {
+        emoteScope: (id: string) => COLUMNS.get(id),
+        emoteSourceName: (scope: EmoteScope) => names.get(keyOf(scope))
+      },
+      rendererUrl: RENDERER,
+      appFilePath: '/nonexistent/index.html',
+      sendDebug: false,
+      getConfigStore: () => undefined,
+      getAuthStore: () => ({ refreshPersistence: vi.fn() }),
+      getEmoteEngine: () => engine
+    } as unknown as IpcDeps
+    registerIpc(deps)
+    const handler = handlers.get('chat:getEmotes')
+    if (handler === undefined) {
+      throw new Error('chat:getEmotes was not registered')
+    }
+    return handler({ senderFrame: { url: `${RENDERER}/` } }, columnId)
+  }
+
+  afterEach(() => {
+    for (const engine of engines.splice(0)) {
+      engine.dispose()
+    }
+  })
+
+  it("names the channels a column's emotes come from, and lists no other streamer's", async () => {
+    const engine = await loadedEngine()
+    const names = new Map([
+      [keyOf(TWITCH_MOSS), '#mossflower'],
+      [keyOf(YOUTUBE_MOSS), 'Moss Flower'],
+      [keyOf(TWITCH_FERN), '#tidalfern']
+    ])
+
+    expect(getEmotes(engine, names, 'twitch:mossflower')).toEqual({
+      channel: keyOf(TWITCH_MOSS),
+      sources: [
+        {
+          key: keyOf(TWITCH_MOSS),
+          origin: 'channel',
+          label: 'This channel',
+          sevenTvHidden: false,
+          hideable: true
+        },
+        {
+          key: keyOf(YOUTUBE_MOSS),
+          origin: 'linked',
+          label: 'Moss Flower (YouTube)',
+          sevenTvHidden: false,
+          hideable: true
+        },
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+      ],
+      emotes: [
+        jam(TWITCH_MOSS, 'channel', keyOf(TWITCH_MOSS)),
+        jam(YOUTUBE_MOSS, 'linked', keyOf(YOUTUBE_MOSS))
+      ]
+    })
+    expect(getEmotes(engine, names, 'youtube:@mossflower')).toMatchObject({
+      channel: keyOf(YOUTUBE_MOSS),
+      sources: [
+        { key: keyOf(YOUTUBE_MOSS), label: 'This channel' },
+        { key: keyOf(TWITCH_MOSS), label: '#mossflower (Twitch)' },
+        { key: 'global', label: 'Global' }
+      ]
+    })
+    expect(getEmotes(engine, names, 'twitch:tidalfern')).toMatchObject({
+      sources: [{ key: keyOf(TWITCH_FERN) }, { key: 'global' }],
+      emotes: [jam(TWITCH_FERN, 'channel', keyOf(TWITCH_FERN))]
+    })
+  })
+
+  it.each([
+    ['no name', undefined],
+    ['an empty name', '']
+  ])('labels a linked channel with %s by its platform alone, never its id', async (_l, name) => {
+    const engine = await loadedEngine()
+    const names = new Map([[keyOf(YOUTUBE_MOSS), name]])
+
+    const answer = getEmotes(engine, names, 'twitch:mossflower') as ColumnEmotes
+    expect(answer.sources[1]).toEqual({
+      key: keyOf(YOUTUBE_MOSS),
+      origin: 'linked',
+      label: 'YouTube',
+      sevenTvHidden: false,
+      hideable: true
+    })
+  })
+
+  it('labels a linked source whose key has no platform prefix generically, and still answers', async () => {
+    const stray = { platform: 'kick', channelId: '41000003' } as unknown as EmoteScope
+    const engine = new EmoteEngine(undefined, undefined, undefined, {
+      linkedScopes: (scope) => (keyOf(scope) === keyOf(TWITCH_MOSS) ? [stray] : [])
+    })
+    engines.push(engine)
+    engine.ensureChannel(TWITCH_MOSS.platform, TWITCH_MOSS.channelId)
+    await engine.whenChannelLoaded(TWITCH_MOSS)
+    const names = new Map([[keyOf(stray), 'Stray Name']])
+
+    expect(getEmotes(engine, names, 'twitch:mossflower')).toEqual({
+      channel: keyOf(TWITCH_MOSS),
+      sources: [
+        {
+          key: keyOf(TWITCH_MOSS),
+          origin: 'channel',
+          label: 'This channel',
+          sevenTvHidden: false,
+          hideable: true
+        },
+        {
+          key: 'kick:41000003',
+          origin: 'linked',
+          label: 'Linked channel',
+          sevenTvHidden: false,
+          hideable: true
+        },
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+      ],
+      emotes: [jam(TWITCH_MOSS, 'channel', keyOf(TWITCH_MOSS))]
+    })
+  })
+
+  it('lists user and global sources, none hideable, for a column with no scope yet', async () => {
+    const engine = await loadedEngine()
+    await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+
+    const answer = getEmotes(engine, new Map(), 'youtube:vid00000001')
+    expect(answer).toEqual({
+      sources: [
+        {
+          key: 'user',
+          origin: 'user',
+          label: 'Your emotes',
+          sevenTvHidden: false,
+          hideable: false
+        },
+        { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+      ],
+      emotes: [jam(ACCOUNT, 'user', 'user')]
+    })
+    expect(answer).not.toHaveProperty('channel')
+    // The account's source is hideable once the column has a channel.
+    expect(getEmotes(engine, new Map(), 'twitch:mossflower')).toMatchObject({
+      sources: [{}, {}, { key: 'user', label: 'Your emotes', hideable: true }, { key: 'global' }]
+    })
+  })
+
+  it('answers the empty shape for an id that is not a string', async () => {
+    const engine = await loadedEngine()
+    expect(getEmotes(engine, new Map(), 42)).toEqual({ sources: [], emotes: [] })
   })
 })
 

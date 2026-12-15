@@ -5,12 +5,12 @@ import type {
   AuthState,
   BanRule,
   ChannelChangeResult,
-  ChannelEmote,
   ChannelInfo,
   ChatAction,
   ChatApi,
   ChatEvent,
   ChatMessage,
+  ColumnEmotes,
   ModerationExport,
   ModerationImport,
   ModerationRule,
@@ -161,8 +161,8 @@ const api: ChatApi = {
   selectYouTubeChannel(channelId: string): Promise<SendResult> {
     return ipcRenderer.invoke('chat:selectYouTubeChannel', channelId) as Promise<SendResult>
   },
-  getEmotes(channelId: string): Promise<ChannelEmote[]> {
-    return ipcRenderer.invoke('chat:getEmotes', channelId) as Promise<ChannelEmote[]>
+  getEmotes(channelId: string): Promise<ColumnEmotes> {
+    return ipcRenderer.invoke('chat:getEmotes', channelId) as Promise<ColumnEmotes>
   },
   refreshEmotes(): Promise<void> {
     return ipcRenderer.invoke('chat:refreshEmotes') as Promise<void>

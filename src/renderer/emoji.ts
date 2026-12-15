@@ -1,5 +1,5 @@
 import type { EmojiMartData } from '@emoji-mart/data'
-import type { ChannelEmote, EmoteProvider } from '@shared/model'
+import type { ChannelEmote, EmoteOrigin, EmoteProvider, EmoteSourceInfo } from '@shared/model'
 
 export interface EmojiEntry {
   native: string
@@ -123,6 +123,8 @@ export type Suggestion =
       animated: boolean
     }
 
+const ORIGIN_RANK: Record<EmoteOrigin, number> = { channel: 0, linked: 1, user: 2, global: 3 }
+
 /** Channel emotes (matched by code) followed by standard emoji, for the `:` autocomplete. */
 export function buildSuggestions(
   query: string,
@@ -139,13 +141,11 @@ export function buildSuggestions(
       scoredEmotes.push({ rank, emote })
     }
   }
-  // Same rank → current channel's emotes first, then your library, then global; shorter codes first.
-  const scopeRank = (emote: ChannelEmote): number =>
-    emote.scope === 'channel' ? 0 : emote.scope === 'library' ? 1 : 2
+  // Same rank → by origin (this channel, linked, yours, global); shorter codes first.
   scoredEmotes.sort(
     (a, b) =>
       a.rank - b.rank ||
-      scopeRank(a.emote) - scopeRank(b.emote) ||
+      ORIGIN_RANK[a.emote.origin] - ORIGIN_RANK[b.emote.origin] ||
       a.emote.code.length - b.emote.code.length
   )
 
@@ -195,26 +195,26 @@ export interface EmoteSet {
 }
 
 /**
- * Group emotes into the provider×scope sets the 7TV/BetterTTV pickers use, ordered
- * channel-first (the streamer's own emotes) then each provider's global set.
+ * Group a column's emotes into one set per source × provider, labelled "<provider> · <source>",
+ * in the order of `sources` and then {@link PROVIDER_ORDER}. Sets with no emotes are left out.
  */
-export function groupEmoteSets(emotes: ChannelEmote[]): EmoteSet[] {
+export function groupEmoteSets(emotes: ChannelEmote[], sources: EmoteSourceInfo[]): EmoteSet[] {
   const byKey = new Map<string, ChannelEmote[]>()
   for (const emote of emotes) {
-    const key = `${emote.scope}:${emote.provider}`
+    const key = `${emote.source}|${emote.provider}`
     const list = byKey.get(key) ?? []
     list.push(emote)
     byKey.set(key, list)
   }
-  const scopeLabels = { channel: 'Channel', library: 'Library', global: 'Global' } as const
   const sets: EmoteSet[] = []
-  for (const scope of ['channel', 'library', 'global'] as const) {
+  for (const source of sources) {
     for (const provider of PROVIDER_ORDER) {
-      const list = byKey.get(`${scope}:${provider}`)
+      const id = `${source.key}|${provider}`
+      const list = byKey.get(id)
       if (list !== undefined && list.length > 0) {
         sets.push({
-          id: `${scope}:${provider}`,
-          label: `${PROVIDER_LABEL[provider] ?? provider} · ${scopeLabels[scope]}`,
+          id,
+          label: `${PROVIDER_LABEL[provider] ?? provider} · ${source.label}`,
           emotes: list
         })
       }

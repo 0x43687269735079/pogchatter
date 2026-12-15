@@ -106,13 +106,18 @@ describe('EmoteEngine Twitch emotes', () => {
     engine.setTwitchGlobal([twitchEmote('Kappa')])
     engine.setTwitchChannel('123', [twitchEmote('subEmote')])
 
-    const twitchScope = engine.list({ platform: 'twitch', channelId: '123' })
+    const twitchScope = engine.list({ platform: 'twitch', channelId: '123' }).emotes
     expect(twitchScope).toContainEqual(
-      expect.objectContaining({ code: 'subEmote', scope: 'channel' })
+      expect.objectContaining({ code: 'subEmote', origin: 'channel', source: 'twitch:123' })
     )
-    expect(twitchScope).toContainEqual(expect.objectContaining({ code: 'Kappa', scope: 'global' }))
+    expect(twitchScope).toContainEqual(
+      expect.objectContaining({ code: 'Kappa', origin: 'global', source: 'global' })
+    )
 
-    const youtubeScope = engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })
+    const youtubeScope = engine.list({
+      platform: 'youtube',
+      channelId: 'UCxyz0000000000000000000'
+    }).emotes
     expect(youtubeScope.map((e) => e.code)).toContain('Kappa')
     expect(youtubeScope.map((e) => e.code)).not.toContain('subEmote')
   })
@@ -129,10 +134,10 @@ describe('EmoteEngine Twitch emotes', () => {
 })
 
 // The account's own emotes are the one channel set that still applies in every column. The
-// everywhere-library of every open channel's emotes is gone; `list` keeps the `library` tag for
-// the account's (and linked channels') emotes until its shape changes.
+// everywhere-library of every open channel's emotes is gone; `list` tags the account's emotes
+// with the `user` origin and source.
 describe("EmoteEngine account's own emotes", () => {
-  it("renders the account's own 7TV emotes in every column, tagged library", async () => {
+  it("renders the account's own 7TV emotes in every column, tagged user", async () => {
     vi.mocked(fetchSevenTvChannel).mockResolvedValueOnce({
       setId: undefined,
       emotes: [sevenTvEmote('glorpass')]
@@ -149,11 +154,10 @@ describe("EmoteEngine account's own emotes", () => {
     expect(out).toContainEqual(expect.objectContaining({ type: 'emote', code: 'glorpass' }))
 
     // And it shows in the picker for any column, with or without a resolved scope.
+    const fromUser = expect.objectContaining({ code: 'glorpass', origin: 'user', source: 'user' })
     const listed = engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })
-    expect(listed).toContainEqual(expect.objectContaining({ code: 'glorpass', scope: 'library' }))
-    expect(engine.list()).toContainEqual(
-      expect.objectContaining({ code: 'glorpass', scope: 'library' })
-    )
+    expect(listed.emotes).toContainEqual(fromUser)
+    expect(engine.list().emotes).toContainEqual(fromUser)
   })
 
   it('clearUserEmotes removes them from every column', async () => {
@@ -197,7 +201,7 @@ describe('EmoteEngine provider toggles', () => {
     expect(engine.tokenize([{ type: 'text', text: 'catJAM chanJAM' }], 'twitch', '123')).toEqual([
       { type: 'text', text: 'catJAM chanJAM' }
     ])
-    expect(engine.list({ platform: 'twitch', channelId: '123' })).toEqual([])
+    expect(engine.list({ platform: 'twitch', channelId: '123' }).emotes).toEqual([])
   })
 
   it('applyProviderSettings drops a disabled provider from every scope immediately', async () => {
@@ -217,7 +221,7 @@ describe('EmoteEngine provider toggles', () => {
       { type: 'text', text: 'catJAM chanJAM' }
     ])
     await applied
-    expect(engine.list({ platform: 'twitch', channelId: '123' })).toEqual([])
+    expect(engine.list({ platform: 'twitch', channelId: '123' }).emotes).toEqual([])
   })
 
   it('applyProviderSettings re-fetches every known scope when a provider comes back', async () => {
@@ -237,8 +241,8 @@ describe('EmoteEngine provider toggles', () => {
     expect(engine.tokenize([{ type: 'text', text: 'catJAM' }], 'twitch', '123')).toEqual([
       expect.objectContaining({ type: 'emote', code: 'catJAM' })
     ])
-    expect(engine.list({ platform: 'twitch', channelId: '123' })).toContainEqual(
-      expect.objectContaining({ code: 'chanJAM', scope: 'channel' })
+    expect(engine.list({ platform: 'twitch', channelId: '123' }).emotes).toContainEqual(
+      expect.objectContaining({ code: 'chanJAM', origin: 'channel', source: 'twitch:123' })
     )
   })
 
@@ -432,8 +436,10 @@ describe('EmoteEngine releaseChannel', () => {
     expect(
       engine.tokenize([{ type: 'text', text: 'chanJAM' }], 'youtube', 'UCxyz0000000000000000000')
     ).toEqual([{ type: 'text', text: 'chanJAM' }])
-    expect(engine.list({ platform: 'twitch', channelId: '123' })).toEqual([])
-    expect(engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })).toEqual([])
+    expect(engine.list({ platform: 'twitch', channelId: '123' }).emotes).toEqual([])
+    expect(
+      engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' }).emotes
+    ).toEqual([])
 
     // The scope is forgotten: a provider-toggle re-fetch no longer touches it.
     vi.mocked(fetchBttvChannel).mockClear()
@@ -472,7 +478,9 @@ describe('EmoteEngine releaseChannel', () => {
         'UCxyz0000000000000000000'
       )([{ type: 'text', text: 'chanJAM' }])
     ).toEqual([{ type: 'text', text: 'chanJAM' }])
-    expect(engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' })).toEqual([])
+    expect(
+      engine.list({ platform: 'youtube', channelId: 'UCxyz0000000000000000000' }).emotes
+    ).toEqual([])
   })
 
   it('keeps a channel re-ensured while its original load was still in flight', async () => {
@@ -923,8 +931,10 @@ describe('EmoteEngine column scoping', () => {
   function listed(
     engine: EmoteEngine,
     column?: EmoteScope
-  ): Array<{ code: string; url: string; scope: string }> {
-    return engine.list(column).map(({ code, url, scope }) => ({ code, url, scope }))
+  ): Array<{ code: string; url: string; origin: string; source: string }> {
+    return engine
+      .list(column)
+      .emotes.map(({ code, url, origin, source }) => ({ code, url, origin, source }))
   }
 
   beforeEach(() => {
@@ -953,7 +963,12 @@ describe('EmoteEngine column scoping', () => {
 
     expect(rendered(engine, 'mossJAM', TWITCH_FERN)).toBeUndefined()
     expect(listed(engine, TWITCH_FERN)).toEqual([
-      { code: 'fernJAM', url: 'http://b/fern/fernJAM', scope: 'channel' }
+      {
+        code: 'fernJAM',
+        url: 'http://b/fern/fernJAM',
+        origin: 'channel',
+        source: keyOf(TWITCH_FERN)
+      }
     ])
     // The column still renders its own: the text above is scoping, not an engine with nothing.
     expect(rendered(engine, 'fernJAM', TWITCH_FERN)).toBe('http://b/fern/fernJAM')
@@ -981,8 +996,32 @@ describe('EmoteEngine column scoping', () => {
     expect(rendered(engine, 'fernJAM', TWITCH_MOSS)).toBeUndefined()
     expect(rendered(engine, 'youtubeJAM', TWITCH_FERN)).toBeUndefined()
     expect(listed(engine, TWITCH_MOSS)).toEqual([
-      { code: 'twitchJAM', url: 'http://b/moss-twitch/twitchJAM', scope: 'channel' },
-      { code: 'youtubeJAM', url: 'http://b/moss-youtube/youtubeJAM', scope: 'library' }
+      {
+        code: 'twitchJAM',
+        url: 'http://b/moss-twitch/twitchJAM',
+        origin: 'channel',
+        source: keyOf(TWITCH_MOSS)
+      },
+      {
+        code: 'youtubeJAM',
+        url: 'http://b/moss-youtube/youtubeJAM',
+        origin: 'linked',
+        source: keyOf(YOUTUBE_MOSS)
+      }
+    ])
+    expect(listed(engine, YOUTUBE_MOSS)).toEqual([
+      {
+        code: 'youtubeJAM',
+        url: 'http://b/moss-youtube/youtubeJAM',
+        origin: 'channel',
+        source: keyOf(YOUTUBE_MOSS)
+      },
+      {
+        code: 'twitchJAM',
+        url: 'http://b/moss-twitch/twitchJAM',
+        origin: 'linked',
+        source: keyOf(TWITCH_MOSS)
+      }
     ])
   })
 
@@ -1062,7 +1101,7 @@ describe('EmoteEngine column scoping', () => {
           const winner = `http://b/${YOUTUBE_MOSS.channelId}/Clash`
           expect(rendered(engine, 'Clash', TWITCH_MOSS)).toBe(winner)
           expect(listed(engine, TWITCH_MOSS)).toEqual([
-            { code: 'Clash', url: winner, scope: 'library' }
+            { code: 'Clash', url: winner, origin: 'linked', source: keyOf(YOUTUBE_MOSS) }
           ])
         }
       }
@@ -1085,7 +1124,12 @@ describe('EmoteEngine column scoping', () => {
     expect(rendered(engine, 'mossJAM', TWITCH_MOSS)).toBeUndefined()
     expect(rendered(engine, 'fernJAM', TWITCH_MOSS)).toBe('http://b/fern/fernJAM')
     expect(listed(engine, TWITCH_MOSS)).toEqual([
-      { code: 'fernJAM', url: 'http://b/fern/fernJAM', scope: 'library' }
+      {
+        code: 'fernJAM',
+        url: 'http://b/fern/fernJAM',
+        origin: 'linked',
+        source: keyOf(TWITCH_FERN)
+      }
     ])
 
     table.set(TWITCH_MOSS, [])
@@ -1148,5 +1192,97 @@ describe('EmoteEngine column scoping', () => {
     expect(
       engine.affects({ platform: 'youtube', channelId: TWITCH_MOSS.channelId }, TWITCH_MOSS)
     ).toBe(false)
+  })
+
+  it('lists each code once, from own, Twitch channel, linked, user, then the two globals', async () => {
+    serveBttv([
+      [TWITCH_MOSS, [bttvFrom('own', 'ownJAM'), bttvFrom('own', 'Clash')]],
+      [YOUTUBE_MOSS, [bttvFrom('linked', 'Shared1'), bttvFrom('linked', 'linkedJAM')]],
+      [ACCOUNT, [bttvFrom('user', 'Shared2'), bttvFrom('user', 'userJAM')]]
+    ])
+    vi.mocked(fetchBttvGlobal).mockResolvedValue([
+      bttvFrom('global', 'Shared3'),
+      bttvFrom('global', 'globalJAM')
+    ])
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    await engine.loadGlobals()
+    await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+    await load(engine, TWITCH_MOSS)
+    await load(engine, YOUTUBE_MOSS)
+    engine.setTwitchChannel(TWITCH_MOSS.channelId, [
+      twitchEmote('Clash'),
+      twitchEmote('Sub'),
+      twitchEmote('Shared1')
+    ])
+    engine.setTwitchGlobal([twitchEmote('Shared2'), twitchEmote('Shared3'), twitchEmote('Kappa')])
+
+    const own = keyOf(TWITCH_MOSS)
+    const linked = keyOf(YOUTUBE_MOSS)
+    expect(listed(engine, TWITCH_MOSS)).toEqual([
+      { code: 'ownJAM', url: 'http://b/own/ownJAM', origin: 'channel', source: own },
+      { code: 'Clash', url: 'http://b/own/Clash', origin: 'channel', source: own },
+      { code: 'Sub', url: 'http://cdn/Sub', origin: 'channel', source: own },
+      { code: 'Shared1', url: 'http://cdn/Shared1', origin: 'channel', source: own },
+      { code: 'linkedJAM', url: 'http://b/linked/linkedJAM', origin: 'linked', source: linked },
+      { code: 'Shared2', url: 'http://b/user/Shared2', origin: 'user', source: 'user' },
+      { code: 'userJAM', url: 'http://b/user/userJAM', origin: 'user', source: 'user' },
+      { code: 'Shared3', url: 'http://b/global/Shared3', origin: 'global', source: 'global' },
+      { code: 'globalJAM', url: 'http://b/global/globalJAM', origin: 'global', source: 'global' },
+      { code: 'Kappa', url: 'http://cdn/Kappa', origin: 'global', source: 'global' }
+    ])
+  })
+
+  it("lists a YouTube column's member emoji as its own, ahead of a linked channel's", async () => {
+    serveBttv([[TWITCH_MOSS, [bttvFrom('linked', ':moss:')]]])
+    const table = linkTable()
+    table.set(YOUTUBE_MOSS, [TWITCH_MOSS])
+    const engine = engineWith(table.inputs)
+    await load(engine, TWITCH_MOSS)
+    engine.setYouTubeEmojis(YOUTUBE_MOSS.channelId, [
+      {
+        code: ':moss:',
+        provider: 'youtube',
+        url: 'http://yt/moss',
+        zeroWidth: false,
+        animated: false
+      }
+    ])
+
+    expect(listed(engine, YOUTUBE_MOSS)).toEqual([
+      { code: ':moss:', url: 'http://yt/moss', origin: 'channel', source: keyOf(YOUTUBE_MOSS) }
+    ])
+  })
+
+  it('names every source in the column, emotes or not: own, linked by key, user, global', async () => {
+    const table = linkTable()
+    table.set(TWITCH_MOSS, [YOUTUBE_MOSS_ALT, YOUTUBE_MOSS])
+    const engine = engineWith(table.inputs)
+    expect(engine.list(TWITCH_MOSS).sources).toEqual([
+      { key: keyOf(TWITCH_MOSS), origin: 'channel', sevenTvHidden: false },
+      { key: keyOf(YOUTUBE_MOSS), origin: 'linked', sevenTvHidden: false },
+      { key: keyOf(YOUTUBE_MOSS_ALT), origin: 'linked', sevenTvHidden: false },
+      { key: 'global', origin: 'global', sevenTvHidden: false }
+    ])
+
+    await engine.loadUserEmotes(ACCOUNT.platform, ACCOUNT.channelId)
+    expect(engine.list(TWITCH_MOSS).sources.map((source) => source.key)).toEqual([
+      keyOf(TWITCH_MOSS),
+      keyOf(YOUTUBE_MOSS),
+      keyOf(YOUTUBE_MOSS_ALT),
+      'user',
+      'global'
+    ])
+    // A column whose scope has not resolved has only the sources every column has.
+    expect(engine.list().sources).toEqual([
+      { key: 'user', origin: 'user', sevenTvHidden: false },
+      { key: 'global', origin: 'global', sevenTvHidden: false }
+    ])
+
+    engine.clearUserEmotes()
+    expect(engine.list().sources).toEqual([
+      { key: 'global', origin: 'global', sevenTvHidden: false }
+    ])
   })
 })

@@ -11,7 +11,9 @@ import {
   type ChannelChangeResult,
   type ChannelEmote,
   type ChatLogSettings,
+  type ColumnEmotes,
   DEFAULT_SETTINGS,
+  type EmoteSourceInfo,
   MAX_USER_NOTE_LENGTH,
   type ModerationExport,
   type ModerationImport,
@@ -29,7 +31,7 @@ import { debugLog, debugLogEnabled } from '@main/debugLog'
 import { isValidSendReply } from '@main/sendReply'
 import type { SourceManager } from '@main/SourceManager'
 import type { AuthStore } from '@main/auth/AuthStore'
-import type { EmoteEngine } from '@main/emotes/EmoteEngine'
+import type { ColumnEmoteList, EmoteEngine, EmoteScope } from '@main/emotes/EmoteEngine'
 import { isTrustedRendererUrl } from '@main/net/origin'
 import { isPlatform } from '@main/sources/channelId'
 import { parseHistoryScope } from '@main/chatLog/historyScope'
@@ -136,6 +138,64 @@ export interface IpcDeps {
   rawLogStatus(): Promise<RawLogStatus>
   /** Reveal the raw log directory in the OS file manager. */
   openRawLogDir(): Promise<void>
+}
+
+const PLATFORM_NAME: Record<Platform, string> = { twitch: 'Twitch', youtube: 'YouTube' }
+
+/**
+ * The name of the streamer a linked scope key belongs to, with its platform. Never the raw id, and
+ * never a throw: a key with no platform prefix gets a generic label.
+ */
+function linkedSourceLabel(key: string, manager: Pick<SourceManager, 'emoteSourceName'>): string {
+  const separator = key.indexOf(':')
+  const platform = key.slice(0, separator)
+  if (!isPlatform(platform)) {
+    return 'Linked channel'
+  }
+  const platformName = PLATFORM_NAME[platform]
+  const name = manager.emoteSourceName({ platform, channelId: key.slice(separator + 1) })
+  return name === undefined || name === '' ? platformName : `${name} (${platformName})`
+}
+
+function sourceLabel(
+  source: ColumnEmoteList['sources'][number],
+  manager: Pick<SourceManager, 'emoteSourceName'>
+): string {
+  switch (source.origin) {
+    case 'channel':
+      return 'This channel'
+    case 'linked':
+      return linkedSourceLabel(source.key, manager)
+    case 'user':
+      return 'Your emotes'
+    case 'global':
+      return 'Global'
+  }
+}
+
+/** What `chat:getEmotes` answers: the engine's list, labelled, with each source's hideability. */
+function columnEmotes(
+  list: ColumnEmoteList,
+  scope: EmoteScope | undefined,
+  manager: Pick<SourceManager, 'emoteSourceName'>
+): ColumnEmotes {
+  const channel = scope === undefined ? undefined : `${scope.platform}:${scope.channelId}`
+  const sources: EmoteSourceInfo[] = list.sources.map((source) => ({
+    key: source.key,
+    origin: source.origin,
+    label: sourceLabel(source, manager),
+    sevenTvHidden: source.sevenTvHidden,
+    hideable: channel !== undefined && source.origin !== 'global'
+  }))
+  const emotes: ChannelEmote[] = list.emotes.map((emote) => ({
+    code: emote.code,
+    url: emote.url,
+    provider: emote.provider,
+    animated: emote.animated,
+    origin: emote.origin,
+    source: emote.source
+  }))
+  return channel === undefined ? { sources, emotes } : { channel, sources, emotes }
 }
 
 export function registerIpc(deps: IpcDeps): void {
@@ -381,19 +441,13 @@ export function registerIpc(deps: IpcDeps): void {
       return { ok: false, error: message }
     }
   })
-  handle('chat:getEmotes', (_event, channelId): ChannelEmote[] => {
+  handle('chat:getEmotes', (_event, channelId): ColumnEmotes => {
     const emoteEngine = deps.getEmoteEngine()
     if (typeof channelId !== 'string' || emoteEngine === undefined) {
-      return []
+      return { sources: [], emotes: [] }
     }
     const scope = activeManager.emoteScope(channelId)
-    return emoteEngine.list(scope).map((emote) => ({
-      code: emote.code,
-      url: emote.url,
-      provider: emote.provider,
-      animated: emote.animated,
-      scope: emote.scope
-    }))
+    return columnEmotes(emoteEngine.list(scope), scope, activeManager)
   })
   handle('chat:refreshEmotes', async () => {
     try {

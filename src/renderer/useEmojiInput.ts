@@ -1,5 +1,5 @@
 import { type KeyboardEvent, type RefObject, useCallback, useEffect, useRef, useState } from 'react'
-import type { ChannelEmote } from '@shared/model'
+import type { ChannelEmote, ColumnEmotes } from '@shared/model'
 import {
   type EmojiCatalog,
   type Suggestion,
@@ -22,13 +22,15 @@ const MIN_MENTION_QUERY = 1
 const MAX_SUGGESTIONS = 10
 /** Stable default, so a caller without chatters doesn't re-create `refresh` every render. */
 const NO_CHATTERS: readonly Chatter[] = []
+/** What a column has until its first `getEmotes` answer arrives. */
+const NO_COLUMN_EMOTES: ColumnEmotes = { sources: [], emotes: [] }
 
 /** One autocomplete row: an emoji, an emote, or a chatter to mention. */
 export type ComposerSuggestion = Suggestion | UserSuggestion
 
 export interface EmojiInput {
   catalog: EmojiCatalog | undefined
-  emotes: ChannelEmote[]
+  columnEmotes: ColumnEmotes
   open: boolean
   suggestions: ComposerSuggestion[]
   activeIndex: number
@@ -116,7 +118,7 @@ export function useEmojiInput(
   chatters: readonly Chatter[] = NO_CHATTERS
 ): EmojiInput {
   const [catalog, setCatalog] = useState<EmojiCatalog | undefined>(undefined)
-  const [emotes, setEmotes] = useState<ChannelEmote[]>([])
+  const [columnEmotes, setColumnEmotes] = useState<ColumnEmotes>(NO_COLUMN_EMOTES)
   const [open, setOpen] = useState(false)
   const [suggestions, setSuggestions] = useState<ComposerSuggestion[]>([])
   const [activeIndex, setActiveIndex] = useState(0)
@@ -145,8 +147,8 @@ export function useEmojiInput(
   const refreshEmotes = useCallback(() => {
     void window.chat
       .getEmotes(channelId)
-      .then((list) => {
-        setEmotes(list)
+      .then((answer) => {
+        setColumnEmotes(answer)
         // A late-loading catalog may now serve an emote whose image failed earlier; nudge any
         // broken emote images in older messages to re-attempt so they refresh instead of staying broken.
         emoteRetryBus.signalRefresh()
@@ -185,7 +187,11 @@ export function useEmojiInput(
       return
     }
     const caret = el.selectionStart ?? el.value.length
-    const found = suggestionsAt(el.value, caret, { emotes, catalog, chatters })
+    const found = suggestionsAt(el.value, caret, {
+      emotes: columnEmotes.emotes,
+      catalog,
+      chatters
+    })
     if (found === undefined) {
       setOpen(false)
       tokenRef.current = undefined
@@ -195,7 +201,7 @@ export function useEmojiInput(
     setSuggestions(found.list)
     setActiveIndex(0)
     setOpen(found.list.length > 0)
-  }, [catalog, emotes, chatters, inputRef])
+  }, [catalog, columnEmotes, chatters, inputRef])
 
   const choose = useCallback(
     (index: number) => {
@@ -255,7 +261,7 @@ export function useEmojiInput(
 
   return {
     catalog,
-    emotes,
+    columnEmotes,
     open,
     suggestions,
     activeIndex,

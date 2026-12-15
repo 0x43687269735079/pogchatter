@@ -495,7 +495,7 @@ export function ChannelColumn({
         {pickerOpen ? (
           <EmojiPicker
             catalog={emoji.catalog}
-            emotes={emoji.emotes}
+            columnEmotes={emoji.columnEmotes}
             onPick={(insert) => {
               emoji.insertText(insert)
             }}

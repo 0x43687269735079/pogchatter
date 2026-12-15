@@ -1,6 +1,7 @@
 import { mkdirSync, rmSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ChannelEmote, SettingsSaveResult } from '@shared/model'
+import type { ColumnEmotes, SettingsSaveResult } from '@shared/model'
+import type { ColumnEmoteList } from '@main/emotes/EmoteEngine'
 
 // Characterization of the emote IPC surface as it is before emote scoping: what `chat:getEmotes`
 // answers, and when a settings save tells the emote engine to re-apply its provider toggles.
@@ -35,67 +36,144 @@ const RENDERER = 'http://localhost:5173'
 const COLUMN = 'twitch:somechannel'
 const SCOPE = { platform: 'twitch' as const, channelId: '123456789' }
 
-/** What the engine lists: every scope tag, with the fields the IPC answer leaves out. */
-const LISTED = [
-  {
-    code: 'ChannelEmote',
-    provider: '7tv',
-    url: 'https://cdn.7tv.app/emote/01ABCDEFGHJKMNPQRSTVWXYZ00/2x.webp',
-    zeroWidth: true,
-    animated: true,
-    scope: 'channel'
-  },
-  {
-    code: 'LibraryEmote',
-    provider: 'bttv',
-    url: 'https://cdn.betterttv.net/emote/5f1b0186cf6d2144653d2970/2x',
-    zeroWidth: false,
-    animated: false,
-    scope: 'library'
-  },
-  {
-    code: 'GlobalEmote',
-    provider: 'twitch',
-    url: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0',
-    zeroWidth: false,
-    animated: false,
-    scope: 'global'
-  }
-]
+// Changed when listed emotes gained a source tag: `chat:getEmotes` answers `ColumnEmotes`
+// ({ channel?, sources, emotes }) where it answered a bare list, each emote tagged with its origin
+// and source key in place of the scope tag; the engine's `list` answers `{ emotes, sources }`. The
+// `library` tag is gone: its emote below is now a linked channel's. Labels come from the manager's
+// `emoteSourceName`, which the fake manager now answers like SourceManager does.
+const LINKED_KEY = 'youtube:UCmossflowerAAAAAAAAAAAA'
+const GLOBAL_EMOTE = {
+  code: 'GlobalEmote',
+  provider: 'twitch',
+  url: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0',
+  zeroWidth: false,
+  animated: false,
+  origin: 'global',
+  source: 'global'
+} as const
 
-const ANSWERED: ChannelEmote[] = [
-  {
-    code: 'ChannelEmote',
-    url: 'https://cdn.7tv.app/emote/01ABCDEFGHJKMNPQRSTVWXYZ00/2x.webp',
-    provider: '7tv',
-    animated: true,
-    scope: 'channel'
-  },
-  {
-    code: 'LibraryEmote',
-    url: 'https://cdn.betterttv.net/emote/5f1b0186cf6d2144653d2970/2x',
-    provider: 'bttv',
-    animated: false,
-    scope: 'library'
-  },
-  {
-    code: 'GlobalEmote',
-    url: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0',
-    provider: 'twitch',
-    animated: false,
-    scope: 'global'
-  }
-]
+/** What the engine lists for the column: every origin, with the fields the IPC answer leaves out. */
+const LISTED: ColumnEmoteList = {
+  emotes: [
+    {
+      code: 'ChannelEmote',
+      provider: '7tv',
+      url: 'https://cdn.7tv.app/emote/01ABCDEFGHJKMNPQRSTVWXYZ00/2x.webp',
+      zeroWidth: true,
+      animated: true,
+      origin: 'channel',
+      source: 'twitch:123456789'
+    },
+    {
+      code: 'LibraryEmote',
+      provider: 'bttv',
+      url: 'https://cdn.betterttv.net/emote/5f1b0186cf6d2144653d2970/2x',
+      zeroWidth: false,
+      animated: false,
+      origin: 'linked',
+      source: LINKED_KEY
+    },
+    GLOBAL_EMOTE
+  ],
+  sources: [
+    { key: 'twitch:123456789', origin: 'channel', sevenTvHidden: false },
+    { key: LINKED_KEY, origin: 'linked', sevenTvHidden: false },
+    { key: 'user', origin: 'user', sevenTvHidden: false },
+    { key: 'global', origin: 'global', sevenTvHidden: false }
+  ]
+}
+
+/** What the engine lists with no scope: only the sources every column has. */
+const LISTED_UNSCOPED: ColumnEmoteList = {
+  emotes: [GLOBAL_EMOTE],
+  sources: [
+    { key: 'user', origin: 'user', sevenTvHidden: false },
+    { key: 'global', origin: 'global', sevenTvHidden: false }
+  ]
+}
+
+const ANSWERED: ColumnEmotes = {
+  channel: 'twitch:123456789',
+  sources: [
+    {
+      key: 'twitch:123456789',
+      origin: 'channel',
+      label: 'This channel',
+      sevenTvHidden: false,
+      hideable: true
+    },
+    {
+      key: LINKED_KEY,
+      origin: 'linked',
+      label: 'Moss Flower (YouTube)',
+      sevenTvHidden: false,
+      hideable: true
+    },
+    { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false, hideable: true },
+    { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+  ],
+  emotes: [
+    {
+      code: 'ChannelEmote',
+      url: 'https://cdn.7tv.app/emote/01ABCDEFGHJKMNPQRSTVWXYZ00/2x.webp',
+      provider: '7tv',
+      animated: true,
+      origin: 'channel',
+      source: 'twitch:123456789'
+    },
+    {
+      code: 'LibraryEmote',
+      url: 'https://cdn.betterttv.net/emote/5f1b0186cf6d2144653d2970/2x',
+      provider: 'bttv',
+      animated: false,
+      origin: 'linked',
+      source: LINKED_KEY
+    },
+    {
+      code: 'GlobalEmote',
+      url: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0',
+      provider: 'twitch',
+      animated: false,
+      origin: 'global',
+      source: 'global'
+    }
+  ]
+}
+
+/** With no scope there is no channel, so nothing is hideable. */
+const ANSWERED_UNSCOPED: ColumnEmotes = {
+  sources: [
+    { key: 'user', origin: 'user', label: 'Your emotes', sevenTvHidden: false, hideable: false },
+    { key: 'global', origin: 'global', label: 'Global', sevenTvHidden: false, hideable: false }
+  ],
+  emotes: [
+    {
+      code: 'GlobalEmote',
+      url: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0',
+      provider: 'twitch',
+      animated: false,
+      origin: 'global',
+      source: 'global'
+    }
+  ]
+}
+
+const EMPTY: ColumnEmotes = { sources: [], emotes: [] }
 
 function fakeEngine() {
   return {
-    list: vi.fn((_scope?: unknown) => LISTED),
+    list: vi.fn((scope?: unknown) => (scope === undefined ? LISTED_UNSCOPED : LISTED)),
     applyProviderSettings: vi.fn(() => Promise.resolve())
   }
 }
 
 function fakeManager() {
-  return { emoteScope: vi.fn((id: string) => (id === COLUMN ? SCOPE : undefined)) }
+  return {
+    emoteScope: vi.fn((id: string) => (id === COLUMN ? SCOPE : undefined)),
+    emoteSourceName: vi.fn((scope: { platform: string; channelId: string }) =>
+      `${scope.platform}:${scope.channelId}` === LINKED_KEY ? 'Moss Flower' : undefined
+    )
+  }
 }
 
 interface Setup {
@@ -154,7 +232,8 @@ describe('chat:getEmotes', () => {
     const engine = fakeEngine()
     const manager = fakeManager()
     register({ manager, engine })
-    expect(invoke('chat:getEmotes', id)).toEqual([])
+    // Changed with source tags: the empty answer is the empty ColumnEmotes, where it was [].
+    expect(invoke('chat:getEmotes', id)).toEqual(EMPTY)
     expect(manager.emoteScope).not.toHaveBeenCalled()
     expect(engine.list).not.toHaveBeenCalled()
   })
@@ -162,14 +241,17 @@ describe('chat:getEmotes', () => {
   it('answers an empty list when there is no emote engine yet', () => {
     const manager = fakeManager()
     register({ manager, engine: undefined })
-    expect(invoke('chat:getEmotes', COLUMN)).toEqual([])
+    // Changed with source tags: the empty answer is the empty ColumnEmotes, where it was [].
+    expect(invoke('chat:getEmotes', COLUMN)).toEqual(EMPTY)
     expect(manager.emoteScope).not.toHaveBeenCalled()
   })
 
-  it("lists the column's emote scope, answering each emote's five fields in order", () => {
+  it("lists the column's emote scope, answering each emote's six fields in order", () => {
     const engine = fakeEngine()
     const manager = fakeManager()
     register({ manager, engine })
+    // Changed with source tags: the answer is ColumnEmotes, with labelled sources and tagged
+    // emotes.
     expect(invoke('chat:getEmotes', COLUMN)).toEqual(ANSWERED)
     expect(manager.emoteScope).toHaveBeenCalledExactlyOnceWith(COLUMN)
     expect(engine.list).toHaveBeenCalledExactlyOnceWith(SCOPE)
@@ -181,7 +263,8 @@ describe('chat:getEmotes', () => {
   ])('lists with no scope for %s, answering the same shape', (_label, id) => {
     const engine = fakeEngine()
     register({ manager: new SourceManager(() => {}), engine })
-    expect(invoke('chat:getEmotes', id)).toEqual(ANSWERED)
+    // Changed with source tags: with no scope the answer has no channel and nothing hideable.
+    expect(invoke('chat:getEmotes', id)).toEqual(ANSWERED_UNSCOPED)
     expect(engine.list).toHaveBeenCalledExactlyOnceWith(undefined)
   })
 })

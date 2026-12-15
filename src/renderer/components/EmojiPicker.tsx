@@ -5,7 +5,7 @@ import {
   useMemo,
   useState
 } from 'react'
-import type { ChannelEmote } from '@shared/model'
+import type { ColumnEmotes } from '@shared/model'
 import { type EmojiCatalog, buildSuggestions, groupEmoteSets } from '@renderer/emoji'
 import { type GridDirection, moveGridIndex } from '@renderer/listNav'
 
@@ -58,13 +58,19 @@ function handleGridKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
 
 interface EmojiPickerProps {
   catalog: EmojiCatalog | undefined
-  emotes: ChannelEmote[]
+  columnEmotes: ColumnEmotes
   onPick: (insert: string) => void
   onClose: () => void
 }
 
 /** Tabbed emoji/emote grid with search, floating above the chat input. */
-export function EmojiPicker({ catalog, emotes, onPick, onClose }: EmojiPickerProps): ReactElement {
+export function EmojiPicker({
+  catalog,
+  columnEmotes,
+  onPick,
+  onClose
+}: EmojiPickerProps): ReactElement {
+  const { emotes } = columnEmotes
   const [query, setQuery] = useState('')
   const [tab, setTab] = useState(emotes.length > 0 ? EMOTES_TAB : 'people')
   const trimmed = query.trim()
@@ -74,7 +80,10 @@ export function EmojiPicker({ catalog, emotes, onPick, onClose }: EmojiPickerPro
       catalog === undefined || trimmed === '' ? [] : buildSuggestions(trimmed, emotes, catalog, 80),
     [catalog, emotes, trimmed]
   )
-  const emoteSets = useMemo(() => groupEmoteSets(emotes), [emotes])
+  const emoteSets = useMemo(
+    () => groupEmoteSets(columnEmotes.emotes, columnEmotes.sources),
+    [columnEmotes]
+  )
 
   const tabs = [
     ...(emotes.length > 0 ? [{ id: EMOTES_TAB, icon: '★' }] : []),

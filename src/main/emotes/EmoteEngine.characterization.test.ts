@@ -101,9 +101,12 @@ interface Listed {
   tag: string
 }
 
-// list shape, changes with source tags
+// list shape, changed with source tags: `list` answers `{ emotes, sources }`, and each emote's
+// tag is its origin (`channel`, `linked`, `user` or `global`) where it was the scope tag.
 function listed(engine: EmoteEngine, scope?: EmoteScope): Listed[] {
-  return engine.list(scope).map((entry) => ({ code: entry.code, url: entry.url, tag: entry.scope }))
+  return engine
+    .list(scope)
+    .emotes.map((entry) => ({ code: entry.code, url: entry.url, tag: entry.origin }))
 }
 
 function listedCodes(engine: EmoteEngine, scope?: EmoteScope): string[] {
@@ -403,14 +406,15 @@ describe('EmoteEngine list', () => {
     ])
   })
 
-  it("lists the account's own emotes tagged library", async () => {
+  it("lists the account's own emotes tagged user", async () => {
     const engine = newEngine()
     serve(USER, { sevenTv: [emote('7tv', 'MyEmote', 'user')] })
     await engine.loadUserEmotes(USER.platform, USER.channelId)
 
     // library behaviour, changes with column scoping
+    // list shape, changed with source tags: the tag is the `user` origin, where it was `library`.
     expect(listed(engine, VIEWER)).toEqual([
-      { code: 'MyEmote', url: 'https://cdn.example/7tv/user/MyEmote', tag: 'library' }
+      { code: 'MyEmote', url: 'https://cdn.example/7tv/user/MyEmote', tag: 'user' }
     ])
   })
 
@@ -449,9 +453,11 @@ describe('EmoteEngine list', () => {
     engine.setTwitchGlobal([emote('twitch', 'Kappa', 'tg')])
 
     // library behaviour, changed by column scoping: was the loaded channel's emote as library
-    expect(listed(engine).filter((entry) => entry.tag === 'library')).toEqual([])
+    // list shape, changed with source tags: the `library` tag is gone; a channel's emote would be
+    // tagged `channel` or `linked`, so every tag but `global` is checked here.
+    expect(listed(engine).filter((entry) => entry.tag !== 'global')).toEqual([])
     // list shape, changes with source tags
-    expect(listed(engine).filter((entry) => entry.tag !== 'library')).toEqual([
+    expect(listed(engine).filter((entry) => entry.tag === 'global')).toEqual([
       { code: 'GlobalOnly', url: 'https://cdn.example/bttv/global/GlobalOnly', tag: 'global' },
       { code: 'Kappa', url: 'https://cdn.example/twitch/tg/Kappa', tag: 'global' }
     ])

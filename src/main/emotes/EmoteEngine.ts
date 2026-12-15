@@ -1,4 +1,4 @@
-import type { EmoteProviderSettings, Fragment, Platform } from '@shared/model'
+import type { EmoteOrigin, EmoteProviderSettings, Fragment, Platform } from '@shared/model'
 import type { ResolvedEmote } from '@main/emotes/types'
 import {
   fetchSevenTvChannel,
@@ -25,8 +25,8 @@ export type EmoteScope = { platform: Platform; channelId: string }
  */
 export type IndexChange = EmoteScope | 'all'
 
-/** Where a column gets an emote from, in precedence order. */
-export type EmoteOrigin = 'channel' | 'linked' | 'user' | 'global'
+/** 'user', 'global', or a scope key `platform:channelId`. */
+export type EmoteSourceKey = string
 
 /** What the engine reads about the open columns, each time it resolves one. */
 export interface ColumnInputs {
@@ -34,15 +34,29 @@ export interface ColumnInputs {
   linkedScopes: (scope: EmoteScope) => readonly EmoteScope[]
 }
 
-interface ScopeTag {
-  scope: 'global' | 'channel' | 'library'
+/**
+ * What {@link EmoteEngine.list} returns for a column: its emotes, each code once and tagged with
+ * where it comes from, and every source in the column's context, emotes or not, in precedence
+ * order.
+ */
+export interface ColumnEmoteList {
+  emotes: Array<ResolvedEmote & { origin: EmoteOrigin; source: EmoteSourceKey }>
+  sources: Array<{ key: EmoteSourceKey; origin: EmoteOrigin; sevenTvHidden: boolean }>
+}
+
+/** A linked scope's loaded index, with its scope key. */
+interface LinkedIndex {
+  key: string
+  index: EmoteIndex
 }
 
 /** The emote indexes one column resolves against, read when the view is built. */
 interface ColumnView {
   own: EmoteIndex | undefined
+  /** Every linked scope's key, loaded or not, ordered by scope key. */
+  linkedKeys: string[]
   /** The linked scopes that have loaded, ordered by scope key. */
-  linked: EmoteIndex[]
+  linked: LinkedIndex[]
   user: EmoteIndex
   global: EmoteIndex
   twitchChannel: EmoteIndex | undefined
@@ -68,7 +82,7 @@ function lookup(view: ColumnView, code: string): ResolvedEmote | undefined {
   if (own !== undefined) {
     return own
   }
-  for (const index of view.linked) {
+  for (const { index } of view.linked) {
     const linked = index.get(code)
     if (linked !== undefined) {
       return linked
@@ -763,9 +777,11 @@ export class EmoteEngine {
    * that has since moved. A column with no scope yet has no own, linked or native channel layer.
    */
   #viewFor(scope: EmoteScope | undefined): ColumnView {
+    const linkedKeys = scope === undefined ? [] : this.#linkedKeys(scope)
     return {
       own: scope === undefined ? undefined : this.#channels.get(scopeKey(scope)),
-      linked: scope === undefined ? [] : this.#linkedIndexes(scope),
+      linkedKeys,
+      linked: this.#loadedIndexes(linkedKeys),
       user: this.#userEmotes,
       global: this.#global,
       twitchChannel:
@@ -777,53 +793,82 @@ export class EmoteEngine {
   }
 
   /**
-   * The loaded indexes of the scopes linked to `scope`, ordered by scope key whatever order the
-   * links arrive in, so a code two of them define resolves the same on every call.
+   * The keys of the scopes linked to `scope`, ordered by scope key whatever order the links arrive
+   * in, so a code two of them define resolves the same on every call.
    */
-  #linkedIndexes(scope: EmoteScope): EmoteIndex[] {
-    const indexes: EmoteIndex[] = []
-    const keys = this.#column.linkedScopes(scope).map(scopeKey).sort(compareCodeUnits)
+  #linkedKeys(scope: EmoteScope): string[] {
+    return this.#column.linkedScopes(scope).map(scopeKey).sort(compareCodeUnits)
+  }
+
+  #loadedIndexes(keys: string[]): LinkedIndex[] {
+    const loaded: LinkedIndex[] = []
     for (const key of keys) {
       const index = this.#channels.get(key)
       if (index !== undefined) {
-        indexes.push(index)
+        loaded.push({ key, index })
       }
     }
-    return indexes
+    return loaded
   }
 
   /**
-   * All emotes a column can use, each code once, the first source that has it winning: the
-   * column's own third-party, Twitch channel and YouTube member emotes tagged `channel`; its
-   * linked channels' and the account's own tagged `library`; third-party and Twitch global tagged
-   * `global`. With no scope, only the layers every column has: the account's own and the two
-   * global ones.
+   * All emotes a column can use, each code once, the first layer that has it winning, in this
+   * order: the column's own third-party, Twitch channel and YouTube member emotes (origin
+   * `channel`, source the column's scope key); each linked channel's (`linked`, its scope key);
+   * the account's own (`user`, `'user'`); third-party global, then Twitch global with the
+   * account's usable Twitch emotes (`global`, `'global'`). With no scope, only the layers every
+   * column has. `sources` names every source in the column's context whether or not it has
+   * emotes: its own scope, each linked scope, `'user'` while an account identity is set, and
+   * `'global'`.
    */
-  list(scope?: EmoteScope): Array<ResolvedEmote & ScopeTag> {
-    const out: Array<ResolvedEmote & ScopeTag> = []
+  list(scope?: EmoteScope): ColumnEmoteList {
+    const emotes: ColumnEmoteList['emotes'] = []
     const seen = new Set<string>()
-    const push = (index: EmoteIndex | undefined, tag: ScopeTag['scope']): void => {
+    const push = (
+      index: EmoteIndex | undefined,
+      origin: EmoteOrigin,
+      source: EmoteSourceKey
+    ): void => {
       if (index === undefined) {
         return
       }
       for (const emote of index.values()) {
         if (!seen.has(emote.code)) {
-          out.push({ ...emote, scope: tag })
+          emotes.push({ ...emote, origin, source })
           seen.add(emote.code)
         }
       }
     }
     const view = this.#viewFor(scope)
-    push(view.own, 'channel')
-    push(view.twitchChannel, 'channel')
-    push(view.youtubeEmojis, 'channel')
-    for (const index of view.linked) {
-      push(index, 'library')
+    const ownKey = scope === undefined ? undefined : scopeKey(scope)
+    if (ownKey !== undefined) {
+      push(view.own, 'channel', ownKey)
+      push(view.twitchChannel, 'channel', ownKey)
+      push(view.youtubeEmojis, 'channel', ownKey)
     }
-    push(view.user, 'library')
-    push(view.global, 'global')
-    push(view.twitchGlobal, 'global')
-    return out
+    for (const { key, index } of view.linked) {
+      push(index, 'linked', key)
+    }
+    push(view.user, 'user', 'user')
+    push(view.global, 'global', 'global')
+    push(view.twitchGlobal, 'global', 'global')
+    return { emotes, sources: this.#sourcesOf(ownKey, view.linkedKeys) }
+  }
+
+  /** The sources {@link list} reports for a column, in precedence order. */
+  #sourcesOf(ownKey: string | undefined, linkedKeys: string[]): ColumnEmoteList['sources'] {
+    const sources: ColumnEmoteList['sources'] = []
+    if (ownKey !== undefined) {
+      sources.push({ key: ownKey, origin: 'channel', sevenTvHidden: false })
+    }
+    for (const key of linkedKeys) {
+      sources.push({ key, origin: 'linked', sevenTvHidden: false })
+    }
+    if (this.#userScope !== undefined) {
+      sources.push({ key: 'user', origin: 'user', sevenTvHidden: false })
+    }
+    sources.push({ key: 'global', origin: 'global', sevenTvHidden: false })
+    return sources
   }
 
   tokenize(fragments: Fragment[], platform: Platform, channelId: string | undefined): Fragment[] {

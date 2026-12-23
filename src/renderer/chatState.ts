@@ -279,8 +279,6 @@ function clearFlags(batch: MessageBatch, event: EventOf<'authorFlagsCleared'>): 
   const cleared = clearAuthorFlags(list, event.authorId)
   if (cleared !== list) {
     batch.next[event.channelId] = cleared
-    // Rows kept past the limit only for their flags can go now.
-    batch.touched.add(event.channelId)
     batch.changed = true
   }
 }

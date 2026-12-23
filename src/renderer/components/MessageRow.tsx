@@ -14,6 +14,7 @@ import { EmoteImg } from '@renderer/components/EmoteImg'
 import { GifImg } from '@renderer/components/GifImg'
 import { atName, clockHM } from '@renderer/format'
 import { contrastText, darken } from '@renderer/color'
+import { isHeldEnter } from '@renderer/heldEnter'
 import { RenderPrefsContext } from '@renderer/renderPrefs'
 import { authorNameColor, readableNameColor } from '@renderer/theme'
 import { noteKey } from '@renderer/userNotes'
@@ -205,6 +206,12 @@ function ClearFlagsButton({ message }: { message: ChatMessage }): ReactElement {
         data-author={`${message.channelId}|${message.author.id}`}
         title="Reviewed — clear this user’s flags in this chat"
         aria-label={`Clear flags for ${atName(message.author.displayName)}`}
+        onKeyDown={(event) => {
+          // Focus moves on to the next author's button, which a held Enter must not press too.
+          if (isHeldEnter(event)) {
+            event.preventDefault()
+          }
+        }}
         onClick={() => {
           void clear()
         }}

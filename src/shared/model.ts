@@ -885,7 +885,8 @@ export const MAX_EMOTE_LINKS = 100
  * The capacity of main's replay ring ({@link ../main/EventBacklog | EventBacklog}) until the
  * settings have loaded; twice this is the floor of the renderer's seen-id dedup window (see
  * `seenIdCapacity`). Once settings are loaded the ring keeps {@link AppSettings.bufferSize} rows
- * per channel, plus up to 200 review rows (flagged or held) carried past that, like the renderer.
+ * per channel, plus up to 200 review rows (flagged or held) and 200 cleared ones carried past
+ * that, like the renderer.
  */
 export const BACKLOG_MESSAGES_PER_CHANNEL = 300
 /** The buffer sizes offered in Settings (each a clear step in the memory/history trade-off). */

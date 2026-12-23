@@ -180,28 +180,37 @@ export function CombinedColumn({
   // A clear button pressed from the keyboard goes away with every row of its author: hand focus to
   // the button now in its place (or the stream), so the next flag can be cleared without tabbing
   // back. That place is how many buttons of other authors came before it.
-  const clearedAtRef = useRef<number | undefined>(undefined)
+  const clearedRef = useRef<{ button: HTMLButtonElement; at: number } | undefined>(undefined)
   function clearButtons(): HTMLButtonElement[] {
     return [...(bodyRef.current?.querySelectorAll<HTMLButtonElement>('.pc-flag-clear') ?? [])]
   }
   function noteClearClick(event: React.MouseEvent): void {
     const buttons = clearButtons()
     const index = buttons.indexOf(event.target as HTMLButtonElement)
-    const author = buttons[index]?.dataset['author']
+    const button = buttons[index]
     // A key press on a button arrives as a click with no click count.
-    clearedAtRef.current =
-      event.detail === 0 && index !== -1
-        ? buttons.slice(0, index).filter((button) => button.dataset['author'] !== author).length
-        : undefined
-  }
-  useLayoutEffect(() => {
-    const at = clearedAtRef.current
-    if (at === undefined || document.activeElement !== document.body) {
+    if (event.detail !== 0 || button === undefined) {
+      clearedRef.current = undefined
       return
     }
-    clearedAtRef.current = undefined
+    const others = buttons
+      .slice(0, index)
+      .filter((before) => before.dataset['author'] !== button.dataset['author'])
+    clearedRef.current = { button, at: others.length }
+  }
+  useLayoutEffect(() => {
+    const cleared = clearedRef.current
+    // Its button still has the focus: the flags are not cleared yet, other rows changed.
+    if (cleared === undefined || cleared.button === document.activeElement) {
+      return
+    }
+    clearedRef.current = undefined
+    // The button is still there (the clear failed), or the user has moved on.
+    if (cleared.button.isConnected || document.activeElement !== document.body) {
+      return
+    }
     const buttons = clearButtons()
-    ;(buttons[at] ?? buttons.at(-1) ?? bodyRef.current)?.focus()
+    ;(buttons[cleared.at] ?? buttons.at(-1) ?? bodyRef.current)?.focus()
   }, [merged])
 
   // Keep pinned as late-loading images grow rows.

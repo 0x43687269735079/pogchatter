@@ -193,6 +193,19 @@ describe('refreshFragments', () => {
 })
 
 describe('trimToCapacity', () => {
+  it('carries cleared rows on their own count, so they never push out a row to review', () => {
+    const many = FLAGGED_RETENTION + 5
+    const list = [
+      ...Array.from({ length: many }, (_, i) => row(`r${i}`, { flagged: true })),
+      ...Array.from({ length: many }, (_, i) => row(`c${i}`, { flagCleared: true })),
+      row('plain'),
+      row('tail')
+    ]
+    const ids = trimToCapacity(list, 1).map((m) => m.id)
+    expect(ids).toHaveLength(2 * FLAGGED_RETENTION + 1)
+    expect([ids[0], ids[FLAGGED_RETENTION], ids.at(-1)]).toEqual(['r5', 'c5', 'tail'])
+  })
+
   const ids = (list: readonly ChatMessage[]): string[] => list.map((m) => m.id)
 
   it('returns a copy when the list is within capacity', () => {

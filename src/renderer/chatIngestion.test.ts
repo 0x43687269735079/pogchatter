@@ -685,6 +685,36 @@ describe('clearing an author’s flags', () => {
     expect(replayed[CHAT]?.map((row) => [row.id, row.flagged])).toEqual([['m1', undefined]])
   })
 
+  // Flagged rows outlive the history limit; a clear must not make the app forget it was reviewed.
+  it('stays cleared when the message is hidden after the chat has moved far past it', () => {
+    const settings: AppSettings = { ...SCAM_WATCHLIST, bufferSize: 100 }
+    const scam: Partial<ChatMessage> = { fragments: [{ type: 'text', text: 'scam' }] }
+    const chatter = (from: number): ChatEvent[] =>
+      Array.from({ length: 150 }, (_, i) =>
+        added(msg(`x${from + i}`, { author: otter(), timestamp: 5_000 + from + i }))
+      )
+    let { messages } = ingest([added(msg('m1', scam)), ...chatter(0)], { settings })
+    messages = ingest([clearFlags(HERON)], { settings }, messages).messages
+    messages = ingest(chatter(150), { settings }, messages).messages
+    const hidden = replaced(msg('m1', { ...scam, deleted: true }))
+    messages = ingest([hidden], { settings }, messages).messages
+    const rows = messages[CHAT]?.filter((row) => row.id === 'm1')
+    expect(rows?.map((row) => [row.deleted, row.flagged])).toEqual([[true, undefined]])
+  })
+
+  // Sent before the clear but delivered after it: nobody has seen it.
+  it('still flags an unseen message of the author that arrives already hidden', () => {
+    const settings = SCAM_WATCHLIST
+    const scam: Partial<ChatMessage> = { fragments: [{ type: 'text', text: 'scam' }] }
+    const cleared = ingest([clearFlags(HERON)], { settings }, buffered([msg('m1', scam)], settings))
+    const unseen = replaced(msg('m2', { ...scam, deleted: true }))
+    const next = ingest([unseen], { settings }, cleared.messages)
+    expect(next.messages[CHAT]?.map((row) => [row.id, row.flagged])).toEqual([
+      ['m1', undefined],
+      ['m2', true]
+    ])
+  })
+
   it('still flags the author’s next watchlist hit', () => {
     const hit = (id: string): ChatMessage =>
       msg(id, { fragments: [{ type: 'text', text: 'scam' }] })

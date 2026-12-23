@@ -518,6 +518,26 @@ describe('the renderer buffer and main’s replay ring', () => {
     ])
   })
 
+  it('end in the same rows once an author’s flags are cleared, late replacements included', () => {
+    const flagged = { ...message('a'), flagged: true, flagReason: 'new account' }
+    const events: ChatEvent[] = [
+      { kind: 'message', channelId: 'youtube:c', message: flagged },
+      messageEvent('b', 'youtube:c', 'u2'),
+      { kind: 'authorFlagsCleared', channelId: 'youtube:c', authorId: 'u1' },
+      { kind: 'replace', channelId: 'youtube:c', message: flagged },
+      { kind: 'authorFlagsCleared', channelId: 'youtube:none', authorId: 'u1' }
+    ]
+    const ring = new EventBacklog(() => 500)
+    for (const event of structuredClone(events)) {
+      ring.record(event)
+    }
+    const buffer = applyEventsToMessages({}, structuredClone(events), 500)
+    expect(ring.messagesFor('youtube:c')).toEqual(buffer['youtube:c'])
+    expect(buffer).toEqual({
+      'youtube:c': [{ ...message('a'), flagCleared: true }, message('b', 'youtube:c', 'u2')]
+    })
+  })
+
   it('end in the same rows after a fragment refresh, with only the fragments changed', () => {
     const held: ChatMessage = { ...message('h', 'youtube:c', 'u3'), held: { actions: [] } }
     const fresh = (text: string): ChatMessage['fragments'] => [{ type: 'text', text }]

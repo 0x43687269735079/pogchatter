@@ -1006,6 +1006,30 @@ body,
   border-radius: var(--radius);
   vertical-align: 1px;
 }
+/* In the flagged view: clears the author's flags in that chat. Outlined like the tag it removes. */
+.pc-flag-clear {
+  font: inherit;
+  font-size: var(--fs-micro);
+  color: var(--fg);
+  background: transparent;
+  border: 1px solid var(--dimmer);
+  padding: 1px 5px;
+  margin-right: 5px;
+  border-radius: var(--radius);
+  vertical-align: 1px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.pc-flag-clear:hover,
+.pc-flag-clear:focus-visible {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.pc-flag-err {
+  font-size: var(--fs-micro);
+  color: var(--err);
+  margin-right: 5px;
+}
 /* The 👁 marker on a monitored author's lines. */
 .pc-mon-tag {
   font-size: 10px;

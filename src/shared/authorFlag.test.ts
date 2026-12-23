@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '@shared/model'
-import { flagAuthorMessages } from '@shared/authorFlag'
+import { clearAuthorFlags, flagAuthorMessages } from '@shared/authorFlag'
 
 function message(id: string, authorId: string, extra: Partial<ChatMessage> = {}): ChatMessage {
   return {
@@ -76,5 +76,46 @@ describe('flagAuthorMessages', () => {
     expect(next[1]).toBe(list[1])
     expect(next[3]).toBe(list[3])
     expect(list).toEqual(before)
+  })
+})
+
+describe('clearAuthorFlags', () => {
+  it('clears both kinds of flag from that author’s rows and from nobody else’s', () => {
+    const list = [
+      message('age', '1', { flagged: true, flagReason: 'x', deleted: true }),
+      message('term', '1', { flagged: true, termMatch: true }),
+      message('other', '2', { flagged: true, flagReason: 'x' })
+    ]
+    const next = clearAuthorFlags(list, '1')
+    expect(next).toEqual([
+      message('age', '1', { deleted: true, flagCleared: true }),
+      message('term', '1', { flagCleared: true }),
+      list[2]
+    ])
+    expect(next[2]).toBe(list[2])
+  })
+
+  it('keeps a held review, which only the platform’s own buttons decide', () => {
+    const held = { headerText: 'held for review', actions: [] }
+    const [row] = clearAuthorFlags([message('h', '1', { held, flagged: true })], '1')
+    expect(row).toEqual(message('h', '1', { held, flagCleared: true }))
+  })
+
+  // Main's ring holds no watchlist match, so it must mark the plain row for the replay to stay clear.
+  it('marks the author’s unflagged rows too, but no system line', () => {
+    const list = [message('a', '1'), message('s', '1', { system: true })]
+    expect(clearAuthorFlags(list, '1').map((m) => m.flagCleared)).toEqual([true, undefined])
+  })
+
+  it('returns the same list when there is nothing to clear', () => {
+    const cleared = [message('a', '1', { flagCleared: true }), message('b', '2', { flagged: true })]
+    expect(clearAuthorFlags(cleared, '1')).toBe(cleared)
+    const none: ChatMessage[] = []
+    expect(clearAuthorFlags(none, '1')).toBe(none)
+  })
+
+  it('leaves a cleared row alone when its author is flagged again, but flags a new one', () => {
+    const list = [message('old', '1', { flagCleared: true }), message('new', '1')]
+    expect(flagAuthorMessages(list, '1', 'x').map((m) => m.flagged)).toEqual([undefined, true])
   })
 })

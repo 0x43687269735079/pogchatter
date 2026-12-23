@@ -140,7 +140,7 @@ export function CombinedColumn({
     setMenu({ message, x, y })
   }, [])
 
-  function handleScroll(): void {
+  const handleScroll = useCallback((): void => {
     const el = bodyRef.current
     if (!el) {
       return
@@ -151,7 +151,7 @@ export function CombinedColumn({
       // Reading history in a combined view pauses trimming for every member feeding it.
       onScrollPause(id, atBottom ? [] : memberIds)
     }
-  }
+  }, [id, memberIds, onScrollPause])
 
   // Track membership changes while scrolled up (the flagged view spans every open chat), and
   // never leave members paused after this view unmounts.
@@ -164,12 +164,44 @@ export function CombinedColumn({
     }
   }, [id, memberIds, onScrollPause])
 
-  // Pin to the bottom before paint when the user is already there (matches ChannelColumn).
+  // Pin to the bottom before paint when the user is already there (matches ChannelColumn). Cleared
+  // flags can shrink the view until it no longer scrolls, which fires no scroll event, so where it
+  // stands is read again first; else its chats would stay paused.
   useLayoutEffect(() => {
     const el = bodyRef.current
+    if (!atBottomRef.current) {
+      handleScroll()
+    }
     if (el && atBottomRef.current) {
       el.scrollTop = el.scrollHeight
     }
+  }, [merged, handleScroll])
+
+  // A clear button pressed from the keyboard goes away with every row of its author: hand focus to
+  // the button now in its place (or the stream), so the next flag can be cleared without tabbing
+  // back. That place is how many buttons of other authors came before it.
+  const clearedAtRef = useRef<number | undefined>(undefined)
+  function clearButtons(): HTMLButtonElement[] {
+    return [...(bodyRef.current?.querySelectorAll<HTMLButtonElement>('.pc-flag-clear') ?? [])]
+  }
+  function noteClearClick(event: React.MouseEvent): void {
+    const buttons = clearButtons()
+    const index = buttons.indexOf(event.target as HTMLButtonElement)
+    const author = buttons[index]?.dataset['author']
+    // A key press on a button arrives as a click with no click count.
+    clearedAtRef.current =
+      event.detail === 0 && index !== -1
+        ? buttons.slice(0, index).filter((button) => button.dataset['author'] !== author).length
+        : undefined
+  }
+  useLayoutEffect(() => {
+    const at = clearedAtRef.current
+    if (at === undefined || document.activeElement !== document.body) {
+      return
+    }
+    clearedAtRef.current = undefined
+    const buttons = clearButtons()
+    ;(buttons[at] ?? buttons.at(-1) ?? bodyRef.current)?.focus()
   }, [merged])
 
   // Keep pinned as late-loading images grow rows.
@@ -277,11 +309,17 @@ export function CombinedColumn({
         </span>
       </header>
 
-      <div className="pc-stream" ref={bodyRef} onScroll={handleScroll}>
+      <div
+        className="pc-stream"
+        ref={bodyRef}
+        tabIndex={-1}
+        onScroll={handleScroll}
+        onClickCapture={noteClearClick}
+      >
         <div ref={contentRef}>
           {merged.length === 0 ? (
             <div className="pc-empty">
-              {flaggedOnly === true ? 'no flagged messages yet' : 'no messages yet'}
+              {flaggedOnly === true ? 'nothing to review' : 'no messages yet'}
             </div>
           ) : (
             merged.map((message) => {
@@ -300,6 +338,7 @@ export function CombinedColumn({
                   monitoredKeys={monitoredKeys}
                   inThread={isInThread(message, counts)}
                   threadReplyCount={counts.get(message.id)}
+                  clearable={flaggedOnly}
                 />
               )
             })

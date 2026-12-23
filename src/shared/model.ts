@@ -186,6 +186,11 @@ export interface ChatMessage {
   /** Why the author was flagged, independent of any watchlist term (e.g. "account under 7 days old"). */
   flagReason?: string
   /**
+   * A moderator cleared this author's flags while the row was buffered: it is not flagged, and
+   * neither a replay, a replacement nor a late age flag flags it again.
+   */
+  flagCleared?: true
+  /**
    * Set on a YouTube message YouTube's automod held for review (only delivered to moderators/the
    * broadcaster): the explanatory header plus YouTube's own inline approve/remove actions. The
    * message renders as a distinct "held for review" card; the `⋮` menu (see {@link menuToken})
@@ -1033,6 +1038,11 @@ export type ChatEvent =
       authorId: string
       reason: string
     }
+  /**
+   * A moderator cleared an author's flags in a chat: none of their messages buffered there stays
+   * flagged, for either reason. Held-for-review cards and deletions are left as they are.
+   */
+  | { kind: 'authorFlagsCleared'; channelId: string; authorId: string }
   /** A moderator note was saved (`note`) or deleted (undefined) for one account. */
   | { kind: 'userNote'; platform: Platform; userId: string; note: UserNote | undefined }
   /**
@@ -1129,6 +1139,12 @@ export interface ChatApi {
   ): Promise<SendResult>
   /** Run a held-for-review message's inline action ({@link HeldAction.token}); approve/remove. */
   runHeldAction(channelId: string, token: string): Promise<SendResult>
+  /**
+   * Clear an author's flags in one chat (an `authorFlagsCleared` event follows). Their age is not
+   * flagged there again while the column stays open and flagging stays on; a later message that
+   * matches a watchlist term still is. Nothing is sent to the platform.
+   */
+  clearAuthorFlags(channelId: string, authorId: string): Promise<SendResult>
   /** A column's emotes, tagged with their sources, for input autocomplete and the picker. */
   getEmotes(channelId: string): Promise<ColumnEmotes>
   /** The channels a column's emotes can be linked with, read when its tab menu opens. */

@@ -649,6 +649,52 @@ describe('tab levels', () => {
   })
 })
 
+describe('clearing an author’s flags', () => {
+  const clearFlags = (authorId: string, channelId = CHAT): ChatEvent => ({
+    kind: 'authorFlagsCleared',
+    channelId,
+    authorId
+  })
+  const AGE = { flagged: true, flagReason: REASON }
+  const up = { prevUnread: BOTH_TABS, wasFlaggedVisible: true }
+
+  it('lowers the flagged tab with the last row to review, alerting nothing', () => {
+    const result = ingest([clearFlags(HERON)], up, buffered([msg('m1', AGE)]))
+    expect(result.messages[CHAT]?.map((row) => row.flagged)).toEqual([undefined])
+    expect(result.unread).toEqual(new Map([[CHAT, 'alert']]))
+    expectNoAlert(result)
+  })
+
+  it.each([
+    ['another flagged author', msg('m2', { ...AGE, author: otter() })],
+    ['a held message of the same author', msg('h1', HELD)],
+    ['a flagged row in another chat', msg('m2', { ...AGE, channelId: OTHER })]
+  ])('leaves the flagged tab raised for %s', (_name, row) => {
+    const result = ingest([clearFlags(HERON)], up, buffered([msg('m1', AGE), row]))
+    expect(result.unread).toEqual(BOTH_TABS)
+  })
+
+  it('stays cleared through a replay, though the watchlist still matches the line', () => {
+    const hit = msg('m1', { fragments: [{ type: 'text', text: 'scam' }] })
+    const cleared = ingest(
+      [clearFlags(HERON)],
+      { settings: SCAM_WATCHLIST },
+      buffered([hit], SCAM_WATCHLIST)
+    )
+    const replayed = buffered(cleared.messages[CHAT] ?? [], SCAM_WATCHLIST)
+    expect(replayed[CHAT]?.map((row) => [row.id, row.flagged])).toEqual([['m1', undefined]])
+  })
+
+  it('still flags the author’s next watchlist hit', () => {
+    const hit = (id: string): ChatMessage =>
+      msg(id, { fragments: [{ type: 'text', text: 'scam' }] })
+    const settings = SCAM_WATCHLIST
+    const cleared = ingest([clearFlags(HERON)], { settings }, buffered([hit('m1')], settings))
+    const next = ingest([added(hit('m2'))], { settings }, cleared.messages)
+    expect(next.messages[CHAT]?.map((row) => row.flagged)).toEqual([undefined, true])
+  })
+})
+
 describe('a replay', () => {
   it('restores rows, tags, the latch and the age record, and alerts nothing', () => {
     const settings: AppSettings = { ...LOUD_FLAGS, highlights: HERON_HIGHLIGHT.highlights }

@@ -266,3 +266,38 @@ describe('review marker reasons', () => {
     expect(flagTitle(render(message()))).toBeUndefined()
   })
 })
+
+describe('clearing a user’s flags', () => {
+  const FLAGGED = { flagged: true, flagReason: 'account under 7 days old' }
+  const HELD = { held: { headerText: 'held for review', actions: [] } }
+  const offersClear = (over: Partial<ChatMessage>, clearable = true): boolean =>
+    renderToStaticMarkup(
+      createElement(MessageRow, { message: message(over), palette: ['#888888'], clearable })
+    ).includes('class="pc-flag-clear"')
+
+  it('is offered in the flagged view on a flagged row, removed or not, and on a card', () => {
+    expect(offersClear(FLAGGED)).toBe(true)
+    expect(offersClear({ ...FLAGGED, deleted: true })).toBe(true)
+    expect(offersClear({ ...FLAGGED, highlight: { kind: 'membership' } })).toBe(true)
+  })
+
+  it('is not offered in a chat column, on an unflagged row or on a held card', () => {
+    expect(offersClear(FLAGGED, false)).toBe(false)
+    expect(offersClear({})).toBe(false)
+    expect(offersClear({ ...FLAGGED, ...HELD })).toBe(false)
+  })
+
+  it('is in the right-click menu of a flagged row only', () => {
+    const menu = (over: Partial<ChatMessage>): string =>
+      renderToStaticMarkup(
+        createElement(MessageContextMenu, {
+          message: message(over),
+          x: 0,
+          y: 0,
+          onClose: () => undefined
+        })
+      )
+    expect(menu(FLAGGED)).toContain('clear this user’s flags')
+    expect(menu({})).not.toContain('clear this user’s flags')
+  })
+})

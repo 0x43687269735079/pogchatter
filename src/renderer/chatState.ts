@@ -1,6 +1,6 @@
 import { DEFAULT_BUFFER_SIZE } from '@shared/model'
 import type { ChannelInfo, ChatEvent, ChatMessage } from '@shared/model'
-import { flagAuthorMessages } from '@shared/authorFlag'
+import { clearAuthorFlags, flagAuthorMessages } from '@shared/authorFlag'
 import {
   markDeleted,
   mergeReplacement,
@@ -99,6 +99,9 @@ export function applyToBatch(batch: MessageBatch, event: ChatEvent): RowChange {
       return NO_ROW_CHANGE
     case 'authorFlag':
       return flagAuthor(batch, event)
+    case 'authorFlagsCleared':
+      clearFlags(batch, event)
+      return NO_ROW_CHANGE
     case 'channels':
       dropRemovedChannels(batch, event.channels)
       return NO_ROW_CHANGE
@@ -265,6 +268,28 @@ function flagAuthor(batch: MessageBatch, event: EventOf<'authorFlag'>): RowChang
   batch.touched.add(event.channelId)
   batch.changed = true
   return { kind: 'flagged' }
+}
+
+/** A moderator cleared an author's flags: their rows stay in the chat, no longer up for review. */
+function clearFlags(batch: MessageBatch, event: EventOf<'authorFlagsCleared'>): void {
+  const list = batch.next[event.channelId]
+  if (list === undefined) {
+    return
+  }
+  const cleared = clearAuthorFlags(list, event.authorId)
+  if (cleared !== list) {
+    batch.next[event.channelId] = cleared
+    // Rows kept past the limit only for their flags can go now.
+    batch.touched.add(event.channelId)
+    batch.changed = true
+  }
+}
+
+/** Whether any buffered row still waits on a moderator: flagged, or held for review. */
+export function hasReviewRows(messages: MessageMap): boolean {
+  return Object.values(messages).some((list) =>
+    list.some((row) => row.flagged === true || row.held !== undefined)
+  )
 }
 
 /**

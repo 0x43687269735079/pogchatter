@@ -54,6 +54,12 @@ describe('mergeReplacement', () => {
     expect(merged).not.toHaveProperty('held')
   })
 
+  it('stays cleared when the replacement was built from the flagged copy', () => {
+    const flags = { flagged: true, flagReason: 'new account', termMatch: true }
+    const merged = mergeReplacement(row('a', { flagCleared: true }), row('a', flags))
+    expect(merged).toEqual(row('a', { flagCleared: true }))
+  })
+
   it('keeps a deletion, and drops the replacement’s held review', () => {
     const existing = row('a', { deleted: true })
     const merged = mergeReplacement(existing, row('a', { held: HELD }))

@@ -6,7 +6,7 @@ import type {
   ClearTarget,
   FragmentRefresh
 } from '@shared/model'
-import { flagAuthorMessages } from '@shared/authorFlag'
+import { clearAuthorFlags, flagAuthorMessages } from '@shared/authorFlag'
 import {
   markDeleted,
   mergeReplacement,
@@ -54,7 +54,12 @@ export class EventBacklog {
         this.#applyAuthorUpdate(event.channelId, event.login, event.avatarUrl)
         return
       case 'authorFlag':
-        this.#applyAuthorFlag(event.channelId, event.authorId, event.reason)
+        this.#updateRows(event.channelId, (list) =>
+          flagAuthorMessages(list, event.authorId, event.reason)
+        )
+        return
+      case 'authorFlagsCleared':
+        this.#updateRows(event.channelId, (list) => clearAuthorFlags(list, event.authorId))
         return
       case 'channels':
         this.#retainChannels(event.channels)
@@ -168,15 +173,14 @@ export class EventBacklog {
     )
   }
 
-  /** Keep the ring in step with the renderer, so a reload's replay still shows the flags. */
-  #applyAuthorFlag(channelId: string, authorId: string, reason: string): void {
+  /**
+   * Keep the ring in step with the renderer, so a reload's replay shows the flags as they stand.
+   * `update` returns the list itself when it changes no row.
+   */
+  #updateRows(channelId: string, update: (list: ChatMessage[]) => ChatMessage[]): void {
     const list = this.#byChannel.get(channelId)
-    if (list === undefined) {
-      return
-    }
-    const flagged = flagAuthorMessages(list, authorId, reason)
-    if (flagged !== list) {
-      this.#byChannel.set(channelId, flagged)
+    if (list !== undefined) {
+      this.#byChannel.set(channelId, update(list))
     }
   }
 

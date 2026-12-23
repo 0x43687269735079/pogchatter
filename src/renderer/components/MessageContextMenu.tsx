@@ -163,6 +163,21 @@ export function MessageContextMenu({
     }
   }
 
+  // Mark the author reviewed: works on any flagged row, whatever the platform's own menu offers.
+  async function clearFlags(): Promise<void> {
+    setError(undefined)
+    try {
+      const result = await window.chat.clearAuthorFlags(message.channelId, message.author.id)
+      if (result.ok) {
+        onClose()
+      } else {
+        setError(result.error)
+      }
+    } catch {
+      setError("couldn't clear the flags")
+    }
+  }
+
   // A timeout opens the duration picker; other destructive actions need a confirming second click.
   function onActionClick(action: ChatAction): void {
     if (action.timeoutDurations !== undefined && action.timeoutDurations.length > 0) {
@@ -216,6 +231,7 @@ export function MessageContextMenu({
     onDonationReplies !== undefined && message.reply?.threadToken !== undefined
   // "View thread" shows on any Twitch message the column found to be part of a reply thread.
   const hasViewThread = onViewThread !== undefined && isThreaded === true
+  const hasFlags = message.flagged === true
 
   return (
     <>
@@ -316,7 +332,22 @@ export function MessageContextMenu({
                 view thread
               </button>
             ) : null}
-            {(hasReply || hasJump || hasUserActivity || hasDonationReplies || hasViewThread) &&
+            {hasFlags ? (
+              <button
+                type="button"
+                onClick={() => {
+                  void clearFlags()
+                }}
+              >
+                clear this user’s flags
+              </button>
+            ) : null}
+            {(hasReply ||
+              hasJump ||
+              hasUserActivity ||
+              hasDonationReplies ||
+              hasViewThread ||
+              hasFlags) &&
             (actions.length > 0 || loading) ? (
               <div className="pc-ctx-sep" />
             ) : null}

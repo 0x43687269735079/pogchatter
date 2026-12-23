@@ -141,6 +141,9 @@ const api: ChatApi = {
   runHeldAction(channelId: string, token: string): Promise<SendResult> {
     return ipcRenderer.invoke('chat:runHeldAction', channelId, token) as Promise<SendResult>
   },
+  clearAuthorFlags(channelId: string, authorId: string): Promise<SendResult> {
+    return ipcRenderer.invoke('chat:clearAuthorFlags', channelId, authorId) as Promise<SendResult>
+  },
   getAuthState(): Promise<AuthState> {
     return ipcRenderer.invoke('chat:getAuthState') as Promise<AuthState>
   },

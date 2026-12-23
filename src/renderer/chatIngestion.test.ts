@@ -649,6 +649,82 @@ describe('tab levels', () => {
   })
 })
 
+describe('clearing an author’s flags', () => {
+  const clearFlags = (authorId: string, channelId = CHAT): ChatEvent => ({
+    kind: 'authorFlagsCleared',
+    channelId,
+    authorId
+  })
+  const AGE = { flagged: true, flagReason: REASON }
+  const up = { prevUnread: BOTH_TABS, wasFlaggedVisible: true }
+
+  it('lowers the flagged tab with the last row to review, alerting nothing', () => {
+    const result = ingest([clearFlags(HERON)], up, buffered([msg('m1', AGE)]))
+    expect(result.messages[CHAT]?.map((row) => row.flagged)).toEqual([undefined])
+    expect(result.unread).toEqual(new Map([[CHAT, 'alert']]))
+    expectNoAlert(result)
+  })
+
+  it.each([
+    ['another flagged author', msg('m2', { ...AGE, author: otter() })],
+    ['a held message of the same author', msg('h1', HELD)],
+    ['a flagged row in another chat', msg('m2', { ...AGE, channelId: OTHER })]
+  ])('leaves the flagged tab raised for %s', (_name, row) => {
+    const result = ingest([clearFlags(HERON)], up, buffered([msg('m1', AGE), row]))
+    expect(result.unread).toEqual(BOTH_TABS)
+  })
+
+  it('stays cleared through a replay, though the watchlist still matches the line', () => {
+    const hit = msg('m1', { fragments: [{ type: 'text', text: 'scam' }] })
+    const cleared = ingest(
+      [clearFlags(HERON)],
+      { settings: SCAM_WATCHLIST },
+      buffered([hit], SCAM_WATCHLIST)
+    )
+    const replayed = buffered(cleared.messages[CHAT] ?? [], SCAM_WATCHLIST)
+    expect(replayed[CHAT]?.map((row) => [row.id, row.flagged])).toEqual([['m1', undefined]])
+  })
+
+  // Flagged rows outlive the history limit; a clear must not make the app forget it was reviewed.
+  it('stays cleared when the message is hidden after the chat has moved far past it', () => {
+    const settings: AppSettings = { ...SCAM_WATCHLIST, bufferSize: 100 }
+    const scam: Partial<ChatMessage> = { fragments: [{ type: 'text', text: 'scam' }] }
+    const chatter = (from: number): ChatEvent[] =>
+      Array.from({ length: 150 }, (_, i) =>
+        added(msg(`x${from + i}`, { author: otter(), timestamp: 5_000 + from + i }))
+      )
+    let { messages } = ingest([added(msg('m1', scam)), ...chatter(0)], { settings })
+    messages = ingest([clearFlags(HERON)], { settings }, messages).messages
+    messages = ingest(chatter(150), { settings }, messages).messages
+    const hidden = replaced(msg('m1', { ...scam, deleted: true }))
+    messages = ingest([hidden], { settings }, messages).messages
+    const rows = messages[CHAT]?.filter((row) => row.id === 'm1')
+    expect(rows?.map((row) => [row.deleted, row.flagged])).toEqual([[true, undefined]])
+  })
+
+  // Sent before the clear but delivered after it: nobody has seen it.
+  it('still flags an unseen message of the author that arrives already hidden', () => {
+    const settings = SCAM_WATCHLIST
+    const scam: Partial<ChatMessage> = { fragments: [{ type: 'text', text: 'scam' }] }
+    const cleared = ingest([clearFlags(HERON)], { settings }, buffered([msg('m1', scam)], settings))
+    const unseen = replaced(msg('m2', { ...scam, deleted: true }))
+    const next = ingest([unseen], { settings }, cleared.messages)
+    expect(next.messages[CHAT]?.map((row) => [row.id, row.flagged])).toEqual([
+      ['m1', undefined],
+      ['m2', true]
+    ])
+  })
+
+  it('still flags the author’s next watchlist hit', () => {
+    const hit = (id: string): ChatMessage =>
+      msg(id, { fragments: [{ type: 'text', text: 'scam' }] })
+    const settings = SCAM_WATCHLIST
+    const cleared = ingest([clearFlags(HERON)], { settings }, buffered([hit('m1')], settings))
+    const next = ingest([added(hit('m2'))], { settings }, cleared.messages)
+    expect(next.messages[CHAT]?.map((row) => row.flagged)).toEqual([undefined, true])
+  })
+})
+
 describe('a replay', () => {
   it('restores rows, tags, the latch and the age record, and alerts nothing', () => {
     const settings: AppSettings = { ...LOUD_FLAGS, highlights: HERON_HIGHLIGHT.highlights }

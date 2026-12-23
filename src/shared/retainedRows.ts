@@ -5,7 +5,10 @@ import type { ChatMessage, FragmentRefresh } from '@shared/model'
  * renderer's buffers (`chatState`), so a replay rebuilds exactly what the live view showed.
  */
 
-/** Review rows (flagged or held) kept past the trim limit per channel, for the Flagged view. */
+/**
+ * Review rows (flagged or held) kept past the trim limit per channel, for the Flagged view; and,
+ * counted apart, rows whose flags a moderator cleared.
+ */
 export const FLAGGED_RETENTION = 200
 
 /**
@@ -18,10 +21,20 @@ export function markDeleted(row: ChatMessage): ChatMessage {
 }
 
 /**
+ * The row with its flags cleared by a moderator, and marked so nothing flags it again. A held
+ * review stays: only YouTube's own Show and Hide decide that.
+ */
+export function withFlagsCleared(row: ChatMessage): ChatMessage {
+  const { flagged: _flagged, flagReason: _reason, termMatch: _term, ...rest } = row
+  return { ...rest, flagCleared: true }
+}
+
+/**
  * The row to keep when `incoming` replaces the retained row with the same id. The replacement's own
  * content wins, but it may have been built from an older copy (a late reward-name back-fill), so it
  * keeps what the retained row learnt since: its deletion, the author's avatar, the age-flag reason,
- * the watchlist match and the highlight. A deleted row stays deleted, and whenever the result is
+ * the watchlist match and the highlight, or that a moderator cleared its flags, in which case the
+ * replacement's own are dropped too. A deleted row stays deleted, and whenever the result is
  * deleted (either side says so, or nothing is retained and the replacement is deleted) it goes
  * through {@link markDeleted}, so it never keeps a held review.
  *
@@ -37,8 +50,9 @@ export function mergeReplacement(
     existing === undefined
       ? incoming
       : { ...incoming, ...keptDisplay(existing, incoming), ...keptFlags(existing, incoming) }
+  const row = existing?.flagCleared === true ? withFlagsCleared(merged) : merged
   const deleted = merged.deleted === true || existing?.deleted === true
-  return deleted ? markDeleted(merged) : merged
+  return deleted ? markDeleted(row) : row
 }
 
 /** The author's avatar and the highlight, the replacement's own winning. */
@@ -95,20 +109,26 @@ export function refreshFragments(
  * A new buffer of the newest `capacity` rows, carrying rows awaiting a moderator's review across
  * the cut — the newest {@link FLAGGED_RETENTION} of them — so the Flagged view doesn't lose
  * evidence to ordinary turnover. That's watchlist and age flags (`flagged`) and YouTube automod
- * held messages (`held`). Carried rows keep their chronological position ahead of the kept tail.
- * The result can therefore hold up to `capacity + FLAGGED_RETENTION` rows.
+ * held messages (`held`). As many rows whose flags a moderator cleared are carried too: the
+ * platform can send such a message again (hidden later, or after a reconnect), and only the
+ * retained row says it was reviewed. Carried rows keep their chronological position ahead of the
+ * kept tail. The result can therefore hold up to `capacity + 2 * FLAGGED_RETENTION` rows.
  *
  * Args:
  *   list: A buffer, oldest first.
- *   capacity: How many of the newest rows to keep, not counting the (up to
- *     {@link FLAGGED_RETENTION}) review rows carried from the cut.
+ *   capacity: How many of the newest rows to keep, not counting those carried from the cut.
  */
 export function trimToCapacity(list: readonly ChatMessage[], capacity: number): ChatMessage[] {
   if (list.length <= capacity) {
     return [...list]
   }
   const cut = list.length - capacity
-  const review = list.slice(0, cut).filter((row) => row.flagged === true || row.held !== undefined)
-  const carried = review.length > FLAGGED_RETENTION ? review.slice(-FLAGGED_RETENTION) : review
-  return [...carried, ...list.slice(cut)]
+  const older = list.slice(0, cut)
+  const review = older.filter((row) => row.flagged === true || row.held !== undefined)
+  const cleared = older.filter((row) => row.flagCleared === true && row.held === undefined)
+  const carried = new Set([
+    ...review.slice(-FLAGGED_RETENTION),
+    ...cleared.slice(-FLAGGED_RETENTION)
+  ])
+  return [...older.filter((row) => carried.has(row)), ...list.slice(cut)]
 }

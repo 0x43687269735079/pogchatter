@@ -1117,6 +1117,47 @@ describe('chat:getMessageActions', () => {
   })
 })
 
+describe('chat:clearAuthorFlags', () => {
+  function clear(...args: unknown[]): { result: unknown; clearAuthorFlags: unknown } {
+    handlers.clear()
+    const clearAuthorFlags = vi.fn()
+    registerIpc({
+      ...hooks(),
+      manager: { has: (id: string) => id === 'youtube:open' },
+      rendererUrl: RENDERER,
+      appFilePath: '/nonexistent/index.html',
+      sendDebug: false,
+      getConfigStore: () => undefined,
+      clearAuthorFlags
+    } as unknown as IpcDeps)
+    const result = handlers.get('chat:clearAuthorFlags')?.(
+      { senderFrame: { url: `${RENDERER}/` } },
+      ...args
+    )
+    return { result, clearAuthorFlags }
+  }
+
+  it('clears one author in an open chat', () => {
+    const { result, clearAuthorFlags } = clear('youtube:open', 'UCa1B2c3D4e5F6g7H8i9J0kL')
+    expect(result).toEqual({ ok: true })
+    expect(clearAuthorFlags).toHaveBeenCalledExactlyOnceWith(
+      'youtube:open',
+      'UCa1B2c3D4e5F6g7H8i9J0kL'
+    )
+  })
+
+  it.each([
+    ['a closed chat', ['youtube:closed', 'UCa1B2c3D4e5F6g7H8i9J0kL']],
+    ['no author', ['youtube:open', '']],
+    ['a malformed author', ['youtube:open', { id: 'UCa1B2c3D4e5F6g7H8i9J0kL' }]],
+    ['nothing', []]
+  ])('refuses %s, saying why', (_name, args) => {
+    const { result, clearAuthorFlags } = clear(...args)
+    expect(result).toEqual({ ok: false, error: expect.any(String) })
+    expect(clearAuthorFlags).not.toHaveBeenCalled()
+  })
+})
+
 // Opening or closing a column takes effect at once; a channel list that couldn't be saved comes
 // back as a warning on the result, which the renderer shows until dismissed.
 describe('channel handlers', () => {

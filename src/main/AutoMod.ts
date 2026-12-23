@@ -301,6 +301,12 @@ export class AutoMod {
    */
   readonly #ageFlags = new Map<string, Map<string, CreationWindow>>()
   /**
+   * Authors whose age flag a moderator cleared, so it isn't raised again: chat → author ids, at
+   * most {@link PREBAN_MEMORY_CAP} per chat. Forgotten when flagging is switched off or the column
+   * closes.
+   */
+  readonly #ageCleared = new Map<string, Set<string>>()
+  /**
    * Age lookups in flight, `channelId|authorId` → the lookup's own token (separate from pre-ban's
    * #pending). Revoking the entry (column closed, login changed, flagging switched off) frees the
    * author for a fresh lookup and makes the old one's answer count for nothing.
@@ -374,6 +380,7 @@ export class AutoMod {
     deleteWhere(this.#newestPlatformTs, closedChannel)
     deleteWhere(this.#noBanUntil, closedChannel)
     deleteWhere(this.#ageFlags, closedChannel)
+    deleteWhere(this.#ageCleared, closedChannel)
     const closed = (key: string): boolean => !kept.has(key.slice(0, key.indexOf('|')))
     deleteWhere(this.#ageLookups, closed)
     for (const notice of this.#ageNoticed) {
@@ -664,14 +671,36 @@ export class AutoMod {
   }
 
   /**
-   * The current age settings when flagging is on. Switching it off forgets every flag, notice and
-   * pending lookup, and has the resolver drop its queued lookups and abort the ones in flight.
+   * A moderator cleared this author's flags in a chat. An author flagged as a new account there is
+   * not looked up or flagged for it again; one who wasn't (only a watchlist term matched, perhaps
+   * with the age lookup still running) can still be, since nobody has reviewed their age.
+   *
+   * Args:
+   *   shown: Whether a buffered row showed the age flag. The flag can outlive this class's own
+   *     record of it, which switching flagging off and on again forgets.
+   */
+  clearAgeFlag(channelId: string, authorId: string, shown: boolean): void {
+    if (this.#syncAge() === undefined) {
+      return
+    }
+    const flagged = this.#ageFlags.get(channelId)?.delete(authorId) === true
+    if (flagged || shown) {
+      remember(this.#ageCleared, channelId, authorId)
+      this.#ageLookups.delete(`${channelId}|${authorId}`)
+    }
+  }
+
+  /**
+   * The current age settings when flagging is on. Switching it off forgets every flag (cleared ones
+   * included), notice and pending lookup, and has the resolver drop its queued lookups and abort
+   * the ones in flight.
    */
   #syncAge(): AccountAgeSettings | undefined {
     const settings = this.#deps.accountAge?.()
     const on = settings?.enabled === true && this.#deps.ages !== undefined
     if (!on && this.#ageWasOn) {
       this.#ageFlags.clear()
+      this.#ageCleared.clear()
       this.#ageNoticed.clear()
       this.#ageLookups.clear()
       this.#deps.ages?.disableFlagging()
@@ -694,8 +723,10 @@ export class AutoMod {
       return Promise.resolve()
     }
     const key = `${channelId}|${message.author.id}`
-    const flagged = this.#ageFlags.get(channelId)?.has(message.author.id) === true
-    if (flagged || this.#ageLookups.has(key)) {
+    const decided =
+      this.#ageFlags.get(channelId)?.has(message.author.id) === true ||
+      remembered(this.#ageCleared, channelId, message.author.id)
+    if (decided || this.#ageLookups.has(key)) {
       return Promise.resolve()
     }
     const token = {}

@@ -4,12 +4,13 @@ import { type MessageHits, tagMessage } from '@renderer/chatEvents'
 import {
   applyToBatch,
   closeBatch,
+  hasReviewRows,
   type MessageBatch,
   type MessageMap,
   openBatch
 } from '@renderer/chatState'
 import { messageText } from '@renderer/highlights'
-import { raiseUnread, type UnreadLevel } from '@renderer/unread'
+import { clearUnread, raiseUnread, type UnreadLevel } from '@renderer/unread'
 
 /** What the shell knows when a batch arrives; none of it is modified. */
 export interface IngestContext {
@@ -102,6 +103,8 @@ interface Fold {
  * - A replacement that newly holds a row for review, buffered or not, raises the chat's tab and the
  *   flagged view's tab, silently, like a held message.
  * - Any row that becomes held or age-flagged latches the review panel, replay included.
+ * - Clearing an author's flags alerts nothing, and lowers the flagged view's tab once no row is
+ *   left to review in any chat. The panel stays latched, so it doesn't vanish under the moderator.
  * - A `fragments` refresh changes how rows already shown render and has no other effect: no row is
  *   tagged against the rules, counted, alerted for or added, and no tab or latch changes.
  *
@@ -131,9 +134,13 @@ export function ingestChatBatch(
   if (fold.reviewTab && (ctx.wasFlaggedVisible || fold.latch)) {
     raiseTab(fold, ctx.flaggedColumnId, 'alert')
   }
+  const messages = closeBatch(fold.batch, ctx.settings.bufferSize, ctx.paused)
+  const unread = fold.unreadChanged ? fold.unread : ctx.prevUnread
+  const reviewed =
+    events.some((event) => event.kind === 'authorFlagsCleared') && !hasReviewRows(messages)
   return {
-    messages: closeBatch(fold.batch, ctx.settings.bufferSize, ctx.paused),
-    unread: fold.unreadChanged ? fold.unread : ctx.prevUnread,
+    messages,
+    unread: reviewed ? clearUnread(unread, ctx.flaggedColumnId) : unread,
     added: fold.added,
     flashed: fold.flashed,
     sound: fold.sound,

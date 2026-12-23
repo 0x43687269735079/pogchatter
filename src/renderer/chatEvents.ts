@@ -104,7 +104,8 @@ export function tagMessage(message: ChatMessage, settings: AppSettings): Message
   if (highlight !== undefined) {
     message.ping = { color: highlight.color }
   }
-  const watchlist = isFlagged(message, settings.moderation.rules)
+  // A replayed row whose flags a moderator cleared stays cleared.
+  const watchlist = message.flagCleared !== true && isFlagged(message, settings.moderation.rules)
   if (watchlist) {
     message.flagged = true
     message.termMatch = true

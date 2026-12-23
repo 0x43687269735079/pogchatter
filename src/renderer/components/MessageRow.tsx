@@ -14,6 +14,7 @@ import { EmoteImg } from '@renderer/components/EmoteImg'
 import { GifImg } from '@renderer/components/GifImg'
 import { atName, clockHM } from '@renderer/format'
 import { contrastText, darken } from '@renderer/color'
+import { isHeldEnter } from '@renderer/heldEnter'
 import { RenderPrefsContext } from '@renderer/renderPrefs'
 import { authorNameColor, readableNameColor } from '@renderer/theme'
 import { noteKey } from '@renderer/userNotes'
@@ -174,13 +175,70 @@ interface MessageRowProps {
   inThread?: boolean | undefined
   /** Reply count when this message is a thread root; undefined otherwise. Drives the `↳ N` tag. */
   threadReplyCount?: number | undefined
+  /** Offer the inline button that clears the author's flags (the flagged view). */
+  clearable?: boolean | undefined
+}
+
+/**
+ * Clears the author's flags in the message's chat. The rows change when main's event comes back, so
+ * a click that fails leaves them flagged and says so.
+ */
+function ClearFlagsButton({ message }: { message: ChatMessage }): ReactElement {
+  const [failure, setFailure] = useState<string | undefined>(undefined)
+
+  async function clear(): Promise<void> {
+    setFailure(undefined)
+    try {
+      const result = await window.chat.clearAuthorFlags(message.channelId, message.author.id)
+      if (!result.ok) {
+        setFailure(result.error)
+      }
+    } catch {
+      setFailure("couldn't clear the flags")
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="pc-flag-clear"
+        data-author={`${message.channelId}|${message.author.id}`}
+        title="Reviewed — clear this user’s flags in this chat"
+        aria-label={`Clear flags for ${atName(message.author.displayName)}`}
+        onKeyDown={(event) => {
+          // Focus moves on to the next author's button, which a held Enter must not press too.
+          if (isHeldEnter(event)) {
+            event.preventDefault()
+          }
+        }}
+        onClick={() => {
+          void clear()
+        }}
+      >
+        ✓ clear
+      </button>
+      {failure !== undefined ? (
+        <span className="pc-flag-err" role="alert">
+          {failure}
+        </span>
+      ) : null}
+    </>
+  )
 }
 
 /**
  * The markers a moderator reviews by, shown on every kind of row with an author: a moderator note
- * on the author (✎), and a flag for review (⚑) with why — a watchlist term or a new account.
+ * on the author (✎), and a flag for review (⚑) with why — a watchlist term or a new account. A held
+ * card offers no clear button: its own Show and Hide decide it, and the flag can be cleared after.
  */
-function ReviewTags({ message }: { message: ChatMessage }): ReactElement | null {
+function ReviewTags({
+  message,
+  clearable
+}: {
+  message: ChatMessage
+  clearable: boolean
+}): ReactElement | null {
   const { notes } = useContext(RenderPrefsContext)
   const hasNote = notes.has(noteKey(message.platform, message.author.id))
   if (!hasNote && message.flagged !== true) {
@@ -198,6 +256,9 @@ function ReviewTags({ message }: { message: ChatMessage }): ReactElement | null 
           ⚑
         </span>
       ) : null}
+      {message.flagged === true && clearable && message.held === undefined ? (
+        <ClearFlagsButton message={message} />
+      ) : null}
     </>
   )
 }
@@ -209,6 +270,7 @@ interface RowMarkersProps {
   originLabel?: string | undefined
   originColor?: string | undefined
   onOriginClick?: ((channelId: string, messageId: string) => void) | undefined
+  clearable?: boolean | undefined
   /**
    * The row is a card (Super Chat, membership, sub, bits, held): its markers sit on the card's own
    * colour, so each gets an opaque backing it is readable on whatever that colour is.
@@ -226,6 +288,7 @@ function RowMarkers({
   originLabel,
   originColor,
   onOriginClick,
+  clearable,
   card
 }: RowMarkersProps): ReactElement {
   const { theme } = useContext(RenderPrefsContext)
@@ -256,7 +319,7 @@ function RowMarkers({
           👁
         </span>
       ) : null}
-      <ReviewTags message={message} />
+      <ReviewTags message={message} clearable={clearable === true} />
       {message.deleted === true ? (
         <span className="pc-del-tag" title="Hidden by a moderator — visible to you only">
           HIDDEN
@@ -397,7 +460,8 @@ export const MessageRow = memo(function MessageRow({
   onOriginClick,
   monitoredKeys,
   inThread,
-  threadReplyCount
+  threadReplyCount,
+  clearable
 }: MessageRowProps): ReactElement {
   const { theme } = useContext(RenderPrefsContext)
   const handleContextMenu =
@@ -419,6 +483,7 @@ export const MessageRow = memo(function MessageRow({
       originLabel={originLabel}
       originColor={originColor}
       onOriginClick={onOriginClick}
+      clearable={clearable}
       card
     />
   )
@@ -636,6 +701,7 @@ export const MessageRow = memo(function MessageRow({
             originLabel={originLabel}
             originColor={originColor}
             onOriginClick={onOriginClick}
+            clearable={clearable}
           />
           {threadReplyCount !== undefined ? (
             <span

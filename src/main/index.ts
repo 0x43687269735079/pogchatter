@@ -629,6 +629,10 @@ function debugLogChatEvent(event: ChatEvent): void {
     debugLog('authorFlag', event.channelId, { reason: event.reason })
     return
   }
+  if (event.kind === 'authorFlagsCleared') {
+    debugLog('authorFlagsCleared', event.channelId)
+    return
+  }
   // Login state, not credentials: booleans, ids, and the storage mode only.
   debugLog('auth', 'state', {
     twitchLoggedIn: event.auth.twitch.loggedIn,
@@ -954,6 +958,15 @@ void app
         }
         batcher?.push({ kind: 'userNote', platform, userId, note: saved.note })
         return { ok: true }
+      },
+      clearAuthorFlags: (channelId, authorId) => {
+        // Forgotten first, so no later line arrives flagged; then one event, in order with the
+        // chat's own, clears the rows in the replay ring and the renderer alike.
+        const shown = backlog
+          .messagesFor(channelId)
+          .some((row) => row.author.id === authorId && row.flagReason !== undefined)
+        autoMod?.clearAgeFlag(channelId, authorId, shown)
+        emitEvent({ kind: 'authorFlagsCleared', channelId, authorId })
       },
       searchUserHistory: (platform, userId, requestId, scope) =>
         userHistory.search(

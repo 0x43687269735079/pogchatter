@@ -88,6 +88,8 @@ export interface IpcDeps {
     text: string,
     handle?: string
   ): Promise<SendResult>
+  /** Clear an author's review flags in one open chat, everywhere they are kept. */
+  clearAuthorFlags(channelId: string, authorId: string): void
   /** Search the chat logs for one account's messages (cancels any search in flight). */
   searchUserHistory(
     platform: Platform,
@@ -401,6 +403,16 @@ export function registerIpc(deps: IpcDeps): void {
       debugLog('action', 'held failed', { channelId, error: message })
       return { ok: false, error: message }
     }
+  })
+  handle('chat:clearAuthorFlags', (_event, channelId, authorId): SendResult => {
+    if (typeof channelId !== 'string' || typeof authorId !== 'string' || authorId === '') {
+      return { ok: false, error: 'Invalid flag request' }
+    }
+    if (!activeManager.has(channelId)) {
+      return { ok: false, error: 'This chat is no longer open' }
+    }
+    deps.clearAuthorFlags(channelId, authorId)
+    return { ok: true }
   })
   handle('chat:getAuthState', () => deps.authState())
   handle('chat:loginTwitch', async (): Promise<TwitchLoginPrompt> => {

@@ -1561,6 +1561,75 @@ describe('AutoMod — account-age flagging', () => {
     expect(h.disableFlagging).toHaveBeenCalledTimes(1)
   })
 
+  it('does not flag or look up an author again once a moderator cleared the flag', async () => {
+    const h = ageHarness()
+    await h.mod.onMessage('twitch:chan', fresh())
+    h.mod.clearAgeFlag('twitch:chan', '4242', true)
+    expect(h.mod.flagReasonFor('twitch:chan', '4242')).toBeUndefined()
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'after-clear' }))
+    expect(h.lookup).toHaveBeenCalledTimes(1)
+    expect(flags(h)).toHaveLength(1)
+  })
+
+  it('clears a flag in its own chat only', async () => {
+    const h = ageHarness()
+    h.open.add('twitch:other')
+    await h.mod.onMessage('twitch:chan', fresh())
+    await h.mod.onMessage('twitch:other', fresh({ channelId: 'twitch:other' }))
+    h.mod.clearAgeFlag('twitch:chan', '4242', true)
+    expect(h.mod.flagReasonFor('twitch:other', '4242')).toBe('account under 7 days old')
+  })
+
+  // Only a watchlist term was cleared: nobody has seen, let alone reviewed, the account's age.
+  it('can still flag an author whose clear came before any age flag', async () => {
+    const h = ageHarness()
+    const release = holdNextLookup(h)
+    const pending = h.mod.onMessage('twitch:chan', fresh())
+    h.mod.clearAgeFlag('twitch:chan', '4242', false)
+    release(YOUNG)
+    await pending
+    expect(flags(h)).toHaveLength(1)
+  })
+
+  // Switching off and on forgets the flag here, but its rows still show it in the panel.
+  it('remembers a clear of a flag that outlived an off and on, a running lookup included', async () => {
+    const h = ageHarness()
+    await h.mod.onMessage('twitch:chan', fresh())
+    h.age.enabled = false
+    h.mod.applyAccountAge()
+    h.age.enabled = true
+    h.mod.applyAccountAge()
+    const release = holdNextLookup(h)
+    const pending = h.mod.onMessage('twitch:chan', fresh({ id: 'after-on' }))
+    h.mod.clearAgeFlag('twitch:chan', '4242', true)
+    release(YOUNG)
+    await pending
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'after-clear' }))
+    expect(flags(h)).toHaveLength(1)
+  })
+
+  it('forgets a cleared flag when the column closes', async () => {
+    const h = ageHarness()
+    await h.mod.onMessage('twitch:chan', fresh())
+    h.mod.clearAgeFlag('twitch:chan', '4242', true)
+    h.mod.retainChannels([])
+    h.mod.retainChannels(['twitch:chan'])
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'after-reopen' }))
+    expect(flags(h)).toHaveLength(2)
+  })
+
+  it('forgets a cleared flag when flagging is switched off', async () => {
+    const h = ageHarness()
+    await h.mod.onMessage('twitch:chan', fresh())
+    h.mod.clearAgeFlag('twitch:chan', '4242', true)
+    h.age.enabled = false
+    h.mod.applyAccountAge()
+    h.age.enabled = true
+    h.mod.applyAccountAge()
+    await h.mod.onMessage('twitch:chan', fresh({ id: 'after-off' }))
+    expect(flags(h)).toHaveLength(2)
+  })
+
   it('ignores a lookup that finishes after it was switched off', async () => {
     const h = ageHarness()
     const release = holdNextLookup(h)

@@ -13,6 +13,8 @@ multi-column window. Built with Electron, React, and TypeScript.
   stats)
 - New-account flagging: messages from chatters whose account is younger than a set number of days
   (7 by default) are flagged for review; off by default, nothing is sent to the platform
+- Clear a reviewed user's flags from the moderation panel or the right-click menu, so they leave the
+  panel and their account age isn't flagged again in that chat until it's reopened
 - Live stream details on each column: viewers, uptime, title, category and likes
 - Chatter name colours lightened where needed so dark names (navy, black) stay readable
 - 7TV / BTTV / FFZ and Twitch emotes, plus the live YouTube emoji catalog

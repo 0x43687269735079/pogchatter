@@ -52,7 +52,9 @@ export function StatusBar({
       <span className="pc-seg r">
         <span className="pc-num">{rate}</span> msg/s
       </span>
-      <span className="pc-seg r">{user}</span>
+      <span className="pc-seg r user" title={user}>
+        {user}
+      </span>
       <span className="pc-seg r">
         <span className="pc-num">{clock}</span>
       </span>

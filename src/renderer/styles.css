@@ -220,21 +220,25 @@ body,
   white-space: nowrap;
 }
 .pc-logo {
+  /* Fixed like the rest of the bar: the chat text size must not change what fits. */
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: 0.5px;
 }
 .pc-logo .blk {
   color: var(--accent);
 }
-/* The version beside the wordmark: small and quiet, but always there for a bug report. */
+/* The version beside the wordmark: small and quiet. A narrow window drops it; the settings button's
+   tooltip still gives it for a bug report. */
 .pc-ver {
   margin-left: 6px;
   font-size: var(--fs-ui);
   color: var(--dimmer);
   -webkit-app-region: drag;
 }
+/* Always leaves something to drag the window by. */
 .pc-tb-spacer {
-  flex: 1;
+  flex: 1 0 40px;
 }
 .pc-chip {
   display: flex;
@@ -242,7 +246,9 @@ body,
   gap: 7px;
   height: 24px;
   padding: 0 9px;
-  flex-shrink: 0;
+  /* The only items in the bar that shrink: the account name ellipsizes first. */
+  flex: 0 1 auto;
+  min-width: 0;
   white-space: nowrap;
   border: 1px solid var(--rule);
   background: var(--bg);
@@ -252,33 +258,19 @@ body,
   -webkit-app-region: no-drag;
 }
 .pc-chip .who {
-  color: var(--fg);
+  min-width: 0;
   max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pc-chip button.who {
-  border: none;
-  background: transparent;
-  font: inherit;
-  padding: 0;
-  cursor: pointer;
+/* A signed-in account's name reads as a value, "log in" and "read-only" as quiet labels. */
+.pc-chip[aria-haspopup] .who {
+  color: var(--fg);
 }
-.pc-chip button.who:hover {
-  color: var(--accent);
-}
-.pc-chip .lo {
-  color: var(--dimmer);
-  cursor: pointer;
-  border: none;
-  background: transparent;
-  font: inherit;
+.pc-chip .car {
+  flex: 0 0 auto;
   font-size: 10px;
-  padding: 0;
-}
-.pc-chip .lo:hover {
-  color: var(--err);
 }
 .pc-chip.act {
   cursor: pointer;
@@ -374,6 +366,45 @@ body,
   border: 1px solid currentColor;
   border-radius: 1px;
   display: block;
+}
+
+/* A narrow window gives up words, never a control: every button stays, down to the window's minimum
+   width (createWindow in window.ts), and the window controls are never pushed off the edge. Each
+   step fits the longest names in the font the app bundles. */
+@media (max-width: 900px) {
+  .pc-titlebar {
+    gap: 8px;
+  }
+  .pc-ver,
+  .pc-tb-btn .lbl {
+    display: none;
+  }
+}
+@media (max-width: 580px) {
+  .pc-chip .who,
+  .pc-chip .car {
+    display: none;
+  }
+  .pc-chip {
+    flex-shrink: 0;
+  }
+}
+@media (max-width: 520px) {
+  .pc-titlebar {
+    gap: 4px;
+    padding: 0 6px;
+  }
+  .pc-wordmark {
+    display: none;
+  }
+  .pc-chip,
+  .pc-tb-btn {
+    padding: 0 6px;
+  }
+  .pc-wcs.win {
+    margin-left: 0;
+    margin-right: -6px;
+  }
 }
 
 /* body / columns */
@@ -554,8 +585,12 @@ body,
 /* Compact "+" add button at the end of the tab bar; opens the add-channel modal. */
 .pc-tabadd {
   flex: 0 0 auto;
+  /* Stays in reach when the tabs scroll. */
+  position: sticky;
+  right: 0;
+  z-index: 1;
   border: none;
-  background: transparent;
+  background: var(--bgElev);
   color: var(--dim);
   cursor: pointer;
   font-size: 16px;
@@ -1943,6 +1978,20 @@ body,
   border-right: none;
   border-left: 1px solid var(--rule);
 }
+/* The one segment that shrinks; a block, since a flex box's own text can't ellipsize. */
+.pc-seg.user {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  line-height: 23px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 520px) {
+  .pc-seg.mode {
+    display: none;
+  }
+}
 .pc-seg b {
   color: var(--fg);
   font-weight: 600;
@@ -1976,6 +2025,8 @@ body,
   position: fixed;
   inset: 0;
   z-index: 40;
+  /* Over the title bar too, whose drag region would otherwise swallow the click that closes. */
+  -webkit-app-region: no-drag;
 }
 /* At most the viewport less MENU_VIEWPORT_MARGIN (overlayPosition.ts) on each side; longer menus
    scroll, so clampMenuPosition can always place them fully on screen. */
@@ -2446,7 +2497,10 @@ body,
 
 /* settings */
 .pc-tb-btn.icon {
-  padding: 0 8px;
+  /* A fixed width: the glyph comes from a system font whose own width differs per platform. */
+  width: 28px;
+  padding: 0;
+  overflow: hidden;
   font-size: 13px;
   line-height: 1;
   /* Opens an existing surface (search/settings) rather than creating one — solid, not dashed. */

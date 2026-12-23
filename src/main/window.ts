@@ -72,7 +72,8 @@ export function createWindow(rendererUrl: string | undefined): void {
   const window = new BrowserWindow({
     width: 1100,
     height: 760,
-    minWidth: 480,
+    // Room for one chat column; the title bar's narrowest step (styles.css) fits exactly this.
+    minWidth: 360,
     minHeight: 360,
     backgroundColor: '#242933',
     show: false,

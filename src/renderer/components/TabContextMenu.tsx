@@ -28,7 +28,7 @@ interface TabContextMenuProps {
 /**
  * The right-click menu for a chat tab or column header: a small fixed panel of action buttons,
  * clamped fully on screen (scrolling when taller than the window, with the arrow-key focus kept in
- * view) and closed by a backdrop click, a second right-click, or Escape.
+ * view) and closed by a backdrop click, a second right-click, Escape, Tab or a window resize.
  *
  * Shares its shell with `MessageContextMenu` (backdrop, clamped positioning, focus trap, arrow-key
  * navigation) but its item list is given directly by the caller rather than fetched by the menu.
@@ -69,9 +69,25 @@ export function TabContextMenu({ anchor, items, onClose }: TabContextMenuProps):
     }
   }, [])
 
-  // Escape closes the menu; arrows walk the enabled items with wrap-around.
+  // The anchor is where something was: a resize moves it, so the menu closes as a native one does.
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+  useEffect(() => {
+    const close = (): void => {
+      onCloseRef.current()
+    }
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('resize', close)
+    }
+  }, [])
+
+  // Escape and Tab close the menu (Tab would otherwise leave it open behind the focus); arrows walk
+  // the enabled items with wrap-around.
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' || event.key === 'Tab') {
       event.preventDefault()
       event.stopPropagation()
       onClose()
@@ -111,6 +127,7 @@ export function TabContextMenu({ anchor, items, onClose }: TabContextMenuProps):
         ref={menuRef}
         data-owns-keys
         className="pc-ctx"
+        role="menu"
         tabIndex={-1}
         style={{ top: position.top, left: position.left }}
         onKeyDown={handleKeyDown}
@@ -119,6 +136,7 @@ export function TabContextMenu({ anchor, items, onClose }: TabContextMenuProps):
           <button
             key={item.id ?? item.label}
             type="button"
+            role="menuitem"
             disabled={item.disabled}
             title={item.hint}
             onClick={() => {

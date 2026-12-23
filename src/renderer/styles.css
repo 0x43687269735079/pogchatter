@@ -599,7 +599,8 @@ body,
 }
 .pc-tabadd:hover {
   color: var(--fg);
-  background: var(--sel);
+  /* --sel is see-through, and tabs scroll beneath. */
+  background: linear-gradient(var(--sel), var(--sel)) var(--bgElev);
 }
 
 .pc-colhead {
@@ -2013,6 +2014,11 @@ body,
 }
 @media (max-width: 520px) {
   .pc-seg.mode {
+    display: none;
+  }
+}
+@media (max-width: 440px) {
+  .pc-seg.user {
     display: none;
   }
 }
